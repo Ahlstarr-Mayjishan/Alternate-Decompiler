@@ -1,0 +1,683 @@
+"""Deterministic Markdown, Mermaid, and line-mapped readable Luau renderer."""
+import collections
+import html
+import json
+import os
+from pathlib import Path
+import re
+from urllib.parse import quote
+from .analyzer import _clean_inline
+from .graph import _is_library_node, _subsystem_name
+from .model import FORMAT, HEADER_LINES, PAGE_BYTES, VERSION, RefError, digest, json_bytes, md, safe_name, shorten, utf16_len
+
+def write_file(directory, relative, data):
+    path = directory / relative
+    if utf16_len(path.parent.parent / path.name) > 32000:
+        raise RefError("Output path exceeds the filesystem budget")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("xb") as handle:
+        handle.write(data.encode("utf-8") if isinstance(data, str) else data)
+
+
+def pages(directory, stem, title, entries, preface=""):
+    chunks = []
+    current = []
+    used = 0
+    for entry in entries:
+        size = len(entry.encode("utf-8"))
+        if current and used + size > PAGE_BYTES - 1500:
+            chunks.append(current)
+            current, used = [], 0
+        current.append(entry)
+        used += size
+    if current or not chunks:
+        chunks.append(current)
+    paths = [f"{stem}{'-' + str(index + 1) if index else ''}.md" for index in range(len(chunks))]
+    for index, chunk in enumerate(chunks):
+        navigation = []
+        if index:
+            navigation.append(f"[Trước]({quote(Path(paths[index - 1]).name)})")
+        if index + 1 < len(chunks):
+            navigation.append(f"[Tiếp]({quote(Path(paths[index + 1]).name)})")
+        text = f"# {title}\n\n{preface}\n\nTrang {index + 1}/{len(chunks)}. " + " | ".join(navigation) + "\n\n" + "\n\n".join(chunk) + "\n"
+        write_file(directory, paths[index], text)
+    return paths
+
+
+def rate(metric):
+    return f"{metric['resolved']}/{metric['total']} ({metric['percent']}%)" if metric["total"] else "0/0 (N/A)"
+
+
+def bounded_preview(prefix, entries):
+    text = prefix
+    for entry in entries:
+        if len((text + entry + "\n").encode("utf-8")) > PAGE_BYTES - 100:
+            break
+        text += entry + "\n"
+    return text
+
+
+def render(directory, export, graph, hashes):
+    groups = collections.defaultdict(list)
+    for node in export.scripts:
+        key = node.segments[0] if len(node.segments) > 1 else "[detached scripts]"
+        groups[key].append(node)
+    details = {}
+    summaries = []
+    for group in sorted(groups):
+        nodes = sorted(groups[group], key=lambda node: (node.segments, node.cls, node.id))
+        stem = "index/" + safe_name(group)[:32] + "~" + digest(group.encode("utf-8"))[:10]
+        entries = []
+        for node in nodes:
+            item = graph["scripts"][node.id]
+            anchor = "s-" + digest(node.id.encode("utf-8"))[:12]
+            entry = f'<a id="{anchor}"></a>\n\n## {md(node.logical)}\n\n'
+            entry += f"Class: {md(node.cls)}; ID: {md(node.id)}; source: {'missing' if node.missing else 'available'}; analysis: {item['parseStatus']}.\n\n"
+            entry += f"[Source đọc được](../{quote(node.readable)}) — `{md(node.rojo)}`; offset +{HEADER_LINES}.\n\n"
+            for heading, edges in (("REQUIRES", item["requires"]), ("REMOTES", item["remotes"])):
+                entry += heading + ":\n\n"
+                entry += "\n".join(f"- {md(export.nodes[edge['target']].logical)} — dòng gốc {edge['line']}" + (f"; {md(edge['api'])}; {edge['mode']}; {edge['direction']}" if heading == "REMOTES" else "") for edge in edges) or "- Không có liên kết đã xác định."
+                entry += "\n\n"
+            entry += "REQUIRED BY:\n\n" + ("\n".join(f"- {md(export.nodes[ident].logical)}" for ident in item["requiredBy"]) or "- Không có.") + "\n\n"
+            entry += "EXPORTS: " + (", ".join(f"{md(fn['name'])} (dòng {fn['line']})" for fn in item["exports"]) or "không có hàm xác định") + f"; trạng thái {item['exportsStatus']}."
+            entries.append(entry)
+        paths = pages(directory, stem, md(group), entries)
+        # Locate sections without guessing which pagination page owns the anchor.
+        for path in paths:
+            text = (directory / path).read_text(encoding="utf-8")
+            for anchor in re.findall(r'<a id="(s-[a-f0-9]+)"></a>', text):
+                details[anchor] = path
+        modules = sum(node.cls == "ModuleScript" for node in nodes)
+        summaries.append(f"- [{md(shorten(group, 100))}]({quote(paths[0])}) — {len(nodes)} script, {modules} ModuleScript; {len(paths)} trang chi tiết.")
+    overview = pages(directory, "index/overview", "Các nhóm thư mục", [entry.replace("](index/", "](") for entry in summaries])
+    index = "# Potassium reference\n\n"
+    index += f"{len(export.scripts)} file đọc được; {sum(n.cls == 'ModuleScript' for n in export.scripts)} ModuleScript; {len(graph['remotes'])} remote/bindable.\n\n"
+    index += f"Require đã nối: **{rate(graph['stats']['require'])}**. Remote usage đã nối: **{rate(graph['stats']['remote'])}**.\n\n"
+    index += f"Source thiếu: {graph['stats']['missingSources']}; file phân tích đầy đủ: {graph['stats']['fullyParsedFiles']}; một phần/không hỗ trợ: {graph['stats']['partialOrUnsupportedFiles']}.\n\n"
+    tovek_meta = export.manifest.get("tovek") if isinstance(export.manifest, dict) else None
+    if isinstance(tovek_meta, dict) and tovek_meta.get("uniqueBytecodes", 0) > 0:
+        t_strict = tovek_meta.get("recoveredStrict", 0)
+        t_disp = tovek_meta.get("recoveredDispatcher", 0)
+        t_fb = tovek_meta.get("recoveredFallback", 0)
+        t_disasm = tovek_meta.get("recoveredDisasm", 0)
+        t_unpacked = tovek_meta.get("unpackedContainers", 0)
+        t_fail = tovek_meta.get("failed", 0)
+        t_hits = (tovek_meta.get("cache") or {}).get("hits", 0)
+        t_ver = tovek_meta.get("toolVersion") or tovek_meta.get("mode") or "offline"
+        extra_bits = []
+        if t_disasm:
+            extra_bits.append(f"{t_disasm} bytecode-disasm")
+        if t_unpacked:
+            extra_bits.append(f"{t_unpacked} RSB1/Zstd unpacked")
+        extra_str = (", " + ", ".join(extra_bits)) if extra_bits else ""
+        index += f"Offline decompiler ({md(str(t_ver))}): recovered {t_strict} strict, {t_disp} dispatcher, {t_fb} fallback{extra_str}; failed {t_fail}; cache hits {t_hits}.\n\n"
+    index += "AI Agent Start Here: [GAME-BRAIN.md](GAME-BRAIN.md) · [FLOWS.md](FLOWS.md) · [PROTOCOL.md](PROTOCOL.md) · [MECHANICS.md](MECHANICS.md) · [AGENT-QUICKSTART.md](AGENT-QUICKSTART.md).\n\n"
+    index += "Đọc [CHANGES.md](CHANGES.md) trước, rồi [REMOTES.md](REMOTES.md), [UNRESOLVED.md](UNRESOLVED.md) hoặc header source.\n\n"
+    index += f"[Toàn bộ nhóm thư mục]({quote(overview[0])}).\n\n"
+    index += "Bản sao chỉ phục vụ đọc. Số dòng source = số dòng bản sao − 10. Tên hậu tố không làm mất tên gốc trong graph.json.\n\n"
+    index += "Liên kết là bằng chứng tĩnh trong source, không chứng minh nhánh đã chạy. File lỗi cú pháp/nguồn thiếu được ghi riêng; phần đó có thể chứa thêm tham chiếu chưa đếm được. Mục tiêu 95% không phải bảo đảm độ chính xác hay độ bao phủ runtime.\n"
+    write_file(directory, "INDEX.md", bounded_preview(index + "\n", summaries[:20]))
+
+    grouped_edges = collections.defaultdict(list)
+    for edge in graph["edges"]:
+        if edge["kind"] == "remote":
+            grouped_edges[edge["target"]].append(edge)
+    remote_entries = []
+    for remote in graph["remotes"]:
+        node = export.nodes[remote["id"]]
+        entry = f"## {md(node.logical)}\n\n{md(node.cls)} — {md(remote['server'])}.\n\n"
+        for mode, label in (("send", "Gửi/gọi"), ("listen", "Nghe"), ("handler", "Gán callback"), ("reference", "Chỉ tham chiếu"), ("clear-handler", "Gỡ callback")):
+            edges = [edge for edge in grouped_edges[node.id] if edge["mode"] == mode]
+            entry += f"{label}:\n\n" + ("\n".join(f"- {md(export.nodes[edge['source']].logical)}:{edge['line']} — {md(edge['api'])}; {edge['direction']}" for edge in edges) or "- Chưa xác định.") + "\n\n"
+        remote_entries.append(entry)
+    remote_pages = pages(directory, "remotes/list", "Chi tiết remote và bindable", remote_entries, "Các dòng bên dưới là dòng ở source gốc. Chỉ tham chiếu event không được tính là đã đăng ký nghe.")
+    remote_doc = f"# Remotes\n\n{len(graph['remotes'])} remote/bindable; usage nối được {rate(graph['stats']['remote'])}.\n\n[Danh sách đầy đủ]({quote(remote_pages[0])}) ({len(remote_pages)} trang).\n\n"
+    preview = [f"- {md(shorten(export.nodes[item['id']].logical, 160))} — gửi {len(item['senders'])}, nghe/callback {len(item['listeners'])}; {md(item['server'])}." for item in graph["remotes"][:20]]
+    write_file(directory, "REMOTES.md", bounded_preview(remote_doc, preview))
+
+    unresolved_entries = [f"## {md(export.nodes[item['script']].logical)}:{item['line']}\n\n{item['kind']}: {md(item['reason'])}\n\n<pre>{html.escape(item['code'])}</pre>" for item in graph["unresolved"]]
+    unresolved_pages = pages(directory, "unresolved/list", "Tham chiếu chưa nối được", unresolved_entries)
+    write_file(directory, "UNRESOLVED.md", f"# Unresolved\n\n{len(graph['unresolved'])} mục. [Tất cả, kèm code và dòng gốc]({quote(unresolved_pages[0])}).\n\nKhông đoán đích; không chạy mã để tìm đích.\n")
+
+    change_entries = []
+    for item in graph["changes"]:
+        detail = json.dumps(item["detail"], ensure_ascii=False, sort_keys=True) if not isinstance(item["detail"], str) else item["detail"]
+        change_entries.append(f"## {'CẢNH BÁO WATCH — ' if item['watch'] else ''}{md(item['path'])}\n\n{item['kind']} ({item['collection']}): {md(detail)}")
+    change_pages = pages(directory, "changes/list", "Chi tiết thay đổi", change_entries)
+    message = "Không có thay đổi đã xác định." if graph["comparisonProvided"] else "Chưa cung cấp snapshot cũ. Lần này tạo baseline; không diễn giải tất cả file thành mới thêm."
+    change_doc = f"# Changes\n\n{message if not graph['changes'] else str(len(graph['changes'])) + ' thay đổi; watchlist được xếp trước.'}\n\n[Chi tiết đầy đủ]({quote(change_pages[0])}).\n\n"
+    change_preview = []
+    for item in graph["changes"][:20]:
+        detail = json.dumps(item["detail"], ensure_ascii=False, sort_keys=True) if not isinstance(item["detail"], str) else item["detail"]
+        change_preview.append(f"- {'**CẢNH BÁO WATCH** ' if item['watch'] else ''}{md(shorten(item['path'], 160))}: {item['kind']} — {md(detail[:300])}")
+    write_file(directory, "CHANGES.md", bounded_preview(change_doc, change_preview))
+    write_file(directory, "watch.txt", "# Effective watchlist; supply --watch from outside _ref to preserve manual edits.\n" + "\n".join(graph["watch"]) + ("\n" if graph["watch"] else ""))
+
+    # --- AI-Agent Suite: PROTOCOL.md + protocol/list*.md ---
+    proto_entries = []
+    for pitem in graph["protocol"]:
+        entry = f"## {md(pitem['logicalPath'])}\n\n"
+        entry += f"Class: {md(pitem['className'])} — {md(pitem['server'])}.\n\n"
+        if pitem["commands"]:
+            cmds = ", ".join(f"`{_clean_inline(c, 48)}`" for c in pitem["commands"][:24])
+            entry += f"Detected literal commands/actions ({len(pitem['commands'])}): {cmds}\n\n"
+        if pitem["sends"]:
+            entry += "Senders & static payload shapes:\n\n"
+            for s in pitem["sends"][:40]:
+                args_str = ", ".join(_clean_inline(a, 36) for a in s["argShapes"])
+                if s["argCount"] > len(s["argShapes"]):
+                    args_str += ", ..."
+                src_node = export.nodes[s["script"]]
+                entry += f"- {md(src_node.logical)}:{s['line']} — `{md(s['api'])}({md(args_str)})` ({s['direction']})\n"
+            if len(pitem["sends"]) > 40:
+                entry += f"- ... and {len(pitem['sends']) - 40} more call sites.\n"
+            entry += "\n"
+        if pitem["listeners"]:
+            entry += "Listeners & handler parameter signatures:\n\n"
+            for l in pitem["listeners"][:40]:
+                src_node = export.nodes[l["script"]]
+                sig = f"function({', '.join(_clean_inline(x, 24) for x in l['params'])})" if l["params"] is not None else "callback ref"
+                entry += f"- {md(src_node.logical)}:{l['line']} — `{md(l['api'])}` -> `{md(sig)}` ({l['direction']})\n"
+            if len(pitem["listeners"]) > 40:
+                entry += f"- ... and {len(pitem['listeners']) - 40} more listener sites.\n"
+            entry += "\n"
+        if pitem.get("observedSamples"):
+            entry += "Observed runtime samples `[observed-runtime]`:\n\n"
+            for obs in pitem["observedSamples"]:
+                caller_s = f" from {md(obs['caller'])}" if obs.get("caller") else ""
+                entry += f"- `{md(obs['api'])}({md(obs['args'])})` ({md(obs['direction'])}{caller_s})\n"
+            entry += "\n"
+        proto_entries.append(entry.strip())
+    proto_pages = pages(
+        directory,
+        "protocol/list",
+        "Static Remote Protocol Specification",
+        proto_entries,
+        "Statically inferred argument shapes, literal action strings, and handler parameter names from source code. Runtime spy samples, when provided via --spy-log, are explicitly marked [observed-runtime].",
+    )
+    cmd_remotes = [p for p in graph["protocol"] if p["commands"]]
+    obs_remotes = [p for p in graph["protocol"] if p.get("observedSamples")]
+    obs_note = f"; {len(obs_remotes)} enriched with `[observed-runtime]` spy samples" if obs_remotes else ""
+    proto_doc = (
+        "# Remote Protocol Specification\n\n"
+        f"{len(graph['protocol'])}/{len(graph['remotes'])} remotes/bindables have linked call/listener contracts; "
+        f"{len(cmd_remotes)} carry literal string command/action discriminators{obs_note}.\n\n"
+        f"[Full per-remote protocol contracts]({quote(proto_pages[0])}) ({len(proto_pages)} page(s)) · "
+        "[Game Brain](GAME-BRAIN.md) · [Flows](FLOWS.md) · [Mechanics](MECHANICS.md) · [Remotes](REMOTES.md).\n\n"
+        "## Top Active Remotes & Detected Commands\n\n"
+    )
+    proto_preview = []
+    for pitem in graph["protocol"][:25]:
+        cmd_note = ""
+        if pitem["commands"]:
+            shown = ", ".join(_clean_inline(c, 28) for c in pitem["commands"][:5])
+            more = f" +{len(pitem['commands']) - 5}" if len(pitem["commands"]) > 5 else ""
+            cmd_note = f"; commands: `{md(shown)}{more}`"
+        proto_preview.append(
+            f"- **{md(shorten(pitem['logicalPath'], 110))}** ({md(pitem['className'])}) — "
+            f"{len(pitem['sends'])} send, {len(pitem['listeners'])} listen{cmd_note}"
+        )
+    if not proto_preview:
+        proto_preview.append("- No statically linked remote protocol contracts detected in this export.")
+    write_file(directory, "PROTOCOL.md", bounded_preview(proto_doc, proto_preview))
+
+    # --- AI-Agent Suite: MECHANICS.md + mechanics/list*.md ---
+    mech = graph["mechanics"]
+    live_ctx = mech.get("gameContext") if isinstance(mech.get("gameContext"), dict) else None
+    mech_entries = []
+    if mech["tags"]:
+        lines_out = ["## CollectionService Tags (Static Code)\n"]
+        for tag, uses in sorted(mech["tags"].items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            locs = ", ".join(f"{md(shorten(export.nodes[u['script']].logical, 70))}:{u['line']} ({u['api']})" for u in uses[:6])
+            extra = f" +{len(uses) - 6} more" if len(uses) > 6 else ""
+            lines_out.append(f"- `{md(_clean_inline(tag, 60))}` ({len(uses)}): {locs}{extra}")
+        mech_entries.append("\n".join(lines_out))
+    if mech["attributes"]:
+        lines_out = ["## Runtime Attributes (GetAttribute / SetAttribute)\n"]
+        for attr, uses in sorted(mech["attributes"].items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            locs = ", ".join(f"{md(shorten(export.nodes[u['script']].logical, 70))}:{u['line']} ({u['api']})" for u in uses[:5])
+            extra = f" +{len(uses) - 5} more" if len(uses) > 5 else ""
+            lines_out.append(f"- `{md(_clean_inline(attr, 60))}` ({len(uses)}): {locs}{extra}")
+        mech_entries.append("\n".join(lines_out))
+    if mech["keybinds"]:
+        lines_out = ["## Player Inputs & Keybinds\n"]
+        for key, uses in sorted(mech["keybinds"].items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            locs = ", ".join(f"{md(shorten(export.nodes[u['script']].logical, 70))}:{u['line']}" for u in uses[:5])
+            extra = f" +{len(uses) - 5} more" if len(uses) > 5 else ""
+            lines_out.append(f"- `{md(_clean_inline(key, 60))}` ({len(uses)}): {locs}{extra}")
+        mech_entries.append("\n".join(lines_out))
+    if mech["loops"]:
+        lines_out = ["## Active Game Loops (RunService)\n"]
+        for item in mech["loops"][:120]:
+            lbl = f" (`{md(_clean_inline(item['label'], 48))}`)" if item["label"] else ""
+            lines_out.append(f"- {md(export.nodes[item['script']].logical)}:{item['line']} — `{md(item['api'])}`{lbl}")
+        if len(mech["loops"]) > 120:
+            lines_out.append(f"- ... and {len(mech['loops']) - 120} more loop bindings.")
+        mech_entries.append("\n".join(lines_out))
+    if mech["marketplaceIds"]:
+        lines_out = ["## MarketplaceService Product / GamePass IDs\n"]
+        for mid, uses in sorted(mech["marketplaceIds"].items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            locs = ", ".join(f"{md(shorten(export.nodes[u['script']].logical, 70))}:{u['line']} ({u['api']})" for u in uses[:5])
+            lines_out.append(f"- `{mid}`: {locs}")
+        mech_entries.append("\n".join(lines_out))
+    if mech["dataTables"]:
+        lines_out = ["## Pure-Data / Config Table Modules\n"]
+        for tbl in mech["dataTables"][:80]:
+            keys_s = ", ".join(_clean_inline(k, 24) for k in tbl["sampleKeys"][:8])
+            lines_out.append(f"- [{md(shorten(tbl['logicalPath'], 90))}](../{quote(tbl['readableFile'])}) — {tbl['entries']} entries" + (f"; keys: `{md(keys_s)}`" if keys_s else ""))
+        mech_entries.append("\n".join(lines_out))
+    if mech["services"]:
+        lines_out = ["## Core Roblox Services Used\n"]
+        for svc, sids in sorted(mech["services"].items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            sample = ", ".join(md(shorten(export.nodes[s].logical, 60)) for s in sids[:6])
+            more = f" +{len(sids) - 6} more" if len(sids) > 6 else ""
+            lines_out.append(f"- **{md(svc)}** ({len(sids)} scripts): {sample}{more}")
+        mech_entries.append("\n".join(lines_out))
+    mech_pages = pages(
+        directory,
+        "mechanics/list",
+        "Game Mechanics Surface Index",
+        mech_entries,
+        "Static code inventory of CollectionService tags, instance attributes, player controls, RunService loops, Marketplace IDs, data tables, and core Roblox services.",
+    )
+    mech_doc = (
+        "# Game Mechanics Surface Index\n\n"
+        f"Static inventory: **{len(mech['tags'])}** CollectionService tags, **{len(mech['attributes'])}** runtime attributes, "
+        f"**{len(mech['keybinds'])}** input/keybind signals, **{len(mech['loops'])}** RunService loops, "
+        f"**{len(mech['marketplaceIds'])}** Marketplace IDs, **{len(mech['dataTables'])}** config/data modules.\n\n"
+        f"[Full mechanics index]({quote(mech_pages[0])}) ({len(mech_pages)} page(s)) · "
+        "[Game Brain](GAME-BRAIN.md) · [Protocol](PROTOCOL.md) · [Index](INDEX.md).\n\n"
+    )
+    mech_preview = []
+    if live_ctx:
+        live_tags = live_ctx.get("collectionTags") if isinstance(live_ctx.get("collectionTags"), list) else []
+        live_attrs = live_ctx.get("playerAttributes") if isinstance(live_ctx.get("playerAttributes"), dict) else {}
+        live_ls = live_ctx.get("leaderstats") if isinstance(live_ctx.get("leaderstats"), list) else []
+        live_conns = live_ctx.get("runtimeConnections") if isinstance(live_ctx.get("runtimeConnections"), list) else []
+        live_mods = live_ctx.get("loadedModules") if isinstance(live_ctx.get("loadedModules"), list) else []
+        live_runs = live_ctx.get("runningScripts") if isinstance(live_ctx.get("runningScripts"), list) else []
+        live_vals = live_ctx.get("configValues") if isinstance(live_ctx.get("configValues"), list) else []
+        live_prompts = live_ctx.get("proximityPrompts") if isinstance(live_ctx.get("proximityPrompts"), list) else []
+        live_btns = live_ctx.get("uiButtons") if isinstance(live_ctx.get("uiButtons"), list) else []
+        if any((live_tags, live_attrs, live_ls, live_conns, live_mods, live_runs, live_vals, live_prompts, live_btns)):
+            mech_preview.append("## Live Export Context Snapshot\n")
+            if live_ls:
+                ls_s = ", ".join(f"{md(_clean_inline(x.get('name', '?'), 32))} ({md(str(x.get('className', '?')))})" for x in live_ls[:15] if isinstance(x, dict))
+                mech_preview.append(f"- **leaderstats**: {ls_s}")
+            if live_attrs:
+                at_s = ", ".join(f"{md(_clean_inline(k, 32))}:{md(str(v.get('type', '?')))}" for k, v in sorted(live_attrs.items())[:15] if isinstance(v, dict))
+                mech_preview.append(f"- **LocalPlayer attributes ({len(live_attrs)})**: {at_s}")
+            if live_tags:
+                tg_s = ", ".join(f"{md(_clean_inline(t.get('tag', '?'), 32))} ({t.get('count', 0)})" for t in live_tags[:15] if isinstance(t, dict))
+                mech_preview.append(f"- **Live CollectionService tags ({len(live_tags)})**: {tg_s}")
+            if live_conns or live_mods or live_runs:
+                mech_preview.append(
+                    f"- **Live runtime telemetry**: {len(live_conns)} active remote/bindable connections (`getconnections`), "
+                    f"{len(live_mods)} loaded modules, {len(live_runs)} running scripts"
+                )
+            if live_vals:
+                val_s = ", ".join(
+                    f"{md(_clean_inline(str(v.get('path', '')).split('.')[-1], 24))}={md(_clean_inline(str(v.get('value', 'cfg')), 20))}"
+                    for v in live_vals[:10] if isinstance(v, dict)
+                )
+                mech_preview.append(f"- **Live ValueBase/Config tuning ({len(live_vals)})**: {val_s}")
+            if live_prompts:
+                pr_s = ", ".join(
+                    f"`{md(_clean_inline(str(p.get('actionText') or p.get('objectText') or p.get('path', '?')), 28))}`"
+                    for p in live_prompts[:10] if isinstance(p, dict)
+                )
+                mech_preview.append(f"- **World ProximityPrompts ({len(live_prompts)})**: {pr_s}")
+            if live_btns:
+                labeled = [b for b in live_btns if isinstance(b, dict) and b.get("text")]
+                bt_s = ", ".join(f"`{md(_clean_inline(str(b.get('text')), 22))}`" for b in labeled[:12])
+                mech_preview.append(f"- **UI Buttons ({len(live_btns)} total, {len(labeled)} labeled)**: {bt_s or 'image buttons'}")
+            mech_preview.append("")
+    if mech["tags"]:
+        mech_preview.append("## Top CollectionService Tags (Static)\n")
+        for tag, uses in sorted(mech["tags"].items(), key=lambda kv: (-len(kv[1]), kv[0]))[:12]:
+            mech_preview.append(f"- `{md(_clean_inline(tag, 50))}` — {len(uses)} reference(s)")
+        mech_preview.append("")
+    if mech["attributes"]:
+        mech_preview.append("## Top Instance Attributes (Static)\n")
+        for attr, uses in sorted(mech["attributes"].items(), key=lambda kv: (-len(kv[1]), kv[0]))[:12]:
+            mech_preview.append(f"- `{md(_clean_inline(attr, 50))}` — {len(uses)} reference(s)")
+        mech_preview.append("")
+    if mech["keybinds"]:
+        mech_preview.append("## Top Controls & Keybinds\n")
+        for key, uses in sorted(mech["keybinds"].items(), key=lambda kv: (-len(kv[1]), kv[0]))[:12]:
+            mech_preview.append(f"- `{md(_clean_inline(key, 50))}` — {len(uses)} reference(s)")
+        mech_preview.append("")
+    if mech["dataTables"]:
+        mech_preview.append("## Largest Data / Config Modules\n")
+        for tbl in mech["dataTables"][:10]:
+            keys_s = ", ".join(_clean_inline(k, 20) for k in tbl["sampleKeys"][:6])
+            mech_preview.append(f"- [{md(shorten(tbl['logicalPath'], 80))}]({quote(tbl['readableFile'])}) — {tbl['entries']} entries" + (f" (`{md(keys_s)}`)" if keys_s else ""))
+    write_file(directory, "MECHANICS.md", bounded_preview(mech_doc, mech_preview))
+
+    # --- AI-Agent Suite: GAME-BRAIN.md (llms.txt-style Executive Onboarding) ---
+    clone_set = set((graph.get("dedup") or {}).get("canonicalMap") or {})
+    place_id = export.manifest.get("placeId") if isinstance(export.manifest, dict) else None
+    place_line = f"PlaceId `{place_id}` · " if isinstance(place_id, int) and place_id > 0 else ""
+    module_count = sum(n.cls == "ModuleScript" for n in export.scripts)
+    local_count = sum(n.cls == "LocalScript" for n in export.scripts)
+    server_count = sum(n.cls == "Script" for n in export.scripts)
+    rb = graph["stats"].get("remoteBreakdown") or {}
+    net_m = rb.get("network")
+    bind_m = rb.get("bindable")
+    remote_detail = ""
+    if isinstance(net_m, dict) and net_m.get("total"):
+        remote_detail += f" (network **{rate(net_m)}**"
+        if isinstance(bind_m, dict) and bind_m.get("total"):
+            remote_detail += f", bindables **{rate(bind_m)}**"
+        if rb.get("inferred"):
+            remote_detail += f", {rb['inferred']} inferred-child"
+        remote_detail += ")"
+    dedup_note = f", {len(clone_set)} runtime clones collapsed" if clone_set else ""
+    brain = (
+        "# Game Brain — AI Architecture Overview\n\n"
+        f"{place_line}{len(export.scripts)} scripts ({module_count} ModuleScript, {local_count} LocalScript, {server_count} Script{dedup_note}) · "
+        f"{len(graph['remotes'])} remotes/bindables.\n\n"
+        f"- **Static link coverage**: requires **{rate(graph['stats']['require'])}**, remotes **{rate(graph['stats']['remote'])}**{remote_detail}.\n"
+        f"- **Parse health**: {graph['stats']['fullyParsedFiles']} fully parsed, {graph['stats']['partialOrUnsupportedFiles']} partial/unsupported, {graph['stats']['missingSources']} missing source.\n"
+    )
+    if isinstance(tovek_meta, dict) and tovek_meta.get("uniqueBytecodes", 0) > 0:
+        t_rec = (
+            tovek_meta.get("recoveredStrict", 0)
+            + tovek_meta.get("recoveredDispatcher", 0)
+            + tovek_meta.get("recoveredFallback", 0)
+            + tovek_meta.get("recoveredDisasm", 0)
+        )
+        t_dis = tovek_meta.get("recoveredDisasm", 0)
+        t_unp = tovek_meta.get("unpackedContainers", 0)
+        extra_t = []
+        if t_dis:
+            extra_t.append(f"{t_dis} disasm")
+        if t_unp:
+            extra_t.append(f"{t_unp} unpacked")
+        extra_t_s = (", " + ", ".join(extra_t)) if extra_t else ""
+        brain += (
+            f"- **Offline decompiler**: {md(str(tovek_meta.get('toolVersion') or tovek_meta.get('mode') or 'Tovek'))} "
+            f"recovered {t_rec}/{tovek_meta.get('uniqueBytecodes', 0)} unique bytecodes (failed {tovek_meta.get('failed', 0)}{extra_t_s}).\n"
+        )
+    brain += (
+        "\n## Start Here (Recommended Agent Reading Order)\n\n"
+        "1. [GAME-BRAIN.md](GAME-BRAIN.md) — Core hub modules, subsystem map, top remotes, and data tables (this file).\n"
+        "2. [FLOWS.md](FLOWS.md) — End-to-end Input/UI/Loop -> Remote chains, cross-module call graph hotspots, and combat/physics signals.\n"
+        "3. [PROTOCOL.md](PROTOCOL.md) — Client/server remote contracts, literal command strings, payload shapes, and handler signatures.\n"
+        "4. [MECHANICS.md](MECHANICS.md) — CollectionService tags, runtime attributes, controls/keybinds, RunService loops, and config tables.\n"
+        "5. [AGENT-QUICKSTART.md](AGENT-QUICKSTART.md) — Instant CLI `--query` & MCP server (`--mcp`) setup for AI coding agents.\n"
+        "6. [REMOTES.md](REMOTES.md) · [INDEX.md](INDEX.md) · [CHANGES.md](CHANGES.md) · [UNRESOLVED.md](UNRESOLVED.md).\n\n"
+    )
+    brain_lines = []
+    # Subsystem Mermaid Flowchart (top 14 deduplicated edges by traffic)
+    sub_edges = collections.Counter()
+    for e in graph["edges"]:
+        if e["source"] in clone_set:
+            continue
+        src_n = export.nodes.get(e["source"])
+        tgt_n = export.nodes.get(e["target"])
+        if src_n is None or tgt_n is None:
+            continue
+        s_sub = _subsystem_name(src_n)
+        t_sub = _subsystem_name(tgt_n)
+        if s_sub != t_sub:
+            sub_edges[(s_sub, t_sub, e["kind"])] += 1
+    if sub_edges:
+        top_sub = sorted(sub_edges.items(), key=lambda kv: (-kv[1], kv[0]))[:14]
+        sub_names = sorted({k[0] for k, _ in top_sub} | {k[1] for k, _ in top_sub})
+        sub_ids = {name: f"S{idx}" for idx, name in enumerate(sub_names)}
+        brain_lines.append("## Subsystem Dependency Map\n")
+        brain_lines.append("```mermaid")
+        brain_lines.append("flowchart LR")
+        for name, sid in sub_ids.items():
+            safe_lbl = _clean_inline(name, 40).replace('"', "'").replace("[", "(").replace("]", ")")
+            brain_lines.append(f'    {sid}["{safe_lbl}"]')
+        for (s_sub, t_sub, kind), cnt in top_sub:
+            arrow = f"-->|{cnt} req|" if kind == "require" else f"-.->|{cnt} rem|"
+            brain_lines.append(f"    {sub_ids[s_sub]} {arrow} {sub_ids[t_sub]}")
+        brain_lines.append("```\n")
+    gameplay_hubs = [h for h in graph["hubs"] if not h.get("isLibrary")]
+    library_hubs = [h for h in graph["hubs"] if h.get("isLibrary")]
+    if gameplay_hubs or library_hubs:
+        brain_lines.append("## Core Hub Modules (Gameplay — Ranked by PageRank & Fan-In)\n")
+        shown_hubs = gameplay_hubs[:15] if gameplay_hubs else library_hubs[:15]
+        for hub in shown_hubs:
+            exps = ", ".join(_clean_inline(fn, 24) for fn in hub["exports"][:5])
+            more_e = f" +{hub['exportCount'] - 5}" if hub["exportCount"] > 5 else ""
+            exp_txt = f" — exports: `{md(exps)}{more_e}`" if exps else ""
+            brain_lines.append(
+                f"- [{md(shorten(hub['logicalPath'], 85))}]({quote(hub['readableFile'])}) "
+                f"(used by **{hub['requiredByCount']}**, req {hub['requiresCount']}){exp_txt}"
+            )
+        if gameplay_hubs and library_hubs:
+            lib_brief = ", ".join(
+                f"`{md(shorten(h['logicalPath'].split('/')[-1], 24))}` ({h['requiredByCount']})"
+                for h in sorted(library_hubs, key=lambda x: (-x["requiredByCount"], x["logicalPath"]))[:6]
+            )
+            brain_lines.append(f"\n> Library/Package hubs separated from gameplay list ({len(library_hubs)}): {lib_brief}")
+        brain_lines.append("")
+    if graph["protocol"]:
+        brain_lines.append("## Top Active Remotes\n")
+        for pitem in graph["protocol"][:10]:
+            cmd_txt = ""
+            if pitem["commands"]:
+                cmds = ", ".join(_clean_inline(c, 22) for c in pitem["commands"][:4])
+                cmd_txt = f" — cmds: `{md(cmds)}`"
+            inf_tag = " [inferred]" if pitem.get("inferred") else ""
+            brain_lines.append(
+                f"- **{md(shorten(pitem['logicalPath'], 85))}** ({md(pitem['className'])}{inf_tag}, "
+                f"{len(pitem['sends'])} send / {len(pitem['listeners'])} listen){cmd_txt}"
+            )
+        brain_lines.append("")
+    gameplay_tables = [t for t in mech["dataTables"] if not t.get("isLibrary")]
+    if gameplay_tables:
+        brain_lines.append("## Key Data / Config Modules\n")
+        for tbl in gameplay_tables[:8]:
+            keys_s = ", ".join(_clean_inline(k, 20) for k in tbl["sampleKeys"][:5])
+            brain_lines.append(
+                f"- [{md(shorten(tbl['logicalPath'], 85))}]({quote(tbl['readableFile'])}) "
+                f"({tbl['entries']} entries" + (f": `{md(keys_s)}`" if keys_s else "") + ")"
+            )
+        brain_lines.append("")
+    if live_ctx and isinstance(live_ctx.get("services"), dict):
+        svc_lines = []
+        for sname in ("ReplicatedStorage", "Workspace", "StarterGui"):
+            sinfo = live_ctx["services"].get(sname)
+            if isinstance(sinfo, dict) and sinfo.get("childCount", 0) > 0:
+                tops = [c.get("name", "") for c in (sinfo.get("topChildren") or [])[:8] if isinstance(c, dict) and c.get("name")]
+                svc_lines.append(f"- **{sname}** ({sinfo.get('childCount', 0)} children): `{md(_clean_inline(', '.join(tops), 100))}`")
+        if svc_lines:
+            brain_lines.append("## Live World & Service Layout\n")
+            brain_lines.extend(svc_lines)
+            brain_lines.append("")
+    write_file(directory, "GAME-BRAIN.md", bounded_preview(brain, brain_lines))
+
+    # --- AI-Agent Suite: FLOWS.md + flows/list*.md ---
+    gameplay_call_counts = collections.Counter()
+    gameplay_call_callers = collections.defaultdict(set)
+    lib_call_counts = collections.Counter()
+    lib_call_callers = collections.defaultdict(set)
+    for mc in graph["moduleCalls"]:
+        if mc["source"] in clone_set:
+            continue
+        tgt_node = export.nodes[mc["target"]]
+        key = (tgt_node.logical, mc["symbol"])
+        if _is_library_node(tgt_node):
+            lib_call_counts[key] += 1
+            lib_call_callers[key].add(mc["source"])
+        else:
+            gameplay_call_counts[key] += 1
+            gameplay_call_callers[key].add(mc["source"])
+    top_gameplay_calls = sorted(gameplay_call_counts.items(), key=lambda kv: (-len(gameplay_call_callers[kv[0]]), -kv[1], kv[0]))
+    top_lib_calls = sorted(lib_call_counts.items(), key=lambda kv: (-len(lib_call_callers[kv[0]]), -kv[1], kv[0]))
+
+    dedup_signals = {}
+    for sig, uses in mech["gameplaySignals"].items():
+        filtered = [u for u in uses if u["script"] not in clone_set]
+        dedup_signals[sig] = filtered if filtered else uses
+
+    flow_entries = []
+    for fl in graph["flows"][:120]:
+        clone_badge = f" *(+{fl['runtimeClones']} runtime clone)*" if fl.get("runtimeClones") else ""
+        parts = [f"## [{md(fl['logicalPath'])}](../{quote(fl['readableFile'])}){clone_badge}\n"]
+        if fl["triggers"]:
+            parts.append("- **Triggers**: " + ", ".join(f"`{md(_clean_inline(t, 40))}`" for t in fl["triggers"]))
+        if fl["remotesSent"]:
+            parts.append("- **Sends Remotes**: " + ", ".join(f"`{md(_clean_inline(r, 60))}`" for r in fl["remotesSent"]))
+        if fl["remotesListened"]:
+            parts.append("- **Listens Remotes**: " + ", ".join(f"`{md(_clean_inline(r, 60))}`" for r in fl["remotesListened"]))
+        if fl["moduleCalls"]:
+            parts.append("- **Calls Module Symbols**: " + ", ".join(f"`{md(_clean_inline(c, 45))}`" for c in fl["moduleCalls"]))
+        if fl["gameplaySignals"]:
+            parts.append("- **Gameplay/Physics Signals**: " + ", ".join(f"`{md(_clean_inline(s, 32))}`" for s in fl["gameplaySignals"]))
+        if fl["attributes"]:
+            parts.append("- **Attributes Touched**: " + ", ".join(f"`{md(_clean_inline(a, 32))}`" for a in fl["attributes"]))
+        flow_entries.append("\n".join(parts))
+    if top_gameplay_calls:
+        call_block = ["## Cross-Module Function Call Hotspots (Gameplay)\n"]
+        for (mod_path, sym), total_c in top_gameplay_calls[:60]:
+            call_block.append(f"- `{md(shorten(mod_path, 70))}.{md(_clean_inline(sym, 40))}` — {total_c} call(s) across {len(gameplay_call_callers[(mod_path, sym)])} script(s)")
+        flow_entries.append("\n".join(call_block))
+    if top_lib_calls:
+        lib_block = ["## Library / Package Symbol Calls\n"]
+        for (mod_path, sym), total_c in top_lib_calls[:25]:
+            lib_block.append(f"- `{md(shorten(mod_path, 70))}.{md(_clean_inline(sym, 40))}` — {total_c} call(s) across {len(lib_call_callers[(mod_path, sym)])} script(s)")
+        flow_entries.append("\n".join(lib_block))
+    if dedup_signals:
+        sig_block = ["## Gameplay, Combat & Physics Signals\n"]
+        for sig, uses in sorted(dedup_signals.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            sample = ", ".join(f"{md(shorten(export.nodes[u['script']].logical, 60))}:{u['line']}" for u in uses[:6])
+            extra = f" +{len(uses) - 6} more" if len(uses) > 6 else ""
+            sig_block.append(f"- `{md(sig)}` ({len(uses)}): {sample}{extra}")
+        flow_entries.append("\n".join(sig_block))
+    flow_pages = pages(
+        directory,
+        "flows/list",
+        "Execution Flows & Cross-Module Call Graph",
+        flow_entries,
+        "Static correlation of UI/input/loop triggers, outbound remotes, cross-module function calls, and character/combat signals (runtime GUI/character clones deduplicated).",
+    )
+    trigger_remote_count = sum(1 for f in graph["flows"] if f["triggers"] and f["remotesSent"])
+    total_gameplay_calls = sum(gameplay_call_counts.values())
+    clone_flow_note = f" ({len(clone_set)} runtime clones collapsed)" if clone_set else ""
+    flows_doc = (
+        "# Execution Flows & Cross-Module Call Graph\n\n"
+        f"**{len(graph['flows'])}** unique flow scripts{clone_flow_note} (**{trigger_remote_count}** directly link Input/UI/Loop triggers to outbound Remotes); "
+        f"**{total_gameplay_calls}** gameplay cross-module calls (**{len(gameplay_call_counts)}** symbols, plus {sum(lib_call_counts.values())} library calls); "
+        f"**{len(dedup_signals)}** gameplay/physics signal types.\n\n"
+        f"[Full execution flows & call graph]({quote(flow_pages[0])}) ({len(flow_pages)} page(s)) · "
+        "[Game Brain](GAME-BRAIN.md) · [Protocol](PROTOCOL.md) · [Mechanics](MECHANICS.md).\n\n"
+    )
+    flows_preview = []
+    if graph["flows"]:
+        flows_preview.append("## Top Input / UI / Loop -> Remote Chains\n")
+        for fl in graph["flows"][:14]:
+            trig_s = ", ".join(_clean_inline(t, 24) for t in fl["triggers"][:3]) or "direct"
+            rem_s = ", ".join(_clean_inline(r.split("/")[-1], 24) for r in fl["remotesSent"][:3]) or "none"
+            c_tag = f" (+{fl['runtimeClones']}c)" if fl.get("runtimeClones") else ""
+            flows_preview.append(
+                f"- [{md(shorten(fl['logicalPath'], 64))}]({quote(fl['readableFile'])}){c_tag} — "
+                f"`{md(trig_s)}` -> `{md(rem_s)}`"
+            )
+        flows_preview.append("")
+    if top_gameplay_calls or top_lib_calls:
+        flows_preview.append("## Most-Called Cross-Module Symbols (Gameplay)\n")
+        shown_calls = top_gameplay_calls[:14] if top_gameplay_calls else top_lib_calls[:14]
+        shown_callers = gameplay_call_callers if top_gameplay_calls else lib_call_callers
+        for (mod_path, sym), total_c in shown_calls:
+            flows_preview.append(
+                f"- `{md(shorten(mod_path.split('/')[-1], 32))}.{md(_clean_inline(sym, 32))}` "
+                f"— **{total_c}** call(s) from {len(shown_callers[(mod_path, sym)])} script(s)"
+            )
+        if top_gameplay_calls and top_lib_calls:
+            lib_s = ", ".join(
+                f"`{md(shorten(mp.split('/')[-1], 20))}.{md(_clean_inline(s, 20))}` ({c})"
+                for (mp, s), c in top_lib_calls[:5]
+            )
+            flows_preview.append(f"\n> Library/Package symbols separated ({len(top_lib_calls)}): {lib_s}")
+        flows_preview.append("")
+    if dedup_signals:
+        flows_preview.append("## Gameplay / Combat / Physics Signals\n")
+        for sig, uses in sorted(dedup_signals.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:10]:
+            flows_preview.append(f"- `{md(sig)}` — {len(uses)} reference(s)")
+    write_file(directory, "FLOWS.md", bounded_preview(flows_doc, flows_preview))
+
+    # --- AI-Agent Suite: AGENT-QUICKSTART.md ---
+    quickstart = (
+        "# AI Agent Quickstart (MCP & CLI Query)\n\n"
+        "This workspace includes an indexed static knowledge graph (`graph.json`) and line-mapped readable scripts (`readable/`).\n\n"
+        "## 1. Fast Reading Order (Zero Tooling Needed)\n\n"
+        "- [GAME-BRAIN.md](GAME-BRAIN.md) — Architecture map, PageRank core hub modules, top remotes, data tables.\n"
+        "- [FLOWS.md](FLOWS.md) — Input/UI/Loop -> Remote chains and cross-module call graph hotspots.\n"
+        "- [PROTOCOL.md](PROTOCOL.md) — Remote payload shapes, literal command strings, and handler parameter names.\n"
+        "- [MECHANICS.md](MECHANICS.md) — CollectionService tags, attributes, keybinds, RunService loops, services.\n\n"
+        "## 2. Native MCP Server (Claude Code / Cursor / Antigravity / Windsurf)\n\n"
+        "Add a stdio MCP server pointing `potassium-rojo-tui.exe` at this converted workspace folder:\n\n"
+        "```json\n"
+        "{\n"
+        "  \"mcpServers\": {\n"
+        "    \"roblox-game-ref\": {\n"
+        "      \"command\": \"potassium-rojo-tui.exe\",\n"
+        "      \"args\": [\"--mcp\", \"<path-to-this-converted-workspace>\"]\n"
+        "    }\n"
+        "  }\n"
+        "}\n"
+        "```\n\n"
+        "Exposed MCP tools (11): `get_game_brain`, `get_feature_clusters`, `get_remote_protocol`, `find_remote_callers_deep`, "
+        "`trace_dependencies`, `get_mechanics`, `get_execution_flows`, `find_symbol`, `inspect_data_table`, `search_scripts`, `read_script_lines`.\n\n"
+        "## 3. Instant CLI Queries (Sub-Second, No Full-Repo Grep)\n\n"
+        "```powershell\n"
+        "potassium-rojo-tui.exe --query <workspace> overview\n"
+        "potassium-rojo-tui.exe --query <workspace> clusters\n"
+        "potassium-rojo-tui.exe --query <workspace> remote <name-substring>\n"
+        "potassium-rojo-tui.exe --query <workspace> callers <remote-substring> 3\n"
+        "potassium-rojo-tui.exe --query <workspace> trace <script-substring> 2\n"
+        "potassium-rojo-tui.exe --query <workspace> symbol <ExportedFunction>\n"
+        "potassium-rojo-tui.exe --query <workspace> table <DataModule> <key-filter>\n"
+        "potassium-rojo-tui.exe --query <workspace> flows <filter>\n"
+        "potassium-rojo-tui.exe --query <workspace> mechanic attributes <filter>\n"
+        "potassium-rojo-tui.exe --query <workspace> search \"FireServer\\(\"\n"
+        "potassium-rojo-tui.exe --query <workspace> slice <script-substring> 1 80\n"
+        "```\n\n"
+        "## 4. Re-Indexing & Correlating Runtime Remote Spy Logs\n\n"
+        "Run `potassium-rojo-tui.exe --reindex <workspace> --spy-log <remote_spy_log.jsonl>` to refresh `_ref/` "
+        "in-place and attach `[observed-runtime]` payloads from Potassium Remote Spy / SimpleSpy / Cobalt onto matched remotes in `PROTOCOL.md`.\n"
+    )
+    write_file(directory, "AGENT-QUICKSTART.md", quickstart)
+
+    def brief(values):
+        text = json.dumps(values, ensure_ascii=False, separators=(",", ":"))
+        return f"{len(values)}; " + (text if len(text) <= 300 else text[:297] + "...")
+
+    for node in export.scripts:
+        item = graph["scripts"][node.id]
+        anchor = "s-" + digest(node.id.encode("utf-8"))[:12]
+        detail = details[anchor] + "#" + anchor
+        relative_detail = os.path.relpath(export.ref / details[anchor], (export.ref / node.readable).parent).replace("\\", "/") + "#" + anchor
+        header = [f"-- Potassium reference {VERSION}; offset +{HEADER_LINES}; static evidence, not runtime observation",
+                  "-- PATH: " + json.dumps(node.logical, ensure_ascii=False),
+                  "-- SOURCE: " + json.dumps(node.rojo.replace("\\", "/"), ensure_ascii=False),
+                  "-- REQUIRES: " + brief([export.nodes[edge["target"]].logical for edge in item["requires"]]),
+                  "-- REQUIRED BY: " + brief([export.nodes[ident].logical for ident in item["requiredBy"]]),
+                  "-- REMOTES: " + brief([export.nodes[edge["target"]].logical + " [" + edge["api"] + "]" for edge in item["remotes"]]),
+                  "-- EXPORTS: " + brief([fn["name"] for fn in item["exports"]]),
+                  f"-- STATUS: {'missing source' if node.missing else 'source available'}; parse={item['parseStatus']}; exports={item['exportsStatus']}",
+                  "-- DETAILS: " + relative_detail,
+                  f"-- Original line = this file line - {HEADER_LINES}; full lists: {detail}"]
+        assert len(header) == HEADER_LINES and all("\n" not in line and "\r" not in line for line in header)
+        prefix = ("\n".join(header) + "\n").encode("utf-8")
+        bom = b"\xef\xbb\xbf"
+        body = bom + prefix + node.raw[3:] if node.raw.startswith(bom) else prefix + node.raw
+        write_file(directory, node.readable, body)
+    write_file(directory, "graph.json", json_bytes(graph))
+    write_file(directory, "hashes.json", json_bytes(hashes))
+    for name in ("INDEX.md", "REMOTES.md", "CHANGES.md", "GAME-BRAIN.md", "PROTOCOL.md", "MECHANICS.md", "FLOWS.md", "AGENT-QUICKSTART.md"):
+        if (directory / name).stat().st_size > PAGE_BYTES:
+            raise RefError(f"Summary {name} exceeds the 10000-byte document budget")
+    actual = sum(1 for path in (directory / "readable").rglob("*.luau") if path.is_file()) if export.scripts else 0
+    if actual != len(export.scripts):
+        raise RefError(f"Readable file count mismatch: {actual}/{len(export.scripts)}")
+    files = sorted(path.relative_to(directory).as_posix() for path in directory.rglob("*") if path.is_file())
+    write_file(directory, ".generation.json", json_bytes({"format": FORMAT, "formatVersion": 1, "files": files}))
+
+

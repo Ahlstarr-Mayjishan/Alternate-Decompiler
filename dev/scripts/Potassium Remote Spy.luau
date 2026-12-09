@@ -10,9 +10,12 @@ local api = {
 	writefile = writefile,
 	appendfile = appendfile,
 	hookmetamethod = hookmetamethod,
+	newcclosure = newcclosure,
 	getnamecallmethod = getnamecallmethod,
 	getcallingscript = getcallingscript,
 	checkcaller = checkcaller,
+	getconnections = getconnections,
+	getcallbackvalue = getcallbackvalue,
 	gethui = gethui,
 }
 
@@ -122,35 +125,106 @@ local function flushLog()
 	return true, state.outputFile
 end
 
--- Passive outbound observation via __namecall (never alters arguments or return values).
+-- Passive outbound observation via __namecall wrapped in newcclosure (never alters arguments or return values).
 if type(api.hookmetamethod) == "function" and type(api.getnamecallmethod) == "function" then
-	local ok, original = pcall(function()
-		return api.hookmetamethod(game, "__namecall", function(self, ...)
-			if state.recording and (type(api.checkcaller) ~= "function" or not api.checkcaller()) then
-				local method = api.getnamecallmethod()
-				if method == "FireServer" or method == "InvokeServer" then
-					local isRemote = typeof(self) == "Instance"
-						and (self:IsA("RemoteEvent") or self:IsA("UnreliableRemoteEvent") or self:IsA("RemoteFunction"))
-					if isRemote then
-						local caller = if type(api.getcallingscript) == "function"
-							then pcall(api.getcallingscript) and api.getcallingscript() or nil
-							else nil
-						local packed = table.pack(...)
-						pcall(recordEvent, self, method, "client->server", packed, caller)
+	local oldNamecall
+	local hookFn = function(self, ...)
+		if state.recording and (type(api.checkcaller) ~= "function" or not api.checkcaller()) then
+			local method = api.getnamecallmethod()
+			if method == "FireServer" or method == "InvokeServer" then
+				local isRemote = typeof(self) == "Instance"
+					and (self:IsA("RemoteEvent") or self:IsA("UnreliableRemoteEvent") or self:IsA("RemoteFunction"))
+				if isRemote then
+					local caller = nil
+					if type(api.getcallingscript) == "function" then
+						local okC, c = pcall(api.getcallingscript)
+						if okC then
+							caller = c
+						end
 					end
+					local packed = table.pack(...)
+					pcall(recordEvent, self, method, "client->server", packed, caller)
 				end
 			end
-			return state.originalNamecall(self, ...)
-		end)
-	end)
+		end
+		if oldNamecall then
+			return oldNamecall(self, ...)
+		end
+		return nil
+	end
+	if type(api.newcclosure) == "function" then
+		local okWrap, wrapped = pcall(api.newcclosure, hookFn)
+		if okWrap and type(wrapped) == "function" then
+			hookFn = wrapped
+		end
+	end
+	local ok, original = pcall(api.hookmetamethod, game, "__namecall", hookFn)
 	if ok and type(original) == "function" then
+		oldNamecall = original
 		state.originalNamecall = original
 		state.hookInstalled = true
 	end
 end
 
+-- Snapshot active OnClientEvent / OnClientInvoke listeners via getconnections & getcallbackvalue on startup.
+local function snapshotActiveListeners(inst)
+	if inst:IsA("RemoteEvent") or inst:IsA("UnreliableRemoteEvent") then
+		if type(api.getconnections) == "function" then
+			local ok, conns = pcall(api.getconnections, inst.OnClientEvent)
+			if ok and type(conns) == "table" then
+				for _, conn in ipairs(conns) do
+					local okF, fn = pcall(function()
+						return conn.Function
+					end)
+					if okF and type(fn) == "function" then
+						local src, ln, nm = "", 0, ""
+						if type(debug) == "table" and type(debug.info) == "function" then
+							local okI, s, l, n = pcall(debug.info, fn, "sln")
+							if okI then
+								src, ln, nm = tostring(s or ""), tonumber(l) or 0, tostring(n or "")
+							end
+						end
+						if src ~= "[C]" then
+							local callerScript = nil
+							if type(getfenv) == "function" then
+								local okE, fe = pcall(getfenv, fn)
+								if okE and type(fe) == "table" and typeof(fe.script) == "Instance" then
+									callerScript = fe.script
+								end
+							end
+							pcall(
+								recordEvent,
+								inst,
+								"OnClientEvent:Connect",
+								"server->client",
+								{ ("listener %s:%d"):format(nm, ln) },
+								callerScript
+							)
+						end
+					end
+				end
+			end
+		end
+	elseif inst:IsA("RemoteFunction") and type(api.getcallbackvalue) == "function" then
+		local okCb, fn = pcall(api.getcallbackvalue, inst, "OnClientInvoke")
+		if okCb and type(fn) == "function" then
+			local callerScript = nil
+			if type(getfenv) == "function" then
+				local okE, fe = pcall(getfenv, fn)
+				if okE and type(fe) == "table" and typeof(fe.script) == "Instance" then
+					callerScript = fe.script
+				end
+			end
+			pcall(recordEvent, inst, "OnClientInvoke", "server->client", { "live callback" }, callerScript)
+		end
+	end
+end
+
 -- Passive inbound observation for existing RemoteEvents under ReplicatedStorage.
 local function watchInbound(inst)
+	if inst:IsA("RemoteEvent") or inst:IsA("UnreliableRemoteEvent") or inst:IsA("RemoteFunction") then
+		pcall(snapshotActiveListeners, inst)
+	end
 	if inst:IsA("RemoteEvent") or inst:IsA("UnreliableRemoteEvent") then
 		local ok, conn = pcall(function()
 			return inst.OnClientEvent:Connect(function(...)

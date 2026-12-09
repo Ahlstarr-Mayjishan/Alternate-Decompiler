@@ -1,0 +1,326 @@
+"""Core data structures, constants, and safe filesystem/manifest loaders."""
+import collections
+import dataclasses
+import hashlib
+import html
+import json
+import os
+from pathlib import Path, PureWindowsPath
+import re
+import stat
+import unicodedata
+
+VERSION = "1.0.0"
+FORMAT = "potassium-reference"
+SCRIPTS = {"Script": ".server.luau", "LocalScript": ".client.luau", "ModuleScript": ".luau"}
+REMOTES = {"RemoteEvent", "UnreliableRemoteEvent", "RemoteFunction", "BindableEvent", "BindableFunction"}
+SERVICES = set("Workspace Players Lighting MaterialService ReplicatedFirst ReplicatedStorage "
+               "ServerScriptService ServerStorage StarterGui StarterPack StarterPlayer SoundService "
+               "Teams TextChatService Chat LocalizationService TestService RunService HttpService "
+               "CollectionService TweenService UserInputService GuiService CoreGui CorePackages "
+               "RobloxReplicatedStorage NetworkClient NetworkServer JointsService InsertService "
+               "Debris PhysicsService PathfindingService ContextActionService ContentProvider".split())
+SEND_APIS = {
+    "FireServer": ({"RemoteEvent", "UnreliableRemoteEvent"}, "client->server"),
+    "FireClient": ({"RemoteEvent", "UnreliableRemoteEvent"}, "server->client"),
+    "FireAllClients": ({"RemoteEvent", "UnreliableRemoteEvent"}, "server->clients"),
+    "InvokeServer": ({"RemoteFunction"}, "client->server"),
+    "InvokeClient": ({"RemoteFunction"}, "server->client"),
+    "Fire": ({"BindableEvent"}, "local"),
+    "Invoke": ({"BindableFunction"}, "local"),
+}
+EVENT_APIS = {
+    "OnClientEvent": ({"RemoteEvent", "UnreliableRemoteEvent"}, "server->client"),
+    "OnServerEvent": ({"RemoteEvent", "UnreliableRemoteEvent"}, "client->server"),
+    "Event": ({"BindableEvent"}, "local"),
+}
+CALLBACK_APIS = {
+    "OnClientInvoke": ({"RemoteFunction"}, "server->client"),
+    "OnServerInvoke": ({"RemoteFunction"}, "client->server"),
+    "OnInvoke": ({"BindableFunction"}, "local"),
+}
+HEADER_LINES = 10
+PATH_BUDGET = 240
+PAGE_BYTES = 10_000  # Conservative document budget; not a model-specific token count.
+MAX_INPUT = 512 * 1024 * 1024
+
+
+class RefError(Exception):
+    pass
+
+
+def json_bytes(value):
+    return (json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def reparse(path):
+    info = path.lstat()
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)
+
+
+def no_links(path, checked=None):
+    """Check every existing component before any resolve/open/delete operation."""
+    last = None
+    for item in reversed((path, *path.parents)):
+        if checked is not None and item in checked:
+            continue
+        try:
+            info = item.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise RefError(f"Link/junction is not allowed here: {item}")
+        if checked is not None and stat.S_ISDIR(info.st_mode):
+            checked.add(item)
+        if item == path:
+            last = info
+    return last
+
+
+def regular(path, checked=None):
+    info = no_links(path, checked)
+    if info is None:
+        info = path.stat()
+    if not stat.S_ISREG(info.st_mode):
+        raise RefError(f"Not a regular file: {path}")
+    if info.st_size > MAX_INPUT:
+        raise RefError(f"Input exceeds 512 MiB: {path}")
+    return info
+
+
+def read_bytes(path, checked=None):
+    before = regular(path, checked)
+    with path.open("rb") as handle:
+        # BufferedReader.read(n) can reserve n bytes even for a tiny file.
+        # The extra byte detects growth without allocating the global budget.
+        data = handle.read(min(before.st_size + 1, MAX_INPUT + 1))
+    after = regular(path, checked)
+    if len(data) != before.st_size or len(data) > MAX_INPUT or (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+        raise RefError(f"Input changed or exceeds 512 MiB: {path}")
+    return data
+
+
+def read_json(path):
+    def unique(pairs):
+        value = {}
+        for key, item in pairs:
+            if key in value:
+                raise ValueError(f"Duplicate JSON key {key!r}")
+            value[key] = item
+        return value
+    try:
+        return json.loads(read_bytes(path).decode("utf-8-sig"), object_pairs_hook=unique)
+    except (UnicodeError, ValueError) as error:
+        raise RefError(f"Invalid UTF-8 JSON in {path.name}: {error}") from error
+
+
+def source_path(root, value, checked=None):
+    if not isinstance(value, str) or not value or PureWindowsPath(value).drive or value.startswith(("/", "\\")):
+        raise RefError(f"rojoFile must be a relative path inside src/: {value!r}")
+    parts = value.replace("\\", "/").split("/")
+    if parts[0] != "src" or any(p in ("", ".", "..") or ":" in p or "\x00" in p for p in parts):
+        raise RefError(f"Invalid rojoFile path: {value!r}")
+    path = root.joinpath(*parts)
+    regular(path, checked)
+    return path
+
+
+def md(value):
+    value = str(value)
+    value = "".join(c if ord(c) >= 32 else f"\\u{ord(c):04x}" for c in value)
+    return html.escape(value, quote=False).replace("|", "&#124;").replace("`", "&#96;").replace("[", "&#91;").replace("]", "&#93;")
+
+
+def utf16_len(value):
+    return len(str(value).encode("utf-16-le")) // 2
+
+
+def shorten(value, limit):
+    result = []
+    used = 0
+    for char in value:
+        cost = 2 if ord(char) > 0xFFFF else 1
+        if used + cost > limit:
+            break
+        used += cost
+        result.append(char)
+    return "".join(result)
+
+
+def safe_name(value):
+    name = unicodedata.normalize("NFC", value)
+    name = "".join("_" if ord(c) < 32 or c in '<>:"/\\|?*' else c for c in name).rstrip(" .") or "_"
+    reserved = {"CON", "PRN", "AUX", "NUL"} | {f"{p}{n}" for p in ("COM", "LPT") for n in "123456789¹²³"}
+    if name.split(".")[0].upper() in reserved:
+        name = "_" + name
+    if utf16_len(name) > 60:
+        name = shorten(name, 47).rstrip(" .") + "~" + digest(value.encode("utf-8"))[:12]
+    return name
+
+
+@dataclasses.dataclass
+class Node:
+    id: str
+    parent: str | None
+    name: str
+    cls: str
+    rojo: str | None
+    status: str | None = None
+    error: str | None = None
+    segments: tuple = ()
+    ancestry: tuple = ()
+    readable: str | None = None
+    raw: bytes | None = None
+    text: str | None = None
+    sha: str | None = None
+    missing: bool = False
+
+    @property
+    def logical(self):
+        return "/".join(self.segments)
+
+
+class Export:
+    def __init__(self, directory):
+        raw_root = Path(os.path.abspath(directory))
+        no_links(raw_root)
+        self.root = raw_root.resolve(strict=True)
+        if not self.root.is_dir():
+            raise RefError("Export path is not a directory")
+        self.ref = self.root / "_ref"
+        no_links(self.ref)
+        project = read_json(self.root / "default.project.json")
+        if not isinstance(project, dict) or not isinstance(project.get("tree"), dict) or project["tree"].get("$path") != "src":
+            raise RefError("default.project.json must contain tree.$path = src")
+        no_links(self.root / "src")
+        if not (self.root / "src").is_dir():
+            raise RefError("Missing src/ directory")
+        self.manifest = read_json(self.root / "studio-import-manifest.json")
+        if not isinstance(self.manifest, dict) or type(self.manifest.get("schemaVersion")) is not int or self.manifest["schemaVersion"] != 2:
+            raise RefError("Unsupported studio-import manifest: expected schemaVersion 2")
+        entries = self.manifest.get("nodes")
+        if not isinstance(entries, list) or len(entries) > 200_000:
+            raise RefError("Manifest nodes must be an array of at most 200000 nodes")
+        self.nodes = {}
+        self.module_exports = {}
+        for entry in entries:
+            if not isinstance(entry, dict) or any(not isinstance(entry.get(k), str) for k in ("id", "name", "className")):
+                raise RefError("Each node needs string id, name and className")
+            ident = entry["id"]
+            if not ident or ident in self.nodes:
+                raise RefError(f"Duplicate/empty node id: {ident!r}")
+            parent = entry.get("parentId")
+            rojo = entry.get("rojoFile")
+            if parent is not None and not isinstance(parent, str):
+                raise RefError(f"Invalid parentId in {ident}")
+            if rojo is not None and (not isinstance(rojo, str) or entry["className"] not in SCRIPTS):
+                raise RefError(f"Invalid script rojoFile in {ident}")
+            for field in ("status", "error"):
+                if entry.get(field) is not None and not isinstance(entry[field], str):
+                    raise RefError(f"Invalid {field} in {ident}")
+            self.nodes[ident] = Node(ident, parent, entry["name"], entry["className"], rojo, entry.get("status"), entry.get("error"),
+                                     missing=entry["className"] in SCRIPTS and rojo is None)
+        self.children = collections.defaultdict(list)
+        self.by_name = collections.defaultdict(list)
+        for node in self.nodes.values():
+            if node.parent is not None and node.parent not in self.nodes:
+                raise RefError(f"Missing parent {node.parent!r} for {node.id}")
+            self.children[node.parent].append(node.id)
+            self.by_name[node.parent, node.name].append(node.id)
+        for children in self.children.values():
+            children.sort()
+        pending = collections.deque(self.children[None])
+        processed = 0
+        while pending:
+            ident = pending.popleft()
+            node = self.nodes[ident]
+            parent = self.nodes.get(node.parent)
+            node.segments = (parent.segments if parent else ()) + (node.name,)
+            node.ancestry = (parent.ancestry if parent else ()) + (node.cls,)
+            processed += 1
+            pending.extend(self.children[ident])
+        if processed != len(self.nodes):
+            raise RefError("Cycle in manifest parent graph")
+        self.scripts = [self.nodes[i] for i in sorted(self.nodes) if self.nodes[i].rojo is not None]
+        self.checked = set()
+        self.stamps = {}
+        for path in (self.root / "default.project.json", self.root / "studio-import-manifest.json"):
+            info = regular(path)
+            self.stamps[path] = (info.st_size, info.st_mtime_ns)
+        loaded = {}
+        by_sha = {}
+        total = 0
+        for node in self.scripts:
+            path = source_path(self.root, node.rojo, self.checked)
+            if path not in loaded:
+                raw = read_bytes(path, self.checked)
+                total += len(raw)
+                if total > MAX_INPUT:
+                    raise RefError("Total unique source files exceed 512 MiB")
+                sha = digest(raw)
+                if sha in by_sha:
+                    loaded[path] = by_sha[sha]
+                else:
+                    try:
+                        text = raw.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+                    except UnicodeError as error:
+                        raise RefError(f"Non-UTF-8 source: {node.rojo}") from error
+                    entry = (raw, text, sha)
+                    by_sha[sha] = entry
+                    loaded[path] = entry
+                info = regular(path, self.checked)
+                self.stamps[path] = (info.st_size, info.st_mtime_ns)
+            node.raw, node.text, node.sha = loaded[path]
+            node.missing = node.status in {"failed", "missing", "unavailable"} or node.raw == b"-- Source unavailable in export.\n"
+        self.allocate_paths()
+
+    def allocate_paths(self):
+        directories = {None: ()}
+        pending = collections.deque([None])
+        for_probe = self.ref / "readable" / "_p" / ("x" * 16 + ".server.luau")
+        if utf16_len(for_probe) > PATH_BUDGET:
+            raise RefError("Export path is too long for _ref output; move the export to a shorter path")
+        outputs = set()
+        while pending:
+            parent = pending.popleft()
+            occupied = {"_p"} if parent is None else set()
+            for ident in self.children[parent]:
+                node = self.nodes[ident]
+                base = safe_name(node.name)
+                number = 1
+                while True:
+                    name = base if number == 1 else f"{base}~{number}"
+                    names = {name.casefold()}
+                    if node.rojo is not None:
+                        names.add((name + SCRIPTS[node.cls]).casefold())
+                    if not occupied.intersection(names):
+                        occupied.update(names)
+                        break
+                    number += 1
+                directories[ident] = directories[parent] + (name,)
+                if node.rojo is not None:
+                    relative = Path("readable", *directories[parent], name + SCRIPTS[node.cls])
+                    if utf16_len(self.ref / relative) > PATH_BUDGET:
+                        relative = Path("readable", "_p", digest(json_bytes([node.segments, node.ancestry, node.id]))[:16] + SCRIPTS[node.cls])
+                    key = relative.as_posix().casefold()
+                    if key in outputs:
+                        raise RefError("Readable-path collision (including shortened paths)")
+                    outputs.add(key)
+                    node.readable = relative.as_posix()
+                pending.append(ident)
+
+    def unchanged(self):
+        # Parent checks are shared during reads, then rechecked once per phase.
+        for directory in self.checked:
+            if reparse(directory):
+                raise RefError("Input parent changed into a link/junction")
+        for path, stamp in self.stamps.items():
+            info = regular(path, self.checked)
+            if (info.st_size, info.st_mtime_ns) != stamp:
+                raise RefError(f"Input changed during analysis: {path.name}")
+
+

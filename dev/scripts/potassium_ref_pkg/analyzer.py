@@ -1,0 +1,460 @@
+"""Per-script static analyzer: requires, remotes, protocol payloads, exports, and mechanics."""
+import json
+import re
+from .luau_parser import Expr, Parser, SyntaxIssue
+from .model import CALLBACK_APIS, EVENT_APIS, SEND_APIS, shorten
+from .resolver import Resolved, Resolver, _ensure_inferred_remote
+
+_TAG_APIS = {"GetTagged", "HasTag", "AddTag", "RemoveTag", "GetInstanceAddedSignal", "GetInstanceRemovedSignal"}
+_ATTR_APIS = {"GetAttribute", "SetAttribute", "GetAttributeChangedSignal"}
+_LOOP_EVENTS = {"Heartbeat", "RenderStepped", "Stepped", "PreRender", "PostSimulation"}
+_TRIGGER_EVENTS = {"MouseButton1Click", "MouseButton1Down", "MouseButton2Click", "Activated", "FocusLost", "Triggered", "Touched", "TouchEnded", "CharacterAdded", "PlayerAdded", "PromptButtonHoldBegan"}
+_GAMEPLAY_SIGNALS = {"WalkSpeed", "JumpPower", "JumpHeight", "Health", "MaxHealth", "TakeDamage", "Raycast", "Spherecast", "Blockcast", "ApplyImpulse", "AssemblyLinearVelocity", "MoveTo", "LoadAnimation", "ChangeState", "EquipTool", "UnequipTools"}
+_MARKETPLACE_APIS = {"UserOwnsGamePassAsync", "PromptGamePassPurchase", "PromptProductPurchase", "GetProductInfo", "PlayerOwnsAsset"}
+_NOTABLE_SERVICES = {
+    "CollectionService", "UserInputService", "ContextActionService", "RunService",
+    "MarketplaceService", "DataStoreService", "TeleportService", "ProximityPromptService",
+    "BadgeService", "SoundService", "TweenService", "PhysicsService", "PathfindingService",
+    "HttpService", "TextChatService", "GuiService", "MemoryStoreService", "MessagingService",
+}
+_CMD_FIELD_KEYS = {"action", "type", "command", "cmd", "event", "kind", "op", "method", "name", "id", "request"}
+_CTOR_OWNERS = {"Vector3", "Vector2", "CFrame", "Color3", "UDim2", "UDim", "BrickColor", "Rect", "NumberRange", "NumberSequence", "ColorSequence", "TweenInfo", "RaycastParams", "OverlapParams", "Instance", "buffer", "vector"}
+
+
+def _clean_inline(text, limit=64):
+    """Sanitize arbitrary code/identifier text for inline markdown/mermaid without breaking links."""
+    s = str(text).replace("\r", " ").replace("\n", " ").replace("`", "'").replace("](", "] (")
+    s = re.sub(r"\s+", " ", s).strip()
+    return s if len(s) <= limit else s[:limit - 3] + "..."
+
+
+def _enum_chain(expr):
+    """Return ('KeyCode', 'E') if expr is Enum.KeyCode.E, else None."""
+    if expr.kind != "member":
+        return None
+    owner, leaf = expr.data
+    if not isinstance(leaf, str) or owner.kind != "member":
+        return None
+    root, enum_type = owner.data
+    if isinstance(enum_type, str) and root.kind == "global" and root.data == "Enum":
+        return (enum_type, leaf)
+    return None
+
+
+def _summarize_expr(expr, resolver, depth=0):
+    if depth > 2:
+        return "expr"
+    if expr.kind == "string":
+        return json.dumps(shorten(expr.data, 24), ensure_ascii=False)
+    if expr.kind == "literal":
+        val = expr.data
+        if val in {"true", "false"}:
+            return val
+        if val == "nil":
+            return "nil"
+        return str(val)[:16]
+    if expr.kind == "function":
+        params = expr.data if isinstance(expr.data, list) else []
+        return "fn(" + ", ".join(params[:4]) + (", ..." if len(params) > 4 else "") + ")"
+    if expr.kind == "table":
+        fields, total = expr.data if isinstance(expr.data, tuple) else ([], 0)
+        named = [k for k, _ in fields if isinstance(k, str)]
+        if named:
+            shown = ", ".join(named[:4]) + (", ..." if len(named) > 4 or total > len(named) else "")
+            return "{" + shown + "}"
+        return f"table[{total}]" if total else "{}"
+    enum_hit = _enum_chain(expr)
+    if enum_hit:
+        return f"Enum.{enum_hit[0]}.{enum_hit[1]}"
+    if expr.kind == "call":
+        callee, _, _ = expr.data
+        if callee.kind == "member":
+            owner, name = callee.data
+            if owner.kind == "global" and owner.data in _CTOR_OWNERS:
+                return owner.data
+            if isinstance(name, str) and name == "GetPlayers":
+                return "Players[]"
+        return "call"
+    res = resolver.resolve(expr)
+    if res.kind == "string":
+        return json.dumps(shorten(res.value, 24), ensure_ascii=False)
+    if res.kind == "literal":
+        return str(res.value)[:16]
+    if res.kind == "node":
+        return f"Instance({resolver.export.nodes[res.value].cls})"
+    if res.kind == "table" and isinstance(res.value, Expr) and res.value is not expr:
+        return _summarize_expr(res.value, resolver, depth + 1)
+    if res.kind == "function" and isinstance(res.value, Expr) and res.value is not expr:
+        return _summarize_expr(res.value, resolver, depth + 1)
+    if expr.kind == "binding":
+        return expr.data.name[:20]
+    if expr.kind == "global":
+        return expr.data[:20]
+    if expr.kind == "member":
+        _, name = expr.data
+        if isinstance(name, str):
+            return f".{name[:20]}"
+    return "expr"
+
+
+def _extract_command_literal(args, api, resolver):
+    start_idx = 1 if api in {"FireClient", "InvokeClient"} else 0
+    if len(args) <= start_idx:
+        return None
+    first = args[start_idx]
+    res = resolver.resolve(first)
+    if res.kind == "string" and 1 <= len(res.value) <= 48 and all(ord(c) >= 32 for c in res.value):
+        return res.value
+    if res.kind == "table" and isinstance(res.value, Expr) and isinstance(res.value.data, tuple):
+        fields, _ = res.value.data
+        for k, v_expr in fields:
+            if isinstance(k, str) and k.lower() in _CMD_FIELD_KEYS:
+                vr = resolver.resolve(v_expr)
+                if vr.kind == "string" and 1 <= len(vr.value) <= 48 and all(ord(c) >= 32 for c in vr.value):
+                    return f"{k}={vr.value}"
+    return None
+
+
+def _extract_func_params(expr, resolver):
+    if expr is None:
+        return None
+    if expr.kind == "function" and isinstance(expr.data, list):
+        return list(expr.data)
+    res = resolver.resolve(expr)
+    if res.kind == "function" and isinstance(res.value, Expr) and isinstance(res.value.data, list):
+        return list(res.value.data)
+    return None
+
+
+def analyze_script(export, node, parse_cache=None):
+    result = {"requires": [], "requiredBy": [], "remotes": [], "exports": [],
+              "parseStatus": "missing-source" if node.missing else "ok", "exportsStatus": "not-module",
+              "requireSites": 0, "remoteSites": 0, "unresolved": []}
+    mech = {"tags": [], "attributes": [], "keybinds": [], "loops": [], "marketplaceIds": [],
+            "services": set(), "dataTable": None, "triggers": [], "gameplaySignals": [], "moduleCalls": []}
+    proto_events = []
+    lines = node.text.split("\n")
+
+    def issue(kind, line, reason):
+        result["unresolved"].append({"script": node.id, "kind": kind, "line": line,
+                                     "code": lines[line - 1] if 0 < line <= len(lines) else "", "reason": reason})
+
+    if node.missing:
+        issue("source", 1, node.error or "Source is missing; this file is an export placeholder")
+        if node.cls == "ModuleScript":
+            result["exportsStatus"] = "unknown"
+        return result, proto_events, mech
+
+    parser = None
+    cached_error = None
+    if parse_cache is not None and node.sha in parse_cache:
+        parser, cached_error = parse_cache[node.sha]
+    else:
+        try:
+            parser = Parser(node.text)
+            parser.block()
+            # Drop heavy token & scope buffers once AST collections are built.
+            parser.tokens = []
+            parser.scopes = []
+        except (SyntaxIssue, RecursionError) as error:
+            cached_error = error
+        if parse_cache is not None:
+            parse_cache[node.sha] = (parser, cached_error)
+
+    if cached_error is not None:
+        result["parseStatus"] = "unsupported-syntax"
+        result["exportsStatus"] = "unknown" if node.cls == "ModuleScript" else "not-module"
+        line = cached_error.token.line if isinstance(cached_error, SyntaxIssue) else 1
+        issue("syntax", line, str(cached_error) or "Syntax recursion limit reached")
+        # Count lexically visible candidates even when semantic analysis failed.
+        # Comments and strings are not scanned as executable code.
+        if parser is not None:
+            for index, token in enumerate(parser.tokens[:-1]):
+                nxt = parser.tokens[index + 1]
+                if token.kind == "name" and token.value == "require" and (nxt.syntax == "(" or nxt.kind == "string"):
+                    result["requireSites"] += 1
+                    issue("require", token.line, "File syntax was not fully analyzed; target is not asserted")
+                if token.kind == "name" and token.value in SEND_APIS | EVENT_APIS | CALLBACK_APIS and index and parser.tokens[index - 1].syntax in {".", ":"}:
+                    result["remoteSites"] += 1
+                    issue("remote", token.line, "File syntax was not fully analyzed; remote is not asserted")
+        return result, proto_events, mech
+    resolver = Resolver(export, node, parser)
+    for token in parser.opaque:
+        issue("syntax", token.line, "Interpolated string expressions are not analyzed")
+    if parser.opaque:
+        result["parseStatus"] = "partial-interpolation"
+
+    def edge(kind, target, line, **extra):
+        return {"kind": kind, "source": node.id, "target": target, "line": line,
+                "code": lines[line - 1] if line <= len(lines) else "", "evidence": "static-source", **extra}
+
+    def remote(owner_expr, api, line, mode, accepted, direction, proto_extra=None):
+        owner = resolver.resolve(owner_expr)
+        if owner.kind in {"table", "module", "module_member", "module_subtable", "literal", "string", "function", "builtin", "game", "local_bindable"}:
+            return
+        # Proven ordinary Instance methods called Fire/Invoke/Event are not remotes.
+        if api in {"Fire", "Invoke", "Event", "OnInvoke"} and owner.kind == "node" and export.nodes[owner.value].cls not in accepted:
+            return
+        # Bare `.Event` field reads on unknown tables (e.g. `x = tbl.Event` without :Connect) are not proven BindableEvents.
+        if mode == "reference" and api == "Event" and owner.kind not in {"node", "missing_child"}:
+            return
+        result["remoteSites"] += 1
+        if owner.kind == "node" and export.nodes[owner.value].cls in accepted:
+            result["remotes"].append(edge("remote", owner.value, line, api=api, mode=mode, direction=direction))
+            if proto_extra is not None:
+                proto_events.append({"remote": owner.value, "script": node.id, "line": line,
+                                     "api": api, "mode": mode, "direction": direction, **proto_extra})
+        elif owner.kind == "missing_child":
+            parent_id, parts = owner.value
+            ident = _ensure_inferred_remote(export, parent_id, parts, accepted)
+            result["remotes"].append(edge("remote", ident, line, api=api, mode=mode, direction=direction, evidence="static-inferred-child"))
+            if proto_extra is not None:
+                proto_events.append({"remote": ident, "script": node.id, "line": line,
+                                     "api": api, "mode": mode, "direction": direction, **proto_extra})
+        else:
+            reason = owner.reason if owner.kind != "node" else f"Target class is {export.nodes[owner.value].cls}, incompatible with {api}"
+            issue("remote", line, f"{api}: {reason or 'remote target is unknown'}")
+
+    consumed_events = set()
+    called_members = {call.data[0] for call in parser.calls if call.data[0].kind == "member"}
+    for call in sorted(parser.calls, key=lambda expr: expr.token.start):
+        callee, args, method = call.data
+        value = resolver.resolve(callee)
+        if value.kind == "module_member":
+            target_mod, sym = value.value
+            if isinstance(sym, str):
+                mech["moduleCalls"].append((target_mod, sym, call.token.line))
+        looks_require = callee.kind == "global" and callee.data == "require" or callee.kind == "binding" and callee.data.name == "require"
+        if value.kind == "builtin" and value.value == "require" or looks_require:
+            result["requireSites"] += 1
+            if value.kind != "builtin" or value.value != "require":
+                issue("require", call.token.line, value.reason or "require is shadowed")
+            elif len(args) != 1:
+                issue("require", call.token.line, "require expects one statically resolvable module argument")
+            else:
+                target = resolver.module_target(args[0])
+                if target.kind == "node" and export.nodes[target.value].cls == "ModuleScript":
+                    result["requires"].append(edge("require", target.value, call.token.line))
+                else:
+                    reason = target.reason or (f"Target has class {export.nodes[target.value].cls}, not ModuleScript" if target.kind == "node" else f"Target is {target.kind}, not an exported ModuleScript")
+                    issue("require", call.token.line, reason)
+        if callee.kind != "member":
+            continue
+        owner, api = callee.data
+        if api == "GetService" and method and len(args) == 1:
+            svc = resolver.resolve(args[0])
+            if svc.kind == "string" and svc.value in _NOTABLE_SERVICES:
+                mech["services"].add(svc.value)
+        elif api in _TAG_APIS and method and args:
+            tag_idx = 1 if api in {"HasTag", "AddTag", "RemoveTag"} else 0
+            if len(args) > tag_idx:
+                tr = resolver.resolve(args[tag_idx])
+                if tr.kind == "string" and 1 <= len(tr.value) <= 80:
+                    mech["tags"].append((tr.value, call.token.line, api))
+        elif api in _ATTR_APIS and method and args:
+            ar = resolver.resolve(args[0])
+            if ar.kind == "string" and 1 <= len(ar.value) <= 80:
+                mech["attributes"].append((ar.value, call.token.line, api))
+        elif api in {"BindAction", "BindActionAtPriority"} and method and args:
+            act = resolver.resolve(args[0])
+            if act.kind == "string" and 1 <= len(act.value) <= 80:
+                mech["keybinds"].append((f"Action:{act.value}", call.token.line, api))
+                mech["triggers"].append((f"Action:{act.value}", call.token.line))
+        elif api == "BindToRenderStep" and method and args:
+            lbl = resolver.resolve(args[0])
+            label = lbl.value if lbl.kind == "string" and 1 <= len(lbl.value) <= 80 else "<dynamic>"
+            mech["loops"].append(("BindToRenderStep", call.token.line, label))
+        elif api in _MARKETPLACE_APIS and method and args:
+            id_idx = 0 if api == "GetProductInfo" else 1
+            if len(args) > id_idx:
+                ir = resolver.resolve(args[id_idx])
+                if ir.kind == "literal" and re.fullmatch(r"\d{4,15}", str(ir.value)):
+                    mech["marketplaceIds"].append((str(ir.value), call.token.line, api))
+        elif api in _GAMEPLAY_SIGNALS:
+            mech["gameplaySignals"].append((api, call.token.line))
+        if api in SEND_APIS:
+            accepted, direction = SEND_APIS[api]
+            if method:
+                send_args = args
+                shapes = [_summarize_expr(a, resolver) for a in send_args[:6]]
+                cmd_lit = _extract_command_literal(send_args, api, resolver)
+                remote(owner, api, call.token.line, "send", accepted, direction,
+                       {"argCount": len(send_args), "argShapes": shapes, "command": cmd_lit})
+            else:
+                # Dot-call form is accepted only with an explicit matching receiver.
+                lhs = resolver.resolve(owner)
+                rhs = resolver.resolve(args[0]) if args else Resolved("unknown")
+                if lhs.kind == rhs.kind == "node" and lhs.value == rhs.value:
+                    send_args = args[1:]
+                    shapes = [_summarize_expr(a, resolver) for a in send_args[:6]]
+                    cmd_lit = _extract_command_literal(send_args, api, resolver)
+                    remote(owner, api, call.token.line, "send", accepted, direction,
+                           {"argCount": len(send_args), "argShapes": shapes, "command": cmd_lit})
+                elif api in {"Fire", "Invoke"} and not (lhs.kind == "node" and export.nodes[lhs.value].cls in accepted):
+                    # Generic dot-calls like `Weapon.Fire(true)` on non-Bindable owners are ordinary Lua functions.
+                    pass
+                else:
+                    result["remoteSites"] += 1
+                    issue("remote", call.token.line, f"{api}: dot call has no proven matching receiver")
+        elif api in {"Connect", "Once", "Wait"}:
+            event = resolver.resolve(owner)
+            fn_params = _extract_func_params(args[0], resolver) if args and api != "Wait" else None
+            if event.kind == "local_bindable":
+                if owner.kind == "member":
+                    consumed_events.add(owner)
+            elif event.kind == "event" and method:
+                ident, event_api = event.value
+                _, direction = EVENT_APIS[event_api]
+                result["remoteSites"] += 1
+                result["remotes"].append(edge("remote", ident, call.token.line, api=f"{event_api}:{api}", mode="listen", direction=direction))
+                proto_events.append({"remote": ident, "script": node.id, "line": call.token.line,
+                                     "api": f"{event_api}:{api}", "mode": "listen", "direction": direction,
+                                     "params": fn_params})
+                if owner.kind == "member":
+                    consumed_events.add(owner)
+            elif event.kind == "inferred_event" and method:
+                (parent_id, parts), event_api = event.value
+                accepted, direction = EVENT_APIS[event_api]
+                ident = _ensure_inferred_remote(export, parent_id, parts, accepted)
+                result["remoteSites"] += 1
+                result["remotes"].append(edge("remote", ident, call.token.line, api=f"{event_api}:{api}", mode="listen", direction=direction, evidence="static-inferred-child"))
+                proto_events.append({"remote": ident, "script": node.id, "line": call.token.line,
+                                     "api": f"{event_api}:{api}", "mode": "listen", "direction": direction,
+                                     "params": fn_params})
+                if owner.kind == "member":
+                    consumed_events.add(owner)
+            elif owner.kind == "member" and owner.data[1] in EVENT_APIS:
+                base, event_api = owner.data
+                accepted, direction = EVENT_APIS[event_api]
+                remote(base, event_api, call.token.line, "listen", accepted, direction, {"params": fn_params})
+                consumed_events.add(owner)
+            elif owner.kind == "member" and method:
+                ev_name = owner.data[1]
+                if ev_name in _LOOP_EVENTS:
+                    mech["loops"].append((f"{ev_name}:{api}", call.token.line, ""))
+                elif ev_name in {"InputBegan", "InputEnded", "InputChanged"}:
+                    mech["keybinds"].append((f"UIS.{ev_name}", call.token.line, api))
+                    mech["triggers"].append((f"UIS.{ev_name}", call.token.line))
+                elif ev_name in _TRIGGER_EVENTS:
+                    mech["triggers"].append((ev_name, call.token.line))
+    for left, right in parser.assignments:
+        owner, api = left.data
+        if api in _GAMEPLAY_SIGNALS:
+            mech["gameplaySignals"].append((api, left.token.line))
+        if api in CALLBACK_APIS:
+            accepted, direction = CALLBACK_APIS[api]
+            clear = right.kind in {"nil", "literal"} and right.data in {None, "nil"}
+            fn_params = None if clear else _extract_func_params(right, resolver)
+            remote(owner, api, left.token.line, "clear-handler" if clear else "handler", accepted, direction,
+                   None if clear else {"params": fn_params})
+    for member in parser.members:
+        owner, api = member.data
+        enum_hit = _enum_chain(member)
+        if enum_hit and enum_hit[0] in {"KeyCode", "UserInputType"}:
+            mech["keybinds"].append((f"{enum_hit[0]}.{enum_hit[1]}", member.token.line, "Enum"))
+        if api in EVENT_APIS and member not in consumed_events and member not in called_members:
+            accepted, direction = EVENT_APIS[api]
+            remote(owner, api, member.token.line, "reference", accepted, direction)
+    if node.cls == "ModuleScript":
+        returned = [resolver.resolve(values[0]) for values in parser.returns if len(values) == 1]
+        if len(returned) != len(parser.returns) or not returned:
+            result["exportsStatus"] = "unknown"
+            issue("exports", 1, "No single returned table could be established")
+        elif all(value.kind == "table" and value.value is returned[0].value for value in returned):
+            table = returned[0].value
+            functions = []
+            uncertain = set()
+            removed = set()
+            for left, right in parser.assignments:
+                owner, name = left.data
+                resolved = resolver.resolve(owner)
+                if resolved.kind == "table" and resolved.value is table and right.kind != "function":
+                    if right.kind == "literal" and right.data == "nil":
+                        removed.add(name)
+                    else:
+                        uncertain.add(name)
+            for owner, name, line, method in parser.functions:
+                resolved = resolver.resolve(owner)
+                if resolved.kind == "table" and resolved.value is table:
+                    if name in removed or name in uncertain:
+                        issue("exports", line, f"Export {name!r} is overwritten/deleted; it is not asserted")
+                    else:
+                        functions.append({"name": name, "line": line, "method": method})
+            result["exports"] = sorted(functions, key=lambda value: (value["name"], value["line"]))
+            result["exportsStatus"] = "partial-table" if any(item["kind"] == "exports" for item in result["unresolved"]) else "static-table"
+            if isinstance(table.data, tuple):
+                t_fields, t_total = table.data
+                fn_names = {f["name"] for f in functions}
+                data_keys = [k for k, v in t_fields if isinstance(k, str) and k not in fn_names and v.kind != "function"]
+                if (t_total >= 2 and not functions) or (t_total >= 5 and len(data_keys) >= 4):
+                    mech["dataTable"] = {"entries": t_total, "sampleKeys": data_keys[:12]}
+        elif all(value.kind in {"literal", "string", "function"} for value in returned):
+            result["exportsStatus"] = "non-table"
+        else:
+            result["exportsStatus"] = "unknown"
+            issue("exports", parser.returns[0][0].token.line if parser.returns[0] else 1, "Returned value/table is dynamic or re-exported; exports are not guessed")
+    return result, proto_events, mech
+
+
+
+def _extract_module_static_exports(export, node, parse_cache):
+    """Pre-pass: collect statically resolved string/Instance/nested fields exported by a ModuleScript."""
+    if node.missing or node.cls != "ModuleScript":
+        return {}
+    if node.sha in parse_cache:
+        parser, cached_error = parse_cache[node.sha]
+    else:
+        parser, cached_error = None, None
+        try:
+            parser = Parser(node.text)
+            parser.block()
+            parser.tokens = []
+            parser.scopes = []
+        except (SyntaxIssue, RecursionError) as error:
+            cached_error = error
+        parse_cache[node.sha] = (parser, cached_error)
+    if cached_error is not None or parser is None or not parser.returns:
+        return {}
+    resolver = Resolver(export, node, parser)
+    returned = [resolver.resolve(values[0]) for values in parser.returns if len(values) == 1]
+    if len(returned) != len(parser.returns) or not returned:
+        return {}
+    if not all(v.kind == "table" and v.value is returned[0].value for v in returned):
+        return {}
+    root_tbl = returned[0].value
+
+    def extract_table(tbl_expr, depth=0):
+        out = {}
+        if not isinstance(tbl_expr.data, tuple):
+            return out
+        ctor_fields, _ = tbl_expr.data
+        candidate_names = []
+        seen_names = set()
+        for k, _ in ctor_fields:
+            if isinstance(k, str) and k not in seen_names:
+                seen_names.add(k)
+                candidate_names.append(k)
+        # Include single-assigned top-level fields (`M.KEY = ...`)
+        if depth == 0:
+            for left, _ in parser.assignments:
+                lhs_owner, fname = left.data
+                if isinstance(fname, str) and fname not in seen_names:
+                    if lhs_owner.kind == "binding" and not lhs_owner.data.mutated and lhs_owner.data.value is tbl_expr:
+                        seen_names.add(fname)
+                        candidate_names.append(fname)
+        for fname in candidate_names[:120]:
+            f_expr = resolver._get_table_field_expr(tbl_expr, fname)
+            if f_expr is None:
+                continue
+            r = resolver.resolve(f_expr)
+            if r.kind in {"string", "node", "missing_child", "event", "inferred_event"}:
+                out[fname] = r
+            elif r.kind == "table" and depth == 0:
+                sub = extract_table(r.value, depth + 1)
+                if sub:
+                    out[fname] = Resolved("module_subtable", sub)
+        return out
+
+    return extract_table(root_tbl, 0)
+
+

@@ -784,9 +784,17 @@ return {}
         proc = subprocess.run([sys.executable, str(query_script), "mcp", str(self.fixture.root)], input=stdin_jsonl, capture_output=True, text=True, check=True)
         responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
         self.assertEqual([r["id"] for r in responses], [1, 2, 3, 4, 5])
-        self.assertEqual(len(responses[1]["result"]["tools"]), 8)
+        self.assertEqual(len(responses[1]["result"]["tools"]), 11)
         self.assertIn("DoSwing", responses[2]["result"]["content"][0]["text"])
         self.assertIn("Game Brain", responses[4]["result"]["contents"][0]["text"])
+
+        # Test Wave 4 CLI & MCP tools: clusters, callers, table
+        for subcmd, needle in [
+            (["clusters"], "ReplicatedStorage"),
+            (["callers", "Action", "3"], "Grapple"),
+        ]:
+            proc_w4 = subprocess.run([sys.executable, str(query_script), "query", str(self.fixture.root)] + subcmd, capture_output=True, text=True, check=True)
+            self.assertIn(needle, proc_w4.stdout)
 
         # Content-Length LSP framing test
         lsp_msg = json.dumps({"jsonrpc": "2.0", "id": 9, "method": "ping"}).encode("utf-8")
@@ -884,6 +892,47 @@ return {}
         self.assertEqual(len(action_proto["sends"]), 1)
         self.assertTrue(action_proto.get("observedSamples"))
         self.assertIn("HandleAction:42", action_proto["observedSamples"][0]["args"])
+
+    def test_cross_module_constant_exports_local_tables_and_data_table_query(self):
+        self.fixture.add(
+            "proto_cfg",
+            "Protocol",
+            "specials",
+            'local P = { FOLDER_NAME = "Remotes", EVENT_NAME = "Action", ITEMS = { Sword = { Damage = 35, Rare = true } } }\nreturn P\n',
+        )
+        client_src = (
+            'local RS = game:GetService("ReplicatedStorage")\n'
+            'local Proto = require(script.Parent.Protocol)\n'
+            'local folder = RS:WaitForChild(Proto.FOLDER_NAME)\n'
+            'local ev = folder:WaitForChild(Proto.EVENT_NAME)\n'
+            'local localTbl = { Direct = ev }\n'
+            'localTbl.Direct:FireServer("Wave4")\n'
+            'return {}\n'
+        )
+        graph, analysis = self.analyze(client_src, "LocalScript")
+        self.assertEqual(analysis["parseStatus"], "ok")
+        self.assertEqual(len(analysis["remotes"]), 1)
+        self.assertEqual(analysis["remotes"][0]["target"], "remote")
+        self.assertEqual(analysis["remotes"][0]["evidence"], "static-source")
+        # Also verify inspect_data_table via CLI query
+        self.fixture.add(
+            "item_db",
+            "ItemDatabase",
+            "specials",
+            'return {\n    ["Katana"] = {\n        Damage = 55,\n        Weight = 2.5,\n    },\n    ["Medkit"] = {\n        Heal = 40,\n    },\n}\n',
+        )
+        self.fixture.write()
+        self.fixture.graph()
+        query_script = ROOT / "scripts/potassium_ref_query.py"
+        proc_tbl = subprocess.run(
+            [sys.executable, str(query_script), "query", str(self.fixture.root), "table", "ItemDatabase", "Katana"],
+            capture_output=True, text=True, check=True,
+        )
+        tbl_out = json.loads(proc_tbl.stdout)
+        self.assertTrue(tbl_out["found"])
+        self.assertEqual(tbl_out["count"], 1)
+        self.assertEqual(tbl_out["entries"][0]["key"], "Katana")
+        self.assertEqual(tbl_out["entries"][0]["fields"].get("Damage"), "55")
 
 
 def benchmark(directory, count):

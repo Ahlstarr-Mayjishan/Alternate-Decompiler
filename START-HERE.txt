@@ -15,13 +15,18 @@ Run `Roblox scripts\Potassium Decompiler.luau` inside your Roblox executor.
   or `Native`.
 - Default export creates a dedicated folder with `export.ahl`, `bytecode/` (when needed),
   `missing-source/` diagnostics, and `HOW-TO-CONVERT.md`.
+- Captures a read-only Live World Intelligence snapshot inside `gameContext` (runtime remote
+  connections via `getconnections`/`getcallbackvalue`, loaded/running scripts, `ReplicatedStorage`
+  config ValueBase/Attributes, `ProximityPrompt` interactions, and `StarterGui` action buttons).
 
 OFFLINE TOVEK DECOMPILER, CACHE, FALLBACK CHAIN & AUTO-UPDATE
 - Input folders are never modified. Decoded bytecode is cached in an external app cache
   (`%LOCALAPPDATA%\PotassiumRojoTUI\tovek-cache`) keyed by Tovek binary + flags + bytecode hash.
 - Automatically unpacks `RSB1` (plain & XXH32-scrambled) / `Zstd` bytecode containers, auto-detects
   decode key (`203` vs `1`) with opposite-key retry, runs Pass 2/2b dispatcher retries, optional
-  Pass 3 `fallbackDecompilers`, and Pass 4 pure-Rust bytecode intelligence/disassembly fallback.
+  Pass 3 `fallbackDecompilers`, and Pass 4 pure-Rust bytecode disassembly + symbolic register
+  call reconstruction (`if false then ... end` require/remote stubs so `_ref/` still links failed
+  scripts).
 - Configure optional paths or fallback decompilers (e.g. LunaUX, PumbaaDev) in
   `potassium-rojo-tui.json` (see `potassium-rojo-tui.example.json`) or via `POTASSIUM_TOVEK`.
 - Toggle Tovek on/off in TUI with `T` (or `--no-tovek` in CLI).
@@ -29,23 +34,27 @@ OFFLINE TOVEK DECOMPILER, CACHE, FALLBACK CHAIN & AUTO-UPDATE
   the latest `Kiet1308/Tovek` Windows release (auto-checked every 24h when enabled).
 
 BACKGROUND SOURCE, REMOTE PROTOCOL, EXECUTION FLOWS & AI MCP (`_ref/`)
-After schema-2 conversion, the TUI automatically maps `require()` graphs, cross-module function
-calls, two-way Remote senders/listeners, static payload schemas, handler signatures, and game
-mechanics into `_ref/`:
+After schema-2 conversion, the TUI automatically maps `require()` graphs, cross-module constant &
+table-field exports, cross-module function calls, two-way Remote/Bindable senders/listeners, static
+payload schemas, handler signatures, and game mechanics into `_ref/`:
 - `_ref/GAME-BRAIN.md`: AI-ready executive overview (PageRank core hub modules, Mermaid subsystem
   dependency map, top active remotes, pure-data config tables, and live export context snapshot).
 - `_ref/FLOWS.md`: End-to-end Input/UI/Loop -> Remote chains, cross-module call graph hotspots,
   and gameplay/combat/physics signals (`WalkSpeed`, `Health`, `TakeDamage`, `Raycast`, etc.).
 - `_ref/PROTOCOL.md`: Static remote protocol specification (literal command discriminators, call
   argument shapes, handler parameter names, plus optional `[observed-runtime]` spy samples via
-  `potassium_ref.py --spy-log` + `Roblox scripts\Potassium Remote Spy.luau`).
+  `potassium-rojo-tui.exe --reindex <workspace> --spy-log <spy.jsonl>` +
+  `Roblox scripts\Potassium Remote Spy.luau`).
 - `_ref/MECHANICS.md`: Game mechanics surface index (CollectionService tags, runtime attributes,
-  controls/keybinds, RunService loops, Marketplace IDs, core services, and config modules).
+  controls/keybinds, RunService loops, Marketplace IDs, core services, config modules, and live
+  world intelligence snapshot).
 - `_ref/AGENT-QUICKSTART.md`: Ready-to-copy MCP JSON config and CLI query cheat sheet:
   - `potassium-rojo-tui.exe --mcp <converted-workspace>` (zero-dependency stdio MCP server exposing
-    8 tools: `get_game_brain`, `get_remote_protocol`, `trace_dependencies`, `get_mechanics`,
-    `get_execution_flows`, `find_symbol`, `search_scripts`, `read_script_lines`)
-  - `potassium-rojo-tui.exe --query <converted-workspace> <overview|remote|trace|symbol|mechanic|flows|search|slice>`
+    11 tools: `get_game_brain`, `get_remote_protocol`, `trace_dependencies`, `get_mechanics`,
+    `get_execution_flows`, `find_symbol`, `search_scripts`, `read_script_lines`,
+    `get_feature_clusters`, `find_remote_callers_deep`, `inspect_data_table`)
+  - `potassium-rojo-tui.exe --query <converted-workspace> <overview|remote|trace|symbol|mechanic|flows|search|slice|clusters|callers|table>`
+  - `potassium-rojo-tui.exe --reindex <converted-workspace> [--spy-log <spy.jsonl>] [--previous <old-ws>]`
 - `_ref/INDEX.md`, `_ref/REMOTES.md`, `_ref/CHANGES.md`, `_ref/UNRESOLVED.md`, `_ref/graph.json`.
 Press `I` for full details, `L` for logs, `Esc` to cancel safely.
 

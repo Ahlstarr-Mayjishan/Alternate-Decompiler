@@ -1,0 +1,267 @@
+"""Zero-dependency Stdio MCP Server (JSON-RPC 2.0, newline & Content-Length framing)."""
+from __future__ import annotations
+import json
+from pathlib import Path
+import sys
+from .index import MCP_PROTOCOL_VERSION, VERSION, GameRefIndex, QueryError
+
+MCP_TOOLS = [
+    {
+        "name": "get_game_brain",
+        "description": "Get an executive architectural overview of the exported Roblox game: stats, PageRank core hub modules, top active remotes, execution flows, most-called symbols, mechanics counts, and live gameContext.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "get_remote_protocol",
+        "description": "Inspect two-way RemoteEvent/RemoteFunction/Bindable protocols: senders, static argument shapes, literal action/command strings, handler parameter names, observed spy samples, and source lines.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Optional remote path, name, or command substring filter."},
+                "limit": {"type": "integer", "description": "Max remotes to return (default 10).", "default": 10},
+            },
+        },
+    },
+    {
+        "name": "trace_dependencies",
+        "description": "Trace N-hop upstream (requiredBy) and downstream (requires) dependencies, cross-module function calls, remotes, exports, and execution flow for a script or ModuleScript.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Script name, logicalPath substring, or node ID."},
+                "depth": {"type": "integer", "description": "BFS hop depth 1..4 (default 2).", "default": 2},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "get_mechanics",
+        "description": "Query indexed game mechanics surfaces: CollectionService tags, runtime attributes, controls/keybinds, RunService loops, Marketplace IDs, gameplay/combat signals, core services, data tables, and live gameContext.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "category": {
+                    "type": "string",
+                    "description": "all | tags | attributes | keybinds | loops | signals | marketplace | services | tables | context",
+                    "default": "all",
+                },
+                "query": {"type": "string", "description": "Optional substring filter."},
+                "limit": {"type": "integer", "default": 30},
+            },
+        },
+    },
+    {
+        "name": "get_execution_flows",
+        "description": "Query end-to-end execution flows linking Input/UI/Loop triggers to scripts, outbound Remotes, cross-module function calls, attributes, and gameplay signals.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Optional filter by script, trigger, remote, symbol, or signal."},
+                "limit": {"type": "integer", "default": 25},
+            },
+        },
+    },
+    {
+        "name": "find_symbol",
+        "description": "Find ModuleScripts exporting a function/symbol and every static cross-module call site invoking it.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Symbol name substring (case-insensitive)."},
+                "limit": {"type": "integer", "default": 30},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "search_scripts",
+        "description": "Regex search across all readable exported Luau scripts, returning original source line numbers and script paths.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string", "description": "Regular expression pattern."},
+                "limit": {"type": "integer", "default": 25},
+                "ignore_case": {"type": "boolean", "default": True},
+            },
+            "required": ["pattern"],
+        },
+    },
+    {
+        "name": "read_script_lines",
+        "description": "Read a specific range of original source lines (up to 250 lines) from an exported script by logical path or name.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "script": {"type": "string", "description": "Script name or logicalPath substring."},
+                "start_line": {"type": "integer", "default": 1},
+                "end_line": {"type": "integer", "default": 80},
+            },
+            "required": ["script"],
+        },
+    },
+    {
+        "name": "get_feature_clusters",
+        "description": "Group non-library, non-clone game scripts into functional feature/subsystem clusters (Combat, Inventory, Shop, UI, Boss, etc.) with entry scripts, core modules, and active remotes.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "description": "Max clusters to return (default 16).", "default": 16},
+            },
+        },
+    },
+    {
+        "name": "find_remote_callers_deep",
+        "description": "Trace multi-hop transitive callers backwards (up to 4 hops) from a Remote/Bindable through intermediate modules all the way to UI/Input/Loop entry scripts.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Remote/Bindable path, name, or command substring."},
+                "depth": {"type": "integer", "description": "Max upstream hop depth 1..4 (default 3).", "default": 3},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "inspect_data_table",
+        "description": "Extract structured top-level key/value entries and scalar fields directly from a pure-data/config ModuleScript (e.g. ItemDatabase, StatusEffectDatabase, Skins) without reading thousands of raw lines.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "script": {"type": "string", "description": "ModuleScript name or logicalPath substring."},
+                "key_filter": {"type": "string", "description": "Optional case-insensitive substring filter on keys or scalar fields.", "default": ""},
+                "limit": {"type": "integer", "description": "Max entries to return (default 30, max 80).", "default": 30},
+            },
+            "required": ["script"],
+        },
+    },
+]
+
+
+def _dispatch_tool(index: GameRefIndex, name: str, args: dict) -> dict:
+    if name == "get_game_brain":
+        return index.get_game_brain()
+    if name == "get_remote_protocol":
+        return index.get_remote_protocol(str(args.get("query", "")), int(args.get("limit", 10)))
+    if name == "trace_dependencies":
+        return index.trace_dependencies(str(args.get("query", "")), int(args.get("depth", 2)))
+    if name == "get_mechanics":
+        return index.get_mechanics(str(args.get("category", "all")), str(args.get("query", "")), int(args.get("limit", 30)))
+    if name == "get_execution_flows":
+        return index.get_execution_flows(str(args.get("query", "")), int(args.get("limit", 25)))
+    if name == "find_symbol":
+        return index.find_symbol(str(args.get("query", "")), int(args.get("limit", 30)))
+    if name == "search_scripts":
+        return index.search_scripts(str(args.get("pattern", "")), int(args.get("limit", 25)), bool(args.get("ignore_case", True)))
+    if name == "read_script_lines":
+        return index.read_script_lines(str(args.get("script", "")), int(args.get("start_line", 1)), int(args.get("end_line", 80)))
+    if name == "get_feature_clusters":
+        return index.get_feature_clusters(int(args.get("limit", 16)))
+    if name == "find_remote_callers_deep":
+        return index.find_remote_callers_deep(str(args.get("query", "")), int(args.get("depth", 3)))
+    if name == "inspect_data_table":
+        return index.inspect_data_table(str(args.get("script", "")), str(args.get("key_filter", "")), int(args.get("limit", 30)))
+    raise QueryError(f"Unknown tool: {name}")
+
+
+def _read_mcp_message(stream) -> tuple[dict | None, str]:
+    """Read one JSON-RPC message supporting both newline-delimited and Content-Length framing."""
+    while True:
+        raw_line = stream.readline()
+        if not raw_line:
+            return None, "jsonl"
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith(b"{"):
+            return json.loads(stripped.decode("utf-8")), "jsonl"
+        headers = {}
+        line = raw_line
+        while line and line.strip():
+            decoded = line.decode("ascii", errors="replace")
+            if ":" in decoded:
+                k, v = decoded.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+            line = stream.readline()
+        length = int(headers.get("content-length", "0"))
+        if length <= 0:
+            continue
+        payload = stream.read(length)
+        if not payload:
+            return None, "lsp"
+        return json.loads(payload.decode("utf-8")), "lsp"
+
+
+def _write_mcp_message(stream, msg: dict, framing: str) -> None:
+    encoded = json.dumps(msg, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if framing == "lsp":
+        stream.write(f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii") + encoded)
+    else:
+        stream.write(encoded + b"\n")
+    stream.flush()
+
+
+def serve_mcp(workspace: str | Path) -> int:
+    index = GameRefIndex(workspace)
+    stdin = sys.stdin.buffer
+    stdout = sys.stdout.buffer
+    doc_names = ("GAME-BRAIN.md", "FLOWS.md", "PROTOCOL.md", "MECHANICS.md", "REMOTES.md", "INDEX.md", "AGENT-QUICKSTART.md")
+
+    while True:
+        try:
+            req, framing = _read_mcp_message(stdin)
+        except Exception as err:
+            sys.stderr.write(f"MCP read error: {err}\n")
+            sys.stderr.flush()
+            return 1
+        if req is None:
+            return 0
+        method = req.get("method")
+        req_id = req.get("id")
+        params = req.get("params") or {}
+        if req_id is None:
+            # JSON-RPC notification (no response expected).
+            continue
+        try:
+            if method == "initialize":
+                result = {
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {"tools": {}, "resources": {}},
+                    "serverInfo": {"name": "potassium-rojo-ref", "version": VERSION},
+                }
+            elif method == "ping":
+                result = {}
+            elif method == "tools/list":
+                result = {"tools": MCP_TOOLS}
+            elif method == "tools/call":
+                tname = params.get("name", "")
+                targs = params.get("arguments") or {}
+                data = _dispatch_tool(index, tname, targs)
+                result = {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}], "isError": False}
+            elif method == "resources/list":
+                resources = []
+                for dname in doc_names:
+                    if (index.ref / dname).is_file():
+                        resources.append({
+                            "uri": f"ref:///{dname}",
+                            "name": dname,
+                            "mimeType": "text/markdown",
+                        })
+                result = {"resources": resources}
+            elif method == "resources/read":
+                uri = str(params.get("uri", ""))
+                dname = uri.removeprefix("ref:///")
+                if dname not in doc_names or not (index.ref / dname).is_file():
+                    raise QueryError(f"Unknown resource: {uri}")
+                text = (index.ref / dname).read_text(encoding="utf-8")
+                result = {"contents": [{"uri": uri, "mimeType": "text/markdown", "text": text}]}
+            else:
+                _write_mcp_message(stdout, {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}, framing)
+                continue
+            _write_mcp_message(stdout, {"jsonrpc": "2.0", "id": req_id, "result": result}, framing)
+        except Exception as err:
+            if method == "tools/call":
+                _write_mcp_message(stdout, {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": str(err)}], "isError": True}}, framing)
+            else:
+                _write_mcp_message(stdout, {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(err)}}, framing)
+
+

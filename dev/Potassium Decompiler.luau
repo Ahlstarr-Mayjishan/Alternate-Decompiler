@@ -638,6 +638,9 @@ local function collect(outputDirectory)
 			runtimeConnections = {},
 			loadedModules = {},
 			runningScripts = {},
+			configValues = {},
+			proximityPrompts = {},
+			uiButtons = {},
 		}
 		local function inspectHandler(remoteInst, signalName, fn)
 			if type(fn) ~= "function" or #ctx.runtimeConnections >= 400 then
@@ -919,6 +922,110 @@ local function collect(outputDirectory)
 					end
 				end
 				ctx.services[serviceName] = entry
+			end
+		end
+		-- Capture live ValueBase tuning constants, Workspace ProximityPrompts, and StarterGui button labels.
+		local valueClasses = {
+			NumberValue = true,
+			IntValue = true,
+			StringValue = true,
+			BoolValue = true,
+		}
+		for _, svcName in ipairs({ "ReplicatedStorage", "ReplicatedFirst", "Lighting" }) do
+			if #ctx.configValues >= 250 then
+				break
+			end
+			local okS, svc = pcall(game.GetService, game, svcName)
+			if okS and svc then
+				local okD, descs = pcall(svc.GetDescendants, svc)
+				if okD and type(descs) == "table" then
+					for idx, inst in ipairs(descs) do
+						if #ctx.configValues >= 250 then
+							break
+						end
+						local cls = property(inst, "ClassName")
+						if valueClasses[cls] then
+							local val = property(inst, "Value")
+							table.insert(ctx.configValues, {
+								path = fullName(inst),
+								className = cls,
+								value = safeAttributePreview(val),
+							})
+						elseif cls == "Configuration" then
+							local okA, attrs = pcall(inst.GetAttributes, inst)
+							if okA and type(attrs) == "table" and next(attrs) ~= nil then
+								local preview = {}
+								local cnt = 0
+								for k, v in pairs(attrs) do
+									if type(k) == "string" then
+										cnt += 1
+										if cnt > 12 then
+											break
+										end
+										preview[k] = safeAttributePreview(v)
+									end
+								end
+								table.insert(ctx.configValues, {
+									path = fullName(inst),
+									className = "Configuration",
+									attributes = preview,
+								})
+							end
+						end
+						if idx % 1000 == 0 then
+							task.wait()
+						end
+					end
+				end
+			end
+		end
+		local okWs, ws = pcall(game.GetService, game, "Workspace")
+		if okWs and ws then
+			local okD, descs = pcall(ws.GetDescendants, ws)
+			if okD and type(descs) == "table" then
+				for idx, inst in ipairs(descs) do
+					if #ctx.proximityPrompts >= 100 then
+						break
+					end
+					if property(inst, "ClassName") == "ProximityPrompt" then
+						table.insert(ctx.proximityPrompts, {
+							path = fullName(inst),
+							actionText = tostring(property(inst, "ActionText") or ""),
+							objectText = tostring(property(inst, "ObjectText") or ""),
+							holdDuration = property(inst, "HoldDuration"),
+							maxDistance = property(inst, "MaxActivationDistance"),
+						})
+					end
+					if idx % 1000 == 0 then
+						task.wait()
+					end
+				end
+			end
+		end
+		local okSg, sg = pcall(game.GetService, game, "StarterGui")
+		if okSg and sg then
+			local okD, descs = pcall(sg.GetDescendants, sg)
+			if okD and type(descs) == "table" then
+				for idx, inst in ipairs(descs) do
+					if #ctx.uiButtons >= 150 then
+						break
+					end
+					local cls = property(inst, "ClassName")
+					if cls == "TextButton" or cls == "ImageButton" then
+						local txt = if cls == "TextButton" then tostring(property(inst, "Text") or "") else ""
+						if #txt > 48 then
+							txt = txt:sub(1, 45) .. "..."
+						end
+						table.insert(ctx.uiButtons, {
+							path = fullName(inst),
+							className = cls,
+							text = txt,
+						})
+					end
+					if idx % 1000 == 0 then
+						task.wait()
+					end
+				end
 			end
 		end
 		return ctx

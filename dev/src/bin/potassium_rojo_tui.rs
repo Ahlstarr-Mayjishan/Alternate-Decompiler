@@ -34,6 +34,10 @@ mod workers;
 mod convert;
 
 #[cfg(windows)]
+#[path = "tui/layout.rs"]
+mod layout;
+
+#[cfg(windows)]
 #[path = "tui/state.rs"]
 mod state;
 
@@ -54,7 +58,8 @@ fn main() {
              potassium-rojo-tui --inspect <file-or-export-folder>\n\
              potassium-rojo-tui --convert [--no-tovek] [--no-tovek-update] <input> <empty-output-folder> [project-name]\n\
              potassium-rojo-tui --convert-native [--no-tovek] [--no-tovek-update] <native-export-dir> <empty-output-folder> [project-name]\n\
-             potassium-rojo-tui --query <converted-workspace> <overview|remote|trace|symbol|mechanic|flows|search|slice> [args...]\n\
+             potassium-rojo-tui --reindex <converted-workspace> [--spy-log <log.jsonl>] [--previous <old-ws>] [--watch <file>]\n\
+             potassium-rojo-tui --query <converted-workspace> <overview|clusters|remote|callers|trace|symbol|table|mechanic|flows|search|slice> [args...]\n\
              potassium-rojo-tui --mcp <converted-workspace>\n\
              potassium-rojo-tui --update-tovek [--check]"
         );
@@ -67,10 +72,49 @@ fn main() {
         );
         return;
     }
+    if raw_args.first().is_some_and(|a| a == "--reindex") {
+        if raw_args.len() < 2 {
+            eprintln!(
+                "--reindex requires <converted-workspace> [--spy-log <path>] [--previous <path>] [--watch <path>]"
+            );
+            std::process::exit(2);
+        }
+        let workspace = std::path::PathBuf::from(&raw_args[1]);
+        let mut opts = reference::Options::default();
+        let mut idx = 2usize;
+        while idx < raw_args.len() {
+            let flag = raw_args[idx].to_string_lossy();
+            if idx + 1 >= raw_args.len() {
+                eprintln!("Missing value for {flag}");
+                std::process::exit(2);
+            }
+            let val = std::path::PathBuf::from(&raw_args[idx + 1]);
+            match flag.as_ref() {
+                "--spy-log" => opts.spy_log = Some(val),
+                "--previous" => opts.previous = Some(val),
+                "--watch" => opts.watch = Some(val),
+                other => {
+                    eprintln!("Unknown --reindex flag: {other}");
+                    std::process::exit(2);
+                }
+            }
+            idx += 2;
+        }
+        match reference::run_reindex(&workspace, &opts) {
+            Ok(outcome) => {
+                println!("{}", outcome.status());
+                return;
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
+    }
     if raw_args.first().is_some_and(|a| a == "--query") {
         if raw_args.len() < 3 {
             eprintln!(
-                "--query requires <converted-workspace> and a subcommand (overview|remote|trace|symbol|mechanic|flows|search|slice)"
+                "--query requires <converted-workspace> and a subcommand (overview|clusters|remote|callers|trace|symbol|table|mechanic|flows|search|slice)"
             );
             std::process::exit(2);
         }

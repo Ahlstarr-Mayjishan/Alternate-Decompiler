@@ -14,14 +14,81 @@ use std::{
 };
 
 const ANALYZER: &[u8] = include_bytes!("../../../scripts/potassium_ref.py");
+const ANALYZER_PKG_FILES: &[(&str, &[u8])] = &[
+    (
+        "potassium_ref_pkg/__init__.py",
+        include_bytes!("../../../scripts/potassium_ref_pkg/__init__.py"),
+    ),
+    (
+        "potassium_ref_pkg/model.py",
+        include_bytes!("../../../scripts/potassium_ref_pkg/model.py"),
+    ),
+    (
+        "potassium_ref_pkg/luau_parser.py",
+        include_bytes!("../../../scripts/potassium_ref_pkg/luau_parser.py"),
+    ),
+    (
+        "potassium_ref_pkg/resolver.py",
+        include_bytes!("../../../scripts/potassium_ref_pkg/resolver.py"),
+    ),
+    (
+        "potassium_ref_pkg/analyzer.py",
+        include_bytes!("../../../scripts/potassium_ref_pkg/analyzer.py"),
+    ),
+    (
+        "potassium_ref_pkg/graph.py",
+        include_bytes!("../../../scripts/potassium_ref_pkg/graph.py"),
+    ),
+    (
+        "potassium_ref_pkg/render.py",
+        include_bytes!("../../../scripts/potassium_ref_pkg/render.py"),
+    ),
+    (
+        "potassium_ref_pkg/storage.py",
+        include_bytes!("../../../scripts/potassium_ref_pkg/storage.py"),
+    ),
+];
 const QUERY_SERVER: &[u8] = include_bytes!("../../../scripts/potassium_ref_query.py");
+const QUERY_PKG_FILES: &[(&str, &[u8])] = &[
+    (
+        "potassium_ref_query_pkg/__init__.py",
+        include_bytes!("../../../scripts/potassium_ref_query_pkg/__init__.py"),
+    ),
+    (
+        "potassium_ref_query_pkg/index.py",
+        include_bytes!("../../../scripts/potassium_ref_query_pkg/index.py"),
+    ),
+    (
+        "potassium_ref_query_pkg/mcp.py",
+        include_bytes!("../../../scripts/potassium_ref_query_pkg/mcp.py"),
+    ),
+    (
+        "potassium_ref_query_pkg/cli.py",
+        include_bytes!("../../../scripts/potassium_ref_query_pkg/cli.py"),
+    ),
+];
 const MAX_JSON: u64 = 512 * 1024 * 1024;
 const PROBE: &str = "import sys,json; print(json.dumps({'version':list(sys.version_info[:2]),'executable':sys.executable})); sys.exit(0 if sys.version_info >= (3,11) else 1)";
+
+fn materialize_package(root: &Path, files: &[(&str, &[u8])]) -> Result<(), String> {
+    for (rel, bytes) in files {
+        let dest = root.join(rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|error| {
+                format!("Cannot create package dir {}: {error}", parent.display())
+            })?;
+        }
+        fs::write(&dest, bytes)
+            .map_err(|error| format!("Cannot materialize {}: {error}", dest.display()))?;
+    }
+    Ok(())
+}
 
 #[derive(Clone, Default)]
 pub struct Options {
     pub previous: Option<PathBuf>,
     pub watch: Option<PathBuf>,
+    pub spy_log: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -261,6 +328,7 @@ pub fn analyze(
         return Err("Unsupported workspace schema for source links".to_owned());
     }
     let python = interpreter(application, logs, cancel)?;
+    materialize_package(logs, ANALYZER_PKG_FILES)?;
     let script = logs.join("reference-analyzer.py");
     let mut file = OpenOptions::new()
         .write(true)
@@ -284,6 +352,10 @@ pub fn analyze(
     if let Some(watch) = &options.watch {
         let watch = std::path::absolute(watch).map_err(|error| error.to_string())?;
         command.arg("--watch").arg(watch);
+    }
+    if let Some(spy_log) = &options.spy_log {
+        let spy_log = std::path::absolute(spy_log).map_err(|error| error.to_string())?;
+        command.arg("--spy-log").arg(spy_log);
     }
     let result = process::run(
         &mut command,
@@ -346,6 +418,7 @@ pub fn run_query_or_mcp(
     let cancel = CancelToken::default();
     let result = (|| -> Result<i32, String> {
         let python = interpreter(&app_dir, &stage, &cancel)?;
+        materialize_package(&stage, QUERY_PKG_FILES)?;
         let script = stage.join("potassium_ref_query.py");
         fs::write(&script, QUERY_SERVER).map_err(|e| format!("Cannot write query server: {e}"))?;
         let mut cmd = Command::new(python);
@@ -361,6 +434,24 @@ pub fn run_query_or_mcp(
             .map_err(|e| format!("Failed to start reference query/MCP engine: {e}"))?;
         Ok(status.code().unwrap_or(1))
     })();
+    let _ = fs::remove_dir_all(&stage);
+    result
+}
+
+pub fn run_reindex(workspace: &Path, options: &Options) -> Result<Outcome, String> {
+    let app_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let stage =
+        std::env::temp_dir().join(format!("potassium-reindex-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&stage).map_err(|e| format!("Cannot create staging dir: {e}"))?;
+    let cancel = CancelToken::default();
+    let result = analyze(workspace, &app_dir, &stage, options, &cancel);
     let _ = fs::remove_dir_all(&stage);
     result
 }
