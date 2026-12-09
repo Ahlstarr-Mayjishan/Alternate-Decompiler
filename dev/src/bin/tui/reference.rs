@@ -14,6 +14,7 @@ use std::{
 };
 
 const ANALYZER: &[u8] = include_bytes!("../../../scripts/potassium_ref.py");
+const QUERY_SERVER: &[u8] = include_bytes!("../../../scripts/potassium_ref_query.py");
 const MAX_JSON: u64 = 512 * 1024 * 1024;
 const PROBE: &str = "import sys,json; print(json.dumps({'version':list(sys.version_info[:2]),'executable':sys.executable})); sys.exit(0 if sys.version_info >= (3,11) else 1)";
 
@@ -88,8 +89,10 @@ impl Outcome {
         match self {
             Self::Ready(stats) => vec![
                 format!("AI Game Brain: {}", output.join("_ref/GAME-BRAIN.md").display()),
+                format!("Execution Flows: {}", output.join("_ref/FLOWS.md").display()),
                 format!("Remote Protocol: {}", output.join("_ref/PROTOCOL.md").display()),
                 format!("Mechanics Index: {}", output.join("_ref/MECHANICS.md").display()),
+                format!("Agent MCP Guide: {}", output.join("_ref/AGENT-QUICKSTART.md").display()),
                 format!("Source map: {}", output.join("_ref/INDEX.md").display()),
                 format!("Changes: {}", output.join("_ref/CHANGES.md").display()),
                 format!("Linked require: {}/{} ({})", stats.require.resolved, stats.require.total, stats.require.display()),
@@ -322,6 +325,46 @@ pub fn analyze(
     Ok(Outcome::Ready(summary.stats))
 }
 
+pub fn run_query_or_mcp(
+    mode: &str,
+    workspace: &Path,
+    extra_args: &[OsString],
+) -> Result<i32, String> {
+    let app_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let stage = std::env::temp_dir().join(format!(
+        "potassium-ref-query-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&stage).map_err(|e| format!("Cannot create staging dir: {e}"))?;
+    let cancel = CancelToken::default();
+    let result = (|| -> Result<i32, String> {
+        let python = interpreter(&app_dir, &stage, &cancel)?;
+        let script = stage.join("potassium_ref_query.py");
+        fs::write(&script, QUERY_SERVER).map_err(|e| format!("Cannot write query server: {e}"))?;
+        let mut cmd = Command::new(python);
+        cmd.args(["-I", "-S", "-B"])
+            .arg(&script)
+            .arg(mode)
+            .arg(workspace);
+        for arg in extra_args {
+            cmd.arg(arg);
+        }
+        let status = cmd
+            .status()
+            .map_err(|e| format!("Failed to start reference query/MCP engine: {e}"))?;
+        Ok(status.code().unwrap_or(1))
+    })();
+    let _ = fs::remove_dir_all(&stage);
+    result
+}
+
 pub fn incomplete(cancelled: bool) -> String {
     if cancelled {
         "Created workspace; link analysis cancelled. Exported files are preserved. I details / L log.".to_owned()
@@ -386,6 +429,9 @@ mod tests {
         let source = std::str::from_utf8(ANALYZER).unwrap();
         assert!(source.contains("VERSION = \"1.0.0\""));
         assert!(source.contains("sys.dont_write_bytecode = True"));
+        let query_source = std::str::from_utf8(QUERY_SERVER).unwrap();
+        assert!(query_source.contains("MCP_PROTOCOL_VERSION"));
+        assert!(query_source.contains("sys.dont_write_bytecode = True"));
     }
 
     #[test]

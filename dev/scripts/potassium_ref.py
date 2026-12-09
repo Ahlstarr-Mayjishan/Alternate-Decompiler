@@ -620,6 +620,8 @@ class Parser:
         self.current = self.tokens[0]
         self.scopes = [{}]
         self.global_writes = set()
+        self.top_globals = {}
+        self.uses_setfenv = False
         self.calls = []
         self.members = []
         self.assignments = []
@@ -759,11 +761,19 @@ class Parser:
         self.scopes.pop()
         return Expr("function", param_names, token, end.end)
 
+    _RESERVED_GLOBALS = {"game", "script", "workspace", "require", "setmetatable", "table", "Enum"}
+
     def assigned(self, left, right, compound=False):
         if left.kind == "binding":
             left.data.mutated = True
         elif left.kind == "global":
-            self.global_writes.add(left.data)
+            gname = left.data
+            if (not compound and self.depth == 1 and self.function_depth == 0
+                    and gname not in self._RESERVED_GLOBALS and gname not in self.global_writes):
+                self.top_globals[gname] = right
+            else:
+                self.top_globals[gname] = None
+            self.global_writes.add(gname)
         elif left.kind == "member":
             self.assignments.append((left, right))
             if not compound and right.kind == "function":
@@ -805,6 +815,7 @@ class Parser:
                 elif owner.kind == "binding":
                     owner.data.mutated = True
                 elif owner.kind == "global":
+                    self.top_globals[owner.data] = None
                     self.global_writes.add(owner.data)
                 return
             raise SyntaxIssue("Unsupported attribute target; expected function declaration", token)
@@ -843,6 +854,7 @@ class Parser:
             elif owner.kind == "binding":
                 owner.data.mutated = True
             elif owner.kind == "global":
+                self.top_globals[owner.data] = None
                 self.global_writes.add(owner.data)
             return
         if self.accept("return"):
@@ -1023,6 +1035,8 @@ class Parser:
                 expr = Expr("call", (callee, args, True), expr.token, end)
                 self.calls.append(expr)
             elif self.current.syntax in {"(", "{"} or self.current.kind in {"string", "interp_start"}:
+                if expr.kind == "global" and expr.data in {"setfenv", "getfenv"}:
+                    self.uses_setfenv = True
                 args, end = self.arguments()
                 expr = Expr("call", (expr, args, False), expr.token, end)
                 self.calls.append(expr)
@@ -1126,6 +1140,9 @@ class Resolver:
             return follow(data.value)
         if kind == "global":
             if data in self.parser.global_writes:
+                top_expr = None if self.parser.uses_setfenv else self.parser.top_globals.get(data)
+                if top_expr is not None and expr.token.start > top_expr.end:
+                    return follow(top_expr)
                 return Resolved("unknown", reason=f"Global {data!r} is overwritten")
             if data == "game":
                 return Resolved("game")
@@ -1152,9 +1169,15 @@ class Resolver:
                     return self.parent(owner)
                 if name in {"Name", "ClassName"}:
                     return Resolved("string", node.name if name == "Name" else node.cls)
+                if name == "LocalPlayer" and node.cls == "Players":
+                    player_nodes = [cid for cid in self.export.children[node.id] if self.export.nodes[cid].cls == "Player"]
+                    if len(player_nodes) == 1:
+                        return Resolved("node", player_nodes[0])
                 if name in EVENT_APIS and node.cls in EVENT_APIS[name][0]:
                     return Resolved("event", (node.id, name))
                 return self.child(owner, name)
+            if owner.kind == "module":
+                return Resolved("module_member", (owner.value, name))
             if owner.kind == "game":
                 return self.child(owner, name)
             if owner.kind == "builtin" and owner.value == "table" and name == "freeze":
@@ -1198,6 +1221,8 @@ class Resolver:
 _TAG_APIS = {"GetTagged", "HasTag", "AddTag", "RemoveTag", "GetInstanceAddedSignal", "GetInstanceRemovedSignal"}
 _ATTR_APIS = {"GetAttribute", "SetAttribute", "GetAttributeChangedSignal"}
 _LOOP_EVENTS = {"Heartbeat", "RenderStepped", "Stepped", "PreRender", "PostSimulation"}
+_TRIGGER_EVENTS = {"MouseButton1Click", "MouseButton1Down", "MouseButton2Click", "Activated", "FocusLost", "Triggered", "Touched", "TouchEnded", "CharacterAdded", "PlayerAdded", "PromptButtonHoldBegan"}
+_GAMEPLAY_SIGNALS = {"WalkSpeed", "JumpPower", "JumpHeight", "Health", "MaxHealth", "TakeDamage", "Raycast", "Spherecast", "Blockcast", "ApplyImpulse", "AssemblyLinearVelocity", "MoveTo", "LoadAnimation", "ChangeState", "EquipTool", "UnequipTools"}
 _MARKETPLACE_APIS = {"UserOwnsGamePassAsync", "PromptGamePassPurchase", "PromptProductPurchase", "GetProductInfo", "PlayerOwnsAsset"}
 _NOTABLE_SERVICES = {
     "CollectionService", "UserInputService", "ContextActionService", "RunService",
@@ -1319,7 +1344,7 @@ def analyze_script(export, node, parse_cache=None):
               "parseStatus": "missing-source" if node.missing else "ok", "exportsStatus": "not-module",
               "requireSites": 0, "remoteSites": 0, "unresolved": []}
     mech = {"tags": [], "attributes": [], "keybinds": [], "loops": [], "marketplaceIds": [],
-            "services": set(), "dataTable": None}
+            "services": set(), "dataTable": None, "triggers": [], "gameplaySignals": [], "moduleCalls": []}
     proto_events = []
     lines = node.text.split("\n")
 
@@ -1378,7 +1403,7 @@ def analyze_script(export, node, parse_cache=None):
 
     def remote(owner_expr, api, line, mode, accepted, direction, proto_extra=None):
         owner = resolver.resolve(owner_expr)
-        if owner.kind in {"table", "module", "literal", "string", "function", "builtin", "game"}:
+        if owner.kind in {"table", "module", "module_member", "literal", "string", "function", "builtin", "game"}:
             return
         # Proven ordinary Instance methods called Fire/Invoke/Event are not remotes.
         if api in {"Fire", "Invoke", "Event", "OnInvoke"} and owner.kind == "node" and export.nodes[owner.value].cls not in accepted:
@@ -1398,6 +1423,10 @@ def analyze_script(export, node, parse_cache=None):
     for call in sorted(parser.calls, key=lambda expr: expr.token.start):
         callee, args, method = call.data
         value = resolver.resolve(callee)
+        if value.kind == "module_member":
+            target_mod, sym = value.value
+            if isinstance(sym, str):
+                mech["moduleCalls"].append((target_mod, sym, call.token.line))
         looks_require = callee.kind == "global" and callee.data == "require" or callee.kind == "binding" and callee.data.name == "require"
         if value.kind == "builtin" and value.value == "require" or looks_require:
             result["requireSites"] += 1
@@ -1433,6 +1462,7 @@ def analyze_script(export, node, parse_cache=None):
             act = resolver.resolve(args[0])
             if act.kind == "string" and 1 <= len(act.value) <= 80:
                 mech["keybinds"].append((f"Action:{act.value}", call.token.line, api))
+                mech["triggers"].append((f"Action:{act.value}", call.token.line))
         elif api == "BindToRenderStep" and method and args:
             lbl = resolver.resolve(args[0])
             label = lbl.value if lbl.kind == "string" and 1 <= len(lbl.value) <= 80 else "<dynamic>"
@@ -1443,6 +1473,8 @@ def analyze_script(export, node, parse_cache=None):
                 ir = resolver.resolve(args[id_idx])
                 if ir.kind == "literal" and re.fullmatch(r"\d{4,15}", str(ir.value)):
                     mech["marketplaceIds"].append((str(ir.value), call.token.line, api))
+        elif api in _GAMEPLAY_SIGNALS:
+            mech["gameplaySignals"].append((api, call.token.line))
         if api in SEND_APIS:
             accepted, direction = SEND_APIS[api]
             if method:
@@ -1488,8 +1520,13 @@ def analyze_script(export, node, parse_cache=None):
                     mech["loops"].append((f"{ev_name}:{api}", call.token.line, ""))
                 elif ev_name in {"InputBegan", "InputEnded", "InputChanged"}:
                     mech["keybinds"].append((f"UIS.{ev_name}", call.token.line, api))
+                    mech["triggers"].append((f"UIS.{ev_name}", call.token.line))
+                elif ev_name in _TRIGGER_EVENTS:
+                    mech["triggers"].append((ev_name, call.token.line))
     for left, right in parser.assignments:
         owner, api = left.data
+        if api in _GAMEPLAY_SIGNALS:
+            mech["gameplaySignals"].append((api, left.token.line))
         if api in CALLBACK_APIS:
             accepted, direction = CALLBACK_APIS[api]
             clear = right.kind in {"nil", "literal"} and right.data in {None, "nil"}
@@ -1709,7 +1746,72 @@ def _subsystem_name(node):
     return node.segments[0]
 
 
-def build_graph(export, watch, previous):
+def load_spy_log(path):
+    """Load optional runtime Remote Spy observations (JSON array or JSONL, read-only, <=32 MiB)."""
+    if path is None:
+        return []
+    target = Path(os.path.abspath(path))
+    info = regular(target)
+    if info.st_size > 32 * 1024 * 1024:
+        raise RefError("Remote spy log exceeds 32 MiB safety budget")
+    try:
+        text = read_bytes(target).decode("utf-8-sig")
+    except UnicodeError as error:
+        raise RefError("Remote spy log must be UTF-8") from error
+    stripped = text.strip()
+    if not stripped:
+        return []
+    raw_items = []
+    if stripped.startswith("["):
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, list):
+                raw_items = parsed
+        except ValueError as error:
+            raise RefError(f"Invalid JSON in spy log: {error}") from error
+    else:
+        for line in stripped.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            try:
+                item = json.loads(line)
+                if isinstance(item, dict):
+                    raw_items.append(item)
+            except ValueError:
+                continue
+    normalized = []
+    for item in raw_items[:50_000]:
+        if not isinstance(item, dict):
+            continue
+        remote_path = str(item.get("path") or item.get("remote") or item.get("fullName") or "").replace(".", "/").strip("/")
+        remote_name = str(item.get("name") or (remote_path.split("/")[-1] if remote_path else "")).strip()
+        if not remote_path and not remote_name:
+            continue
+        api = str(item.get("api") or item.get("method") or "FireServer").strip()
+        direction = str(item.get("direction") or ("server->client" if "Client" in api else "client->server")).strip()
+        args = item.get("args")
+        if isinstance(args, list):
+            arg_summary = ", ".join(_clean_inline(json.dumps(a, ensure_ascii=False) if not isinstance(a, str) else a, 40) for a in args[:6])
+            if len(args) > 6:
+                arg_summary += ", ..."
+        elif args is not None:
+            arg_summary = _clean_inline(str(args), 120)
+        else:
+            arg_summary = ""
+        caller = _clean_inline(str(item.get("caller") or item.get("script") or ""), 80)
+        normalized.append({
+            "path": remote_path,
+            "name": remote_name,
+            "api": _clean_inline(api, 32),
+            "direction": _clean_inline(direction, 24),
+            "args": arg_summary,
+            "caller": caller,
+        })
+    return normalized
+
+
+def build_graph(export, watch, previous, spy_events=None):
     scripts = {}
     parse_cache = {}
     all_proto = collections.defaultdict(list)
@@ -1720,10 +1822,14 @@ def build_graph(export, watch, previous):
     mech_market = collections.defaultdict(list)
     mech_services = collections.defaultdict(list)
     mech_tables = []
+    mech_signals = collections.defaultdict(list)
+    all_module_calls = []
+    per_script_mech = {}
 
     for node in export.scripts:
         analysis, proto_events, mech = analyze_script(export, node, parse_cache)
         scripts[node.id] = analysis
+        per_script_mech[node.id] = mech
         for ev in proto_events:
             all_proto[ev["remote"]].append(ev)
         for tag, line, api in mech["tags"]:
@@ -1738,6 +1844,10 @@ def build_graph(export, watch, previous):
             mech_market[mid].append({"script": node.id, "line": line, "api": api})
         for svc in sorted(mech["services"]):
             mech_services[svc].append(node.id)
+        for sig, line in mech["gameplaySignals"]:
+            mech_signals[sig].append({"script": node.id, "line": line})
+        for target_mod, sym, line in mech["moduleCalls"]:
+            all_module_calls.append({"source": node.id, "target": target_mod, "symbol": sym, "line": line})
         if mech["dataTable"] is not None:
             mech_tables.append({"id": node.id, "logicalPath": node.logical, "readableFile": node.readable, **mech["dataTable"]})
     parse_cache.clear()
@@ -1758,11 +1868,42 @@ def build_graph(export, watch, previous):
         analysis["requiredBy"] = sorted(set(analysis["requiredBy"]))
     edges.sort(key=lambda item: (item["source"], item["line"], item["kind"], item["target"], item.get("api", "")))
     unresolved.sort(key=lambda item: (item["script"], item["line"], item["kind"], item["reason"]))
+    all_module_calls.sort(key=lambda item: (item["target"], item["symbol"], item["source"], item["line"]))
     remote_users = collections.defaultdict(list)
     for edge in edges:
         if edge["kind"] == "remote":
             remote_users[edge["target"]].append(edge)
     have_server_scripts = any(node.cls == "Script" and not node.missing for node in export.scripts)
+
+    # Index remotes by logical path & unique short name for optional [observed-runtime] spy correlation.
+    remote_by_path = {}
+    remote_by_name = collections.defaultdict(list)
+    for ident in sorted(export.nodes):
+        node = export.nodes[ident]
+        if node.cls in REMOTES:
+            remote_by_path[node.logical.lower()] = ident
+            remote_by_name[node.name.lower()].append(ident)
+    observed_by_remote = collections.defaultdict(list)
+    if spy_events:
+        seen_obs = collections.defaultdict(set)
+        for ev in spy_events:
+            matched = remote_by_path.get(ev["path"].lower())
+            if matched is None and ev["name"]:
+                cands = remote_by_name.get(ev["name"].lower(), [])
+                if len(cands) == 1:
+                    matched = cands[0]
+            if matched is not None:
+                sig = (ev["api"], ev["direction"], ev["args"], ev["caller"])
+                if sig not in seen_obs[matched] and len(observed_by_remote[matched]) < 12:
+                    seen_obs[matched].add(sig)
+                    observed_by_remote[matched].append({
+                        "api": ev["api"],
+                        "direction": ev["direction"],
+                        "args": ev["args"],
+                        "caller": ev["caller"],
+                        "evidence": "observed-runtime",
+                    })
+
     remotes = []
     protocol = []
     for ident in sorted(export.nodes):
@@ -1779,7 +1920,8 @@ def build_graph(export, watch, previous):
                         "listeners": sorted({edge["source"] for edge in uses if edge["mode"] in {"listen", "handler"}}),
                         "references": sorted({edge["source"] for edge in uses if edge["mode"] == "reference"}), "server": server})
         pevs = sorted(all_proto.get(ident, []), key=lambda x: (x["script"], x["line"], x["api"]))
-        if pevs:
+        obs = sorted(observed_by_remote.get(ident, []), key=lambda x: (x["api"], x["args"], x["caller"]))
+        if pevs or obs:
             commands = sorted({ev["command"] for ev in pevs if ev.get("command")})
             sends = [{"script": ev["script"], "line": ev["line"], "api": ev["api"], "direction": ev["direction"],
                       "argCount": ev.get("argCount", 0), "argShapes": ev.get("argShapes", []), "command": ev.get("command")}
@@ -1787,9 +1929,37 @@ def build_graph(export, watch, previous):
             listeners = [{"script": ev["script"], "line": ev["line"], "api": ev["api"], "direction": ev["direction"],
                           "params": ev.get("params")}
                          for ev in pevs if ev["mode"] in {"listen", "handler"}]
-            protocol.append({"id": ident, "logicalPath": node.logical, "className": node.cls,
-                             "server": server, "commands": commands, "sends": sends, "listeners": listeners})
-    protocol.sort(key=lambda p: (-(len(p["sends"]) + len(p["listeners"])), p["logicalPath"], p["id"]))
+            entry_proto = {"id": ident, "logicalPath": node.logical, "className": node.cls,
+                           "server": server, "commands": commands, "sends": sends, "listeners": listeners}
+            if obs:
+                entry_proto["observedSamples"] = obs
+            protocol.append(entry_proto)
+    protocol.sort(key=lambda p: (-(len(p["sends"]) + len(p["listeners"]) + len(p.get("observedSamples", []))), p["logicalPath"], p["id"]))
+
+    # Synthesize per-script execution flows (Triggers/Inputs/Loops -> Remotes & Cross-Module Calls).
+    flows = []
+    for node in export.scripts:
+        m = per_script_mech[node.id]
+        an = scripts[node.id]
+        triggers = sorted({t[0] for t in m["triggers"]} | {k[0] for k in m["keybinds"] if k[0].startswith(("KeyCode.", "Action:", "UIS."))} | {l[0] for l in m["loops"]})
+        rem_sent = sorted({export.nodes[e["target"]].logical for e in an["remotes"] if e["mode"] == "send"})
+        rem_list = sorted({export.nodes[e["target"]].logical for e in an["remotes"] if e["mode"] in {"listen", "handler"}})
+        mod_syms = sorted({f"{export.nodes[t].name}.{sym}" for t, sym, _ in m["moduleCalls"]})
+        attrs_t = sorted({a[0] for a in m["attributes"]})
+        sigs_t = sorted({s[0] for s in m["gameplaySignals"]})
+        if (triggers and (rem_sent or mod_syms or sigs_t)) or rem_sent:
+            flows.append({
+                "script": node.id,
+                "logicalPath": node.logical,
+                "readableFile": node.readable,
+                "triggers": triggers[:12],
+                "remotesSent": rem_sent[:12],
+                "remotesListened": rem_list[:12],
+                "moduleCalls": mod_syms[:12],
+                "attributes": attrs_t[:10],
+                "gameplaySignals": sigs_t[:10],
+            })
+    flows.sort(key=lambda f: (-(1 if (f["triggers"] and f["remotesSent"]) else 0), -(len(f["remotesSent"]) * 3 + len(f["triggers"]) + len(f["moduleCalls"])), f["logicalPath"]))
 
     def identity(node):
         return {"id": node.id, "pathSegments": list(node.segments), "classPath": list(node.ancestry), "className": node.cls}
@@ -1825,12 +1995,14 @@ def build_graph(export, watch, previous):
         "loops": mech_loops,
         "marketplaceIds": {k: sorted(v, key=lambda x: (x["script"], x["line"], x["api"])) for k, v in sorted(mech_market.items())},
         "services": {k: sorted(set(v)) for k, v in sorted(mech_services.items())},
+        "gameplaySignals": {k: sorted(v, key=lambda x: (x["script"], x["line"])) for k, v in sorted(mech_signals.items())},
         "dataTables": mech_tables,
         "gameContext": export.manifest.get("gameContext") if isinstance(export.manifest, dict) else None,
     }
     graph = {"format": FORMAT, "formatVersion": 1, "analyzerVersion": VERSION, "sourceSchemaVersion": 2,
              "headerLines": HEADER_LINES, "nodes": nodes, "scripts": scripts, "edges": edges,
              "remotes": remotes, "protocol": protocol, "hubs": hubs, "mechanics": mechanics,
+             "moduleCalls": all_module_calls, "flows": flows,
              "unresolved": unresolved, "stats": stats, "watch": watch,
              "comparisonProvided": previous is not None,
              "limitations": ["Static source references are not runtime observations.",
@@ -1935,7 +2107,7 @@ def render(directory, export, graph, hashes):
         t_hits = (tovek_meta.get("cache") or {}).get("hits", 0)
         t_ver = tovek_meta.get("toolVersion") or tovek_meta.get("mode") or "offline"
         index += f"Offline decompiler ({md(str(t_ver))}): recovered {t_strict} strict, {t_disp} dispatcher, {t_fb} fallback; failed {t_fail}; cache hits {t_hits}.\n\n"
-    index += "AI Agent Start Here: [GAME-BRAIN.md](GAME-BRAIN.md) · [PROTOCOL.md](PROTOCOL.md) · [MECHANICS.md](MECHANICS.md).\n\n"
+    index += "AI Agent Start Here: [GAME-BRAIN.md](GAME-BRAIN.md) · [FLOWS.md](FLOWS.md) · [PROTOCOL.md](PROTOCOL.md) · [MECHANICS.md](MECHANICS.md) · [AGENT-QUICKSTART.md](AGENT-QUICKSTART.md).\n\n"
     index += "Đọc [CHANGES.md](CHANGES.md) trước, rồi [REMOTES.md](REMOTES.md), [UNRESOLVED.md](UNRESOLVED.md) hoặc header source.\n\n"
     index += f"[Toàn bộ nhóm thư mục]({quote(overview[0])}).\n\n"
     index += "Bản sao chỉ phục vụ đọc. Số dòng source = số dòng bản sao − 10. Tên hậu tố không làm mất tên gốc trong graph.json.\n\n"
@@ -2005,21 +2177,29 @@ def render(directory, export, graph, hashes):
             if len(pitem["listeners"]) > 40:
                 entry += f"- ... and {len(pitem['listeners']) - 40} more listener sites.\n"
             entry += "\n"
+        if pitem.get("observedSamples"):
+            entry += "Observed runtime samples `[observed-runtime]`:\n\n"
+            for obs in pitem["observedSamples"]:
+                caller_s = f" from {md(obs['caller'])}" if obs.get("caller") else ""
+                entry += f"- `{md(obs['api'])}({md(obs['args'])})` ({md(obs['direction'])}{caller_s})\n"
+            entry += "\n"
         proto_entries.append(entry.strip())
     proto_pages = pages(
         directory,
         "protocol/list",
         "Static Remote Protocol Specification",
         proto_entries,
-        "Statically inferred argument shapes, literal action strings, and handler parameter names from source code. No code was executed.",
+        "Statically inferred argument shapes, literal action strings, and handler parameter names from source code. Runtime spy samples, when provided via --spy-log, are explicitly marked [observed-runtime].",
     )
     cmd_remotes = [p for p in graph["protocol"] if p["commands"]]
+    obs_remotes = [p for p in graph["protocol"] if p.get("observedSamples")]
+    obs_note = f"; {len(obs_remotes)} enriched with `[observed-runtime]` spy samples" if obs_remotes else ""
     proto_doc = (
         "# Remote Protocol Specification\n\n"
-        f"{len(graph['protocol'])}/{len(graph['remotes'])} remotes/bindables have statically linked call or listener contracts; "
-        f"{len(cmd_remotes)} carry literal string command/action discriminators.\n\n"
+        f"{len(graph['protocol'])}/{len(graph['remotes'])} remotes/bindables have linked call/listener contracts; "
+        f"{len(cmd_remotes)} carry literal string command/action discriminators{obs_note}.\n\n"
         f"[Full per-remote protocol contracts]({quote(proto_pages[0])}) ({len(proto_pages)} page(s)) · "
-        "[Game Brain](GAME-BRAIN.md) · [Mechanics](MECHANICS.md) · [Remotes](REMOTES.md).\n\n"
+        "[Game Brain](GAME-BRAIN.md) · [Flows](FLOWS.md) · [Mechanics](MECHANICS.md) · [Remotes](REMOTES.md).\n\n"
         "## Top Active Remotes & Detected Commands\n\n"
     )
     proto_preview = []
@@ -2165,9 +2345,11 @@ def render(directory, export, graph, hashes):
     brain += (
         "\n## Start Here (Recommended Agent Reading Order)\n\n"
         "1. [GAME-BRAIN.md](GAME-BRAIN.md) — Core hub modules, subsystem map, top remotes, and data tables (this file).\n"
-        "2. [PROTOCOL.md](PROTOCOL.md) — Client/server remote contracts, literal command strings, payload shapes, and handler signatures.\n"
-        "3. [MECHANICS.md](MECHANICS.md) — CollectionService tags, runtime attributes, controls/keybinds, RunService loops, and config tables.\n"
-        "4. [REMOTES.md](REMOTES.md) · [INDEX.md](INDEX.md) · [CHANGES.md](CHANGES.md) · [UNRESOLVED.md](UNRESOLVED.md).\n\n"
+        "2. [FLOWS.md](FLOWS.md) — End-to-end Input/UI/Loop -> Remote chains, cross-module call graph hotspots, and combat/physics signals.\n"
+        "3. [PROTOCOL.md](PROTOCOL.md) — Client/server remote contracts, literal command strings, payload shapes, and handler signatures.\n"
+        "4. [MECHANICS.md](MECHANICS.md) — CollectionService tags, runtime attributes, controls/keybinds, RunService loops, and config tables.\n"
+        "5. [AGENT-QUICKSTART.md](AGENT-QUICKSTART.md) — Instant CLI `--query` & MCP server (`--mcp`) setup for AI coding agents.\n"
+        "6. [REMOTES.md](REMOTES.md) · [INDEX.md](INDEX.md) · [CHANGES.md](CHANGES.md) · [UNRESOLVED.md](UNRESOLVED.md).\n\n"
     )
     brain_lines = []
     # Subsystem Mermaid Flowchart (top 14 edges by traffic)
@@ -2240,6 +2422,125 @@ def render(directory, export, graph, hashes):
             brain_lines.append("")
     write_file(directory, "GAME-BRAIN.md", bounded_preview(brain, brain_lines))
 
+    # --- AI-Agent Suite: FLOWS.md + flows/list*.md ---
+    call_counts = collections.Counter()
+    call_callers = collections.defaultdict(set)
+    for mc in graph["moduleCalls"]:
+        tgt_name = export.nodes[mc["target"]].logical
+        key = (tgt_name, mc["symbol"])
+        call_counts[key] += 1
+        call_callers[key].add(mc["source"])
+    top_calls = sorted(call_counts.items(), key=lambda kv: (-len(call_callers[kv[0]]), -kv[1], kv[0]))
+
+    flow_entries = []
+    for fl in graph["flows"][:120]:
+        parts = [f"## [{md(fl['logicalPath'])}](../{quote(fl['readableFile'])})\n"]
+        if fl["triggers"]:
+            parts.append("- **Triggers**: " + ", ".join(f"`{md(_clean_inline(t, 40))}`" for t in fl["triggers"]))
+        if fl["remotesSent"]:
+            parts.append("- **Sends Remotes**: " + ", ".join(f"`{md(_clean_inline(r, 60))}`" for r in fl["remotesSent"]))
+        if fl["remotesListened"]:
+            parts.append("- **Listens Remotes**: " + ", ".join(f"`{md(_clean_inline(r, 60))}`" for r in fl["remotesListened"]))
+        if fl["moduleCalls"]:
+            parts.append("- **Calls Module Symbols**: " + ", ".join(f"`{md(_clean_inline(c, 45))}`" for c in fl["moduleCalls"]))
+        if fl["gameplaySignals"]:
+            parts.append("- **Gameplay/Physics Signals**: " + ", ".join(f"`{md(_clean_inline(s, 32))}`" for s in fl["gameplaySignals"]))
+        if fl["attributes"]:
+            parts.append("- **Attributes Touched**: " + ", ".join(f"`{md(_clean_inline(a, 32))}`" for a in fl["attributes"]))
+        flow_entries.append("\n".join(parts))
+    if top_calls:
+        call_block = ["## Cross-Module Function Call Hotspots\n"]
+        for (mod_path, sym), total_c in top_calls[:60]:
+            call_block.append(f"- `{md(shorten(mod_path, 70))}.{md(_clean_inline(sym, 40))}` — {total_c} call(s) across {len(call_callers[(mod_path, sym)])} script(s)")
+        flow_entries.append("\n".join(call_block))
+    if mech["gameplaySignals"]:
+        sig_block = ["## Gameplay, Combat & Physics Signals\n"]
+        for sig, uses in sorted(mech["gameplaySignals"].items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            sample = ", ".join(f"{md(shorten(export.nodes[u['script']].logical, 60))}:{u['line']}" for u in uses[:6])
+            extra = f" +{len(uses) - 6} more" if len(uses) > 6 else ""
+            sig_block.append(f"- `{md(sig)}` ({len(uses)}): {sample}{extra}")
+        flow_entries.append("\n".join(sig_block))
+    flow_pages = pages(
+        directory,
+        "flows/list",
+        "Execution Flows & Cross-Module Call Graph",
+        flow_entries,
+        "Static correlation of UI/input/loop triggers, outbound remotes, cross-module function calls, and character/combat signals.",
+    )
+    trigger_remote_count = sum(1 for f in graph["flows"] if f["triggers"] and f["remotesSent"])
+    flows_doc = (
+        "# Execution Flows & Cross-Module Call Graph\n\n"
+        f"**{len(graph['flows'])}** active flow scripts (**{trigger_remote_count}** directly link Input/UI/Loop triggers to outbound Remotes); "
+        f"**{len(graph['moduleCalls'])}** static cross-module function calls (**{len(call_counts)}** distinct module symbols); "
+        f"**{len(mech['gameplaySignals'])}** gameplay/physics signal types.\n\n"
+        f"[Full execution flows & call graph]({quote(flow_pages[0])}) ({len(flow_pages)} page(s)) · "
+        "[Game Brain](GAME-BRAIN.md) · [Protocol](PROTOCOL.md) · [Mechanics](MECHANICS.md).\n\n"
+    )
+    flows_preview = []
+    if graph["flows"]:
+        flows_preview.append("## Top Input / UI / Loop -> Remote Chains\n")
+        for fl in graph["flows"][:14]:
+            trig_s = ", ".join(_clean_inline(t, 24) for t in fl["triggers"][:3]) or "direct"
+            rem_s = ", ".join(_clean_inline(r.split("/")[-1], 24) for r in fl["remotesSent"][:3]) or "none"
+            flows_preview.append(
+                f"- [{md(shorten(fl['logicalPath'], 68))}]({quote(fl['readableFile'])}) — "
+                f"`{md(trig_s)}` -> `{md(rem_s)}`"
+            )
+        flows_preview.append("")
+    if top_calls:
+        flows_preview.append("## Most-Called Cross-Module Symbols\n")
+        for (mod_path, sym), total_c in top_calls[:14]:
+            flows_preview.append(
+                f"- `{md(shorten(mod_path.split('/')[-1], 32))}.{md(_clean_inline(sym, 32))}` "
+                f"— **{total_c}** call(s) from {len(call_callers[(mod_path, sym)])} script(s)"
+            )
+        flows_preview.append("")
+    if mech["gameplaySignals"]:
+        flows_preview.append("## Gameplay / Combat / Physics Signals\n")
+        for sig, uses in sorted(mech["gameplaySignals"].items(), key=lambda kv: (-len(kv[1]), kv[0]))[:10]:
+            flows_preview.append(f"- `{md(sig)}` — {len(uses)} reference(s)")
+    write_file(directory, "FLOWS.md", bounded_preview(flows_doc, flows_preview))
+
+    # --- AI-Agent Suite: AGENT-QUICKSTART.md ---
+    quickstart = (
+        "# AI Agent Quickstart (MCP & CLI Query)\n\n"
+        "This workspace includes an indexed static knowledge graph (`graph.json`) and line-mapped readable scripts (`readable/`).\n\n"
+        "## 1. Fast Reading Order (Zero Tooling Needed)\n\n"
+        "- [GAME-BRAIN.md](GAME-BRAIN.md) — Architecture map, PageRank core hub modules, top remotes, data tables.\n"
+        "- [FLOWS.md](FLOWS.md) — Input/UI/Loop -> Remote chains and cross-module call graph hotspots.\n"
+        "- [PROTOCOL.md](PROTOCOL.md) — Remote payload shapes, literal command strings, and handler parameter names.\n"
+        "- [MECHANICS.md](MECHANICS.md) — CollectionService tags, attributes, keybinds, RunService loops, services.\n\n"
+        "## 2. Native MCP Server (Claude Code / Cursor / Antigravity / Windsurf)\n\n"
+        "Add a stdio MCP server pointing `potassium-rojo-tui.exe` at this converted workspace folder:\n\n"
+        "```json\n"
+        "{\n"
+        "  \"mcpServers\": {\n"
+        "    \"roblox-game-ref\": {\n"
+        "      \"command\": \"potassium-rojo-tui.exe\",\n"
+        "      \"args\": [\"--mcp\", \"<path-to-this-converted-workspace>\"]\n"
+        "    }\n"
+        "  }\n"
+        "}\n"
+        "```\n\n"
+        "Exposed MCP tools: `get_game_brain`, `get_remote_protocol`, `trace_dependencies`, `get_mechanics`, "
+        "`get_execution_flows`, `find_symbol`, `search_scripts`, `read_script_lines`.\n\n"
+        "## 3. Instant CLI Queries (Sub-Second, No Full-Repo Grep)\n\n"
+        "```powershell\n"
+        "potassium-rojo-tui.exe --query <workspace> overview\n"
+        "potassium-rojo-tui.exe --query <workspace> remote <name-substring>\n"
+        "potassium-rojo-tui.exe --query <workspace> trace <script-substring> 2\n"
+        "potassium-rojo-tui.exe --query <workspace> symbol <ExportedFunction>\n"
+        "potassium-rojo-tui.exe --query <workspace> flows <filter>\n"
+        "potassium-rojo-tui.exe --query <workspace> mechanic attributes <filter>\n"
+        "potassium-rojo-tui.exe --query <workspace> search \"FireServer\\(\"\n"
+        "potassium-rojo-tui.exe --query <workspace> slice <script-substring> 1 80\n"
+        "```\n\n"
+        "## 4. Correlating Runtime Remote Spy Logs\n\n"
+        "Run `potassium_ref.py <workspace> --spy-log <remote_spy_log.jsonl>` to attach `[observed-runtime]` payloads "
+        "from Potassium Remote Spy / SimpleSpy / Cobalt onto matched remotes in `PROTOCOL.md`.\n"
+    )
+    write_file(directory, "AGENT-QUICKSTART.md", quickstart)
+
     def brief(values):
         text = json.dumps(values, ensure_ascii=False, separators=(",", ":"))
         return f"{len(values)}; " + (text if len(text) <= 300 else text[:297] + "...")
@@ -2266,7 +2567,7 @@ def render(directory, export, graph, hashes):
         write_file(directory, node.readable, body)
     write_file(directory, "graph.json", json_bytes(graph))
     write_file(directory, "hashes.json", json_bytes(hashes))
-    for name in ("INDEX.md", "REMOTES.md", "CHANGES.md", "GAME-BRAIN.md", "PROTOCOL.md", "MECHANICS.md"):
+    for name in ("INDEX.md", "REMOTES.md", "CHANGES.md", "GAME-BRAIN.md", "PROTOCOL.md", "MECHANICS.md", "FLOWS.md", "AGENT-QUICKSTART.md"):
         if (directory / name).stat().st_size > PAGE_BYTES:
             raise RefError(f"Summary {name} exceeds the 10000-byte document budget")
     actual = sum(1 for path in (directory / "readable").rglob("*.luau") if path.is_file()) if export.scripts else 0
@@ -2422,7 +2723,7 @@ def publish(root, stage):
     recover(root)
 
 
-def run(directory, previous=None, watch=None, progress=None):
+def run(directory, previous=None, watch=None, progress=None, spy_log=None):
     progress = progress or (lambda text: None)
     start = time.perf_counter()
     progress("Kiểm tra export và source...")
@@ -2431,6 +2732,10 @@ def run(directory, previous=None, watch=None, progress=None):
     if watch_path is not None and watch_path.is_relative_to(export.ref):
         raise RefError("Keep the editable watchlist outside _ref; --watch is read-only")
     watchlist = load_watch(watch_path)
+    spy_path = Path(os.path.abspath(spy_log)) if spy_log is not None else None
+    if spy_path is not None and spy_path.is_relative_to(export.ref):
+        raise RefError("Keep the remote spy log outside _ref; --spy-log is read-only")
+    spy_events = load_spy_log(spy_path)
     # A same-folder --previous must see the last complete generation after a crash.
     if export.ref.exists() and any((export.ref / name).exists() for name in (".journal.json", ".journal.json.tmp")):
         with reference_lock(export.ref):
@@ -2438,7 +2743,7 @@ def run(directory, previous=None, watch=None, progress=None):
     # Load comparison before any generated files can be replaced, including same-folder baselines.
     previous_hashes = load_previous(previous)
     progress(f"Phân tích {len(export.scripts)} file; không thực thi Luau...")
-    graph, hashes = build_graph(export, watchlist, previous_hashes)
+    graph, hashes = build_graph(export, watchlist, previous_hashes, spy_events=spy_events)
     export.unchanged()
     with reference_lock(export.ref):
         recover(export.ref)
@@ -2469,13 +2774,14 @@ def main(argv=None):
     parser.add_argument("export", type=Path, help="Thư mục có default.project.json, studio-import-manifest.json và src/")
     parser.add_argument("--previous", type=Path, help="Export cũ hoặc _ref cũ, chỉ đọc")
     parser.add_argument("--watch", type=Path, help="Watchlist UTF-8 bên ngoài _ref, mỗi dòng một đường dẫn gốc")
+    parser.add_argument("--spy-log", type=Path, help="Optional JSON/JSONL Remote Spy capture log to correlate [observed-runtime] payloads")
     parser.add_argument("--version", action="version", version=VERSION)
     args = parser.parse_args(argv)
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     try:
-        report = run(args.export, args.previous, args.watch, lambda text: print(text, flush=True))
+        report = run(args.export, args.previous, args.watch, lambda text: print(text, flush=True), spy_log=args.spy_log)
     except (RefError, OSError, UnicodeError, ValueError, RecursionError) as error:
         print(f"DỪNG: {error}", file=sys.stderr)
         return 2

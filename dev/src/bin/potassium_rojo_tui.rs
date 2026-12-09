@@ -54,6 +54,8 @@ fn main() {
              potassium-rojo-tui --inspect <file-or-export-folder>\n\
              potassium-rojo-tui --convert [--no-tovek] [--no-tovek-update] <input> <empty-output-folder> [project-name]\n\
              potassium-rojo-tui --convert-native [--no-tovek] [--no-tovek-update] <native-export-dir> <empty-output-folder> [project-name]\n\
+             potassium-rojo-tui --query <converted-workspace> <overview|remote|trace|symbol|mechanic|flows|search|slice> [args...]\n\
+             potassium-rojo-tui --mcp <converted-workspace>\n\
              potassium-rojo-tui --update-tovek [--check]"
         );
         return;
@@ -64,6 +66,38 @@ fn main() {
             env!("CARGO_PKG_VERSION")
         );
         return;
+    }
+    if raw_args.first().is_some_and(|a| a == "--query") {
+        if raw_args.len() < 3 {
+            eprintln!(
+                "--query requires <converted-workspace> and a subcommand (overview|remote|trace|symbol|mechanic|flows|search|slice)"
+            );
+            std::process::exit(2);
+        }
+        match reference::run_query_or_mcp(
+            "query",
+            std::path::Path::new(&raw_args[1]),
+            &raw_args[2..],
+        ) {
+            Ok(code) => std::process::exit(code),
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if raw_args.first().is_some_and(|a| a == "--mcp") {
+        if raw_args.len() != 2 {
+            eprintln!("--mcp requires <converted-workspace>");
+            std::process::exit(2);
+        }
+        match reference::run_query_or_mcp("mcp", std::path::Path::new(&raw_args[1]), &[]) {
+            Ok(code) => std::process::exit(code),
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
     }
     if raw_args.first().is_some_and(|a| a == "--update-tovek") {
         let check_only = raw_args.iter().any(|a| a == "--check");

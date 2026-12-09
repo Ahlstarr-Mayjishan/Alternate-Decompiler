@@ -686,6 +686,115 @@ return {}
         self.assertIn("Wins", mech_md)
         self.assertIn("Coins", mech_md)
 
+    def test_players_local_player_and_single_assigned_top_globals(self):
+        self.fixture.nodes.extend([
+            dict(id="players", name="Players", parentId=None, className="Players"),
+            dict(id="lp", name="HeroPlayer", parentId="players", className="Player"),
+            dict(id="ps", name="PlayerScripts", parentId="lp", className="Folder"),
+        ])
+        self.fixture.add("pm", "PlayerMod", "ps", "return { Ping = function() end }")
+        source = '''Modules = game:GetService("ReplicatedStorage").Movement
+Dup = game:GetService("ReplicatedStorage").Movement
+Dup = game:GetService("ReplicatedStorage").Remotes
+if true then
+    Cond = game:GetService("ReplicatedStorage").Movement
+end
+local a = require(Modules.Specials.GrappleReplicator)
+local b = require(game:GetService("Players").LocalPlayer:WaitForChild("PlayerScripts").PlayerMod)
+local c = require(Dup.Specials.GrappleReplicator)
+local d = require(Cond.Specials.GrappleReplicator)
+return {}
+'''
+        graph, analysis = self.analyze(source)
+        self.assertEqual(analysis["parseStatus"], "ok")
+        targets = sorted(e["target"] for e in analysis["requires"])
+        self.assertEqual(targets, ["pm", "replicator"])
+        # Reassigned and conditional globals MUST remain unresolved.
+        self.assertEqual(analysis["requireSites"], 4)
+
+    def test_cross_module_call_graph_flows_and_spy_log(self):
+        self.fixture.add("swingmod", "SwingMod", "specials", "local M = {} function M.DoSwing(v) end return M")
+        source = '''local UIS = game:GetService("UserInputService")
+local Action = game:GetService("ReplicatedStorage").Remotes.Action
+local Rep = require(script.Parent.SwingMod)
+UIS.InputBegan:Connect(function(input)
+    if input.KeyCode == Enum.KeyCode.Q then
+        Rep.DoSwing(1)
+        Action:FireServer("Swing", { Power = 10 })
+        humanoid:TakeDamage(5)
+    end
+end)
+return {}
+'''
+        self.fixture.add("grapple", "Grapple", "specials", source)
+        self.fixture.write()
+        spy_path = self.base / "spy.jsonl"
+        spy_path.write_text(
+            json.dumps({"path": "ReplicatedStorage/Remotes/Action", "api": "FireServer", "direction": "client->server", "args": ["Swing", {"Power": 99}], "caller": "Grapple"}) + "\n",
+            encoding="utf-8",
+        )
+        ref.run(self.fixture.root, spy_log=spy_path)
+        graph = json.loads((self.fixture.root / "_ref/graph.json").read_text(encoding="utf-8"))
+        self.assertTrue(any(mc["target"] == "swingmod" and mc["symbol"] == "DoSwing" for mc in graph["moduleCalls"]))
+        self.assertTrue(any(fl["script"] == "grapple" and "ReplicatedStorage/Remotes/Action" in fl["remotesSent"] for fl in graph["flows"]))
+        self.assertIn("TakeDamage", graph["mechanics"]["gameplaySignals"])
+        self.assertTrue(any(p.get("observedSamples") for p in graph["protocol"]))
+        flows_md = (self.fixture.root / "_ref/FLOWS.md").read_text(encoding="utf-8")
+        self.assertIn("DoSwing", flows_md)
+        proto_list = (self.fixture.root / "_ref/protocol/list.md").read_text(encoding="utf-8")
+        self.assertIn("[observed-runtime]", proto_list)
+        self.assertIn("Power", proto_list)
+        self.assertTrue((self.fixture.root / "_ref/AGENT-QUICKSTART.md").is_file())
+
+    def test_query_engine_and_mcp_stdio_server(self):
+        import subprocess
+        self.fixture.add("swingmod", "SwingMod", "specials", "local M = {} function M.DoSwing(v) return v end return M")
+        self.fixture.add("grapple", "Grapple", "specials", '''local Action = game:GetService("ReplicatedStorage").Remotes.Action
+local Rep = require(script.Parent.SwingMod)
+Rep.DoSwing(7)
+Action:FireServer("Launch", 42)
+return {}
+''')
+        self.fixture.write().graph()
+        query_script = ROOT / "scripts/potassium_ref_query.py"
+
+        # 1) CLI query subcommands
+        for subcmd, expected in (
+            (["overview"], "topHubs"),
+            (["remote", "Action"], "Launch"),
+            (["trace", "Grapple", "2"], "SwingMod"),
+            (["symbol", "DoSwing"], "DoSwing"),
+            (["flows", "Action"], "Grapple"),
+            (["search", "Launch"], "Launch"),
+            (["slice", "Grapple", "1", "10"], "FireServer"),
+        ):
+            proc = subprocess.run([sys.executable, str(query_script), "query", str(self.fixture.root), *subcmd], capture_output=True, text=True, check=True)
+            self.assertIn(expected, proc.stdout)
+
+        # 2) Full JSON-RPC 2.0 Stdio MCP server (newline-delimited + Content-Length framing)
+        requests = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "find_symbol", "arguments": {"query": "DoSwing"}}},
+            {"jsonrpc": "2.0", "id": 4, "method": "resources/list"},
+            {"jsonrpc": "2.0", "id": 5, "method": "resources/read", "params": {"uri": "ref:///GAME-BRAIN.md"}},
+        ]
+        stdin_jsonl = "\n".join(json.dumps(r) for r in requests) + "\n"
+        proc = subprocess.run([sys.executable, str(query_script), "mcp", str(self.fixture.root)], input=stdin_jsonl, capture_output=True, text=True, check=True)
+        responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual([r["id"] for r in responses], [1, 2, 3, 4, 5])
+        self.assertEqual(len(responses[1]["result"]["tools"]), 8)
+        self.assertIn("DoSwing", responses[2]["result"]["content"][0]["text"])
+        self.assertIn("Game Brain", responses[4]["result"]["contents"][0]["text"])
+
+        # Content-Length LSP framing test
+        lsp_msg = json.dumps({"jsonrpc": "2.0", "id": 9, "method": "ping"}).encode("utf-8")
+        lsp_in = f"Content-Length: {len(lsp_msg)}\r\n\r\n".encode("ascii") + lsp_msg
+        proc2 = subprocess.run([sys.executable, str(query_script), "mcp", str(self.fixture.root)], input=lsp_in, capture_output=True, check=True)
+        self.assertIn(b"Content-Length:", proc2.stdout)
+        self.assertIn(b'"id":9', proc2.stdout)
+
 
 def benchmark(directory, count):
     fixture = Fixture(directory)
