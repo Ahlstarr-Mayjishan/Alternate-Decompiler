@@ -1,12 +1,13 @@
 # Potassium Rojo TUI — Offline Decompiler & Native Export Guide (0.5.0)
 
 Owner: Ahlstarr Mayijshan.
-Primary unified exporter: `Potassium Decompiler.luau`.
-Legacy compatibility exporter: `scripts/Potassium Native Exporter.luau`.
+Primary unified exporter: `Roblox scripts/Potassium Decompiler.luau`.
+Legacy compatibility exporter: `Roblox scripts/Potassium Native Exporter.luau`.
+Optional passive Remote Spy logger: `Roblox scripts/Potassium Remote Spy.luau`.
 
 ## Unified Export Flow (Recommended)
 
-Run `Potassium Decompiler.luau` in Potassium:
+Run `Roblox scripts/Potassium Decompiler.luau` in Potassium:
 
 1. Choose `.ahl` (or Roblox `.rbxl`/`.rbxlx`) and decompile mode:
    - `Auto` (default): tries native `decompile()`, dumps `bytecode/<hash>.bin` on failure, and automatically degrades to fast bytecode-only dumping after 12 consecutive native failures with valid bytecode.

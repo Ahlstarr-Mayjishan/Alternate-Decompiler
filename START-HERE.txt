@@ -9,7 +9,7 @@ suffix on collision and never overwriting existing files). Press `S` in the Dest
 save a different parent folder. Press `1`/`2`/`D` or click `[D]` to switch drives.
 
 UNIFIED EXPORTER (AHL v2 + OFFLINE TOVEK BYTECODE)
-Run `Potassium Decompiler.luau` inside your Roblox executor.
+Run `Roblox scripts\Potassium Decompiler.luau` inside your Roblox executor.
 - Modes: `Auto` (default — tries native decompile, auto-degrades to fast bytecode dump after 12
   consecutive native failures with valid bytecode), `Bytecode-Only` (instant ~2s dump for Tovek),
   or `Native`.
@@ -35,7 +35,7 @@ mechanics into `_ref/`:
   and gameplay/combat/physics signals (`WalkSpeed`, `Health`, `TakeDamage`, `Raycast`, etc.).
 - `_ref/PROTOCOL.md`: Static remote protocol specification (literal command discriminators, call
   argument shapes, handler parameter names, plus optional `[observed-runtime]` spy samples via
-  `potassium_ref.py --spy-log` + `scripts/Potassium Remote Spy.luau`).
+  `potassium_ref.py --spy-log` + `Roblox scripts\Potassium Remote Spy.luau`).
 - `_ref/MECHANICS.md`: Game mechanics surface index (CollectionService tags, runtime attributes,
   controls/keybinds, RunService loops, Marketplace IDs, core services, and config modules).
 - `_ref/AGENT-QUICKSTART.md`: Ready-to-copy MCP JSON config and CLI query cheat sheet:
