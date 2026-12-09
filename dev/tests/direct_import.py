@@ -39,7 +39,7 @@ with tempfile.TemporaryDirectory(prefix='ahl-import-') as directory:
  template+='\nenv.__AHL_EXPORT_OPTIONS.OutputFormat="ahl"\nlocal report=(function()\n'+(package/'Potassium Decompiler.luau').read_text(encoding='utf-8')+'\nend)()\nprint("CAPTURE:"..encode(files))'
  harness=root/'export.luau';harness.write_text(template,encoding='utf-8')
  result=run([a.luau,harness]);files=json.loads(next(line[8:] for line in result.stdout.splitlines() if line.startswith('CAPTURE:')))
- bundle=root/'export.ahl';bundle.write_text(next(iter(files.values())),encoding='utf-8');value=json.loads(bundle.read_text(encoding='utf-8'))
+ bundle=root/'export.ahl';bundle.write_text(next(v for k,v in files.items() if k.endswith('.ahl')),encoding='utf-8');value=json.loads(bundle.read_text(encoding='utf-8'))
  ahl_output=root/'ahl-workspace';run([exe,'--convert',bundle,ahl_output],env=clean)
  rebuilt=root/'ahl.rbxlx';run([a.rojo,'build',ahl_output,'-o',rebuilt]);actual=ET.parse(rebuilt)
  by_id={n['id']:n for n in value['nodes']}

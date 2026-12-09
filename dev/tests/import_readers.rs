@@ -26,7 +26,9 @@ fn bss_snapshot_cleanup_groups_detached_and_excludes_session_noise() {
     let raw = serde_json::to_vec(&document).unwrap();
     fs::write(&input, &raw).unwrap();
     import::convert(&input, &output, "BSS").unwrap();
-    let manifest: serde_json::Value = serde_json::from_slice(&fs::read(output.join("studio-import-manifest.json")).unwrap()).unwrap();
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(output.join("studio-import-manifest.json")).unwrap())
+            .unwrap();
     let nodes = manifest["nodes"].as_array().unwrap();
     for id in ["sys", "engine", "sound", "avatar", "anim", "health", "bag"] {
         assert!(!nodes.iter().any(|node| node["id"] == id));
@@ -36,7 +38,10 @@ fn bss_snapshot_cleanup_groups_detached_and_excludes_session_noise() {
     }
     let loose = nodes.iter().find(|node| node["id"] == "loose").unwrap();
     assert_eq!(loose["parentId"], manifest["snapshotCleanup"]["archiveId"]);
-    assert_eq!(fs::read(output.join(loose["rojoFile"].as_str().unwrap())).unwrap(), b"return 42");
+    assert_eq!(
+        fs::read(output.join(loose["rojoFile"].as_str().unwrap())).unwrap(),
+        b"return 42"
+    );
     assert_eq!(fs::read(&input).unwrap(), raw);
     // Other places retain their complete imported inventory.
     let mut other = document;

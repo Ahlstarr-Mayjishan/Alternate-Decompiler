@@ -3,593 +3,657 @@
 -- Runs inside Potassium. Prefers the native C decompile closure; dumps bytecode on
 -- failure so offline Tovek can fill sources without re-entering the game.
 
-local CONFIG = {
-	OutputRoot = "potassium_native_decompile_" .. tostring(game.PlaceId),
-	YieldEvery = 4,
-	RemoteScanYieldEvery = 200,
-	CooldownSeconds = 0.5,
-	MaxConsecutiveFailures = 8,
-	OverwriteCachedSources = false,
-
-	-- Remote scan never calls game:GetDescendants().
-	RunRemoteInventory = true,
-	ScanWorkspaceForRemotes = false,
-	ScanPlayersForRemotes = false,
-	RunScriptDecompile = true,
-
-	MaxScriptsToProcess = nil,
-
-	SkipClassNames = {
-		-- LocalScript = true,
-	},
-
-	LightweightFinalManifest = true,
-	WriteProgressCheckpoint = true,
-
-	-- Save bytecode beside failed (and optionally successful) decompiles for Tovek.
-	DumpBytecodeOnFailure = true,
-	DumpBytecodeAlways = false,
-	BytecodeUsesRobloxEncoding = true,
-}
-
-local HttpService = game:GetService("HttpService")
 local env = getgenv()
 
-local function assertFunction(name, value)
-	assert(type(value) == "function", ("Potassium API '%s' is unavailable"):format(name))
-	return value
+local function oneExportAtATime(work, ...)
+	local key = "__AHL_ACTIVE_EXPORT_THREAD"
+	local active = rawget(env, key)
+	if type(active) == "thread" and coroutine.status(active) ~= "dead" then
+		error("An export is already running. Wait for the current export to finish.", 0)
+	end
+	local owner = coroutine.running()
+	rawset(env, key, owner)
+	local ok, result = pcall(work, ...)
+	if rawget(env, key) == owner then
+		rawset(env, key, nil)
+	end
+	if not ok then
+		error(result, 0)
+	end
+	return result
 end
 
-local identifyExecutor = assertFunction("identifyexecutor", identifyexecutor)
-local getScripts = assertFunction("getscripts", getscripts)
-local getScriptHash = assertFunction("getscripthash", getscripthash)
-local writeFile = assertFunction("writefile", writefile)
-local appendFile = assertFunction("appendfile", appendfile)
-local readFile = assertFunction("readfile", readfile)
-local makeFolder = assertFunction("makefolder", makefolder)
-local isFolder = assertFunction("isfolder", isfolder)
-local isFile = assertFunction("isfile", isfile)
+local function runExport()
+	local CONFIG = {
+		OutputRoot = "potassium_native_decompile_" .. tostring(game.PlaceId),
+		YieldEvery = 4,
+		RemoteScanYieldEvery = 200,
+		CooldownSeconds = 0.5,
+		-- Set to nil to never abort early; when native decompile fails repeatedly with valid
+		-- bytecode, degrade cleanly to bytecode-only dumping for offline Tovek instead of stopping.
+		DegradeAfterFailures = 12,
+		MaxConsecutiveFailures = nil,
+		OverwriteCachedSources = false,
 
-local getScriptBytecode = typeof(getscriptbytecode) == "function" and getscriptbytecode or nil
+		-- Remote scan never calls game:GetDescendants().
+		RunRemoteInventory = true,
+		ScanWorkspaceForRemotes = false,
+		ScanPlayersForRemotes = false,
+		RunScriptDecompile = true,
 
-local executorName, executorVersion = identifyExecutor()
-assert(
-	string.find(string.lower(tostring(executorName)), "potassium", 1, true),
-	"This exporter is intended for Potassium"
-)
+		MaxScriptsToProcess = nil,
 
-local function isNativePotassiumDecompiler(candidate)
-	if type(candidate) ~= "function" then
+		SkipClassNames = {
+			-- LocalScript = true,
+		},
+
+		LightweightFinalManifest = true,
+		WriteProgressCheckpoint = true,
+
+		-- Save bytecode beside failed (and optionally successful) decompiles for Tovek.
+		DumpBytecodeOnFailure = true,
+		DumpBytecodeAlways = false,
+		BytecodeUsesRobloxEncoding = true,
+	}
+
+	local HttpService = game:GetService("HttpService")
+
+	local function assertFunction(name, value)
+		assert(type(value) == "function", ("Potassium API '%s' is unavailable"):format(name))
+		return value
+	end
+
+	local identifyExecutor = assertFunction("identifyexecutor", identifyexecutor)
+	local getScripts = assertFunction("getscripts", getscripts)
+	local getScriptHash = assertFunction("getscripthash", getscripthash)
+	local writeFile = assertFunction("writefile", writefile)
+	local appendFile = assertFunction("appendfile", appendfile)
+	local readFile = assertFunction("readfile", readfile)
+	local makeFolder = assertFunction("makefolder", makefolder)
+	local isFolder = assertFunction("isfolder", isfolder)
+	local isFile = assertFunction("isfile", isfile)
+
+	local getScriptBytecode = typeof(getscriptbytecode) == "function" and getscriptbytecode or nil
+
+	local executorName, executorVersion = identifyExecutor()
+	assert(
+		string.find(string.lower(tostring(executorName)), "potassium", 1, true),
+		"This exporter is intended for Potassium"
+	)
+
+	local function isNativePotassiumDecompiler(candidate)
+		if type(candidate) ~= "function" then
+			return false
+		end
+		if type(iscclosure) == "function" then
+			local ok, result = pcall(iscclosure, candidate)
+			return ok and result == true
+		end
 		return false
 	end
-	if type(iscclosure) == "function" then
-		local ok, result = pcall(iscclosure, candidate)
-		return ok and result == true
+
+	local nativeDecompile = env.__AHLSTARR_POTASSIUM_NATIVE_DECOMPILE
+	if not isNativePotassiumDecompiler(nativeDecompile) then
+		nativeDecompile = rawget(env, "decompile")
 	end
-	return false
-end
 
-local nativeDecompile = env.__AHLSTARR_POTASSIUM_NATIVE_DECOMPILE
-if not isNativePotassiumDecompiler(nativeDecompile) then
-	nativeDecompile = rawget(env, "decompile")
-end
+	assert(
+		isNativePotassiumDecompiler(nativeDecompile),
+		table.concat({
+			"Potassium's native decompile function is missing or has been overwritten.",
+			"Restart/reinject Potassium, then run this exporter before Better Decompiler.luau",
+			"or any script that assigns getgenv().decompile.",
+		}, " ")
+	)
 
-assert(
-	isNativePotassiumDecompiler(nativeDecompile),
-	table.concat({
-		"Potassium's native decompile function is missing or has been overwritten.",
-		"Restart/reinject Potassium, then run this exporter before Better Decompiler.luau",
-		"or any script that assigns getgenv().decompile.",
-	}, " ")
-)
+	env.__AHLSTARR_POTASSIUM_NATIVE_DECOMPILE = nativeDecompile
 
-env.__AHLSTARR_POTASSIUM_NATIVE_DECOMPILE = nativeDecompile
-
-local function ensureFolder(path)
-	if not isFolder(path) then
-		makeFolder(path)
-	end
-end
-
-local function safeFullName(instance)
-	local ok, result = pcall(instance.GetFullName, instance)
-	if ok then
-		return result
-	end
-	return instance.Name
-end
-
-local function pathSegments(instance)
-	local parts = {}
-	local current = instance
-	while current and current ~= game do
-		table.insert(parts, 1, current.Name)
-		current = current.Parent
-	end
-	return parts
-end
-
-local function safeHash(scriptInstance)
-	local ok, result = pcall(getScriptHash, scriptInstance)
-	if ok and type(result) == "string" and #result > 0 then
-		return result
-	end
-	return nil, tostring(result)
-end
-
-local function looksLikeDecompilerFailure(source)
-	local lower = string.lower(source)
-	return string.find(lower, "https://lua.expert/", 1, true) ~= nil
-		or string.find(lower, "empty bytecode", 1, true) ~= nil
-		or string.find(lower, "bytecode version", 1, true) ~= nil
-		or string.find(lower, "failed to decompile", 1, true) ~= nil
-		or string.find(lower, "decompilation failed", 1, true) ~= nil
-		or string.find(lower, "decompiler error", 1, true) ~= nil
-end
-
-local function maybeCollectGarbage(everyN, counter)
-	if everyN and counter % everyN == 0 and type(collectgarbage) == "function" then
-		pcall(collectgarbage, "collect")
-	end
-end
-
-local function walkDescendants(root, visit, yieldEvery, onYield)
-	local frames = { { node = root, children = nil, index = 0 } }
-	local visited = 0
-	while #frames > 0 do
-		local frame = frames[#frames]
-		if not frame.children then
-			local ok, children = pcall(function()
-				return frame.node:GetChildren()
-			end)
-			if not ok then
-				table.remove(frames)
-				continue
-			end
-			frame.children = children
+	local function ensureFolder(path)
+		if not isFolder(path) then
+			makeFolder(path)
 		end
-		frame.index += 1
-		local child = frame.children[frame.index]
-		if not child then
-			frame.children = nil
-			table.remove(frames)
-		else
-			frame.children[frame.index] = nil
-			visited += 1
-			visit(child, visited)
-			frames[#frames + 1] = { node = child, children = nil, index = 0 }
-			if yieldEvery and visited % yieldEvery == 0 then
-				if onYield then
-					onYield(visited, #frames)
+	end
+
+	local function safeFullName(instance)
+		local ok, result = pcall(instance.GetFullName, instance)
+		if ok then
+			return result
+		end
+		return instance.Name
+	end
+
+	local function pathSegments(instance)
+		local parts = {}
+		local current = instance
+		while current and current ~= game do
+			table.insert(parts, 1, current.Name)
+			current = current.Parent
+		end
+		return parts
+	end
+
+	local function safeHash(scriptInstance)
+		local ok, result = pcall(getScriptHash, scriptInstance)
+		if ok and type(result) == "string" and #result > 0 then
+			return result
+		end
+		return nil, tostring(result)
+	end
+
+	local function looksLikeDecompilerFailure(source)
+		local lower = string.lower(source)
+		return string.find(lower, "https://lua.expert/", 1, true) ~= nil
+			or string.find(lower, "empty bytecode", 1, true) ~= nil
+			or string.find(lower, "bytecode version", 1, true) ~= nil
+			or string.find(lower, "failed to decompile", 1, true) ~= nil
+			or string.find(lower, "decompilation failed", 1, true) ~= nil
+			or string.find(lower, "decompiler error", 1, true) ~= nil
+	end
+
+	local function maybeCollectGarbage(everyN, counter)
+		if everyN and counter % everyN == 0 and type(collectgarbage) == "function" then
+			pcall(collectgarbage, "collect")
+		end
+	end
+
+	local function walkDescendants(root, visit, yieldEvery, onYield)
+		local frames = { { node = root, children = nil, index = 0 } }
+		local visited = 0
+		while #frames > 0 do
+			local frame = frames[#frames]
+			if not frame.children then
+				local ok, children = pcall(function()
+					return frame.node:GetChildren()
+				end)
+				if not ok then
+					table.remove(frames)
+					continue
 				end
-				task.wait()
+				frame.children = children
+			end
+			frame.index += 1
+			local child = frame.children[frame.index]
+			if not child then
+				frame.children = nil
+				table.remove(frames)
+			else
+				frame.children[frame.index] = nil
+				visited += 1
+				visit(child, visited)
+				frames[#frames + 1] = { node = child, children = nil, index = 0 }
+				if yieldEvery and visited % yieldEvery == 0 then
+					if onYield then
+						onYield(visited, #frames)
+					end
+					task.wait()
+				end
 			end
 		end
+		return visited
 	end
-	return visited
-end
 
-local function writeCheckpoint(message)
-	if not CONFIG.WriteProgressCheckpoint then
-		return
+	local function writeCheckpoint(message)
+		if not CONFIG.WriteProgressCheckpoint then
+			return
+		end
+		local line = HttpService:JSONEncode({
+			atUnix = (function()
+				local ok, t = pcall(os.time)
+				return ok and t or 0
+			end)(),
+			message = message,
+		})
+		appendFile(CONFIG.OutputRoot .. "/crash_probe.log", line .. "\n")
 	end
-	local line = HttpService:JSONEncode({
-		atUnix = (function()
+
+	local function dumpBytecode(scriptInstance, cacheKey)
+		if not getScriptBytecode then
+			return nil, "getscriptbytecode unavailable"
+		end
+		local ok, result = pcall(getScriptBytecode, scriptInstance)
+		if not ok or type(result) ~= "string" or #result == 0 then
+			return nil, tostring(result)
+		end
+		local relative = "bytecode/" .. cacheKey .. ".bin"
+		local path = CONFIG.OutputRoot .. "/" .. relative
+		writeFile(path, result)
+		return relative, nil
+	end
+
+	ensureFolder(CONFIG.OutputRoot)
+	ensureFolder(CONFIG.OutputRoot .. "/sources")
+	ensureFolder(CONFIG.OutputRoot .. "/errors")
+	ensureFolder(CONFIG.OutputRoot .. "/bytecode")
+	writeFile(CONFIG.OutputRoot .. "/manifest.partial.jsonl", "")
+	writeFile(CONFIG.OutputRoot .. "/remotes.partial.jsonl", "")
+	writeFile(CONFIG.OutputRoot .. "/crash_probe.log", "")
+
+	local remoteClasses = {
+		RemoteEvent = true,
+		RemoteFunction = true,
+		UnreliableRemoteEvent = true,
+	}
+
+	local remoteRecords = {}
+	local remoteCount = 0
+
+	local function remoteScanRoots()
+		local names = {
+			"ReplicatedStorage",
+			"ReplicatedFirst",
+			"StarterGui",
+			"StarterPack",
+			"StarterPlayer",
+			"Lighting",
+			"SoundService",
+			"Teams",
+			"Chat",
+			"TextChatService",
+			"MaterialService",
+		}
+		if CONFIG.ScanWorkspaceForRemotes then
+			table.insert(names, 1, "Workspace")
+		end
+		local roots = {}
+		for _, name in ipairs(names) do
+			local ok, service = pcall(function()
+				return game:GetService(name)
+			end)
+			if ok and service then
+				roots[#roots + 1] = service
+			end
+		end
+		if CONFIG.ScanPlayersForRemotes then
+			local players = game:GetService("Players")
+			for _, player in ipairs(players:GetPlayers()) do
+				roots[#roots + 1] = player
+			end
+		end
+		return roots
+	end
+
+	if CONFIG.RunRemoteInventory then
+		writeCheckpoint("begin_remote_inventory")
+		print("[Potassium Native Exporter] phase=remote-scan (not the whole place)")
+		for _, root in ipairs(remoteScanRoots()) do
+			print(("[Potassium Native Exporter] remote-scan root=%s"):format(root.Name))
+			writeCheckpoint("remote_root=" .. root.Name)
+			walkDescendants(root, function(instance)
+				if remoteClasses[instance.ClassName] then
+					remoteCount += 1
+					local record = {
+						index = remoteCount,
+						name = instance.Name,
+						className = instance.ClassName,
+						robloxPath = safeFullName(instance),
+						pathSegments = pathSegments(instance),
+					}
+					remoteRecords[#remoteRecords + 1] = record
+					appendFile(CONFIG.OutputRoot .. "/remotes.partial.jsonl", HttpService:JSONEncode(record) .. "\n")
+				end
+			end, CONFIG.RemoteScanYieldEvery, function(visited, depth)
+				print(
+					("[Potassium Native Exporter] remote-scan root=%s visited=%d remotes=%d depth=%d"):format(
+						root.Name,
+						visited,
+						remoteCount,
+						depth
+					)
+				)
+				maybeCollectGarbage(1, visited)
+			end)
+		end
+		table.sort(remoteRecords, function(left, right)
+			return left.robloxPath < right.robloxPath
+		end)
+		print(("[Potassium Native Exporter] phase=remote-scan done remotes=%d"):format(#remoteRecords))
+		writeCheckpoint(("end_remote_inventory count=%d"):format(#remoteRecords))
+	else
+		warn("[Potassium Native Exporter] Remote inventory SKIPPED (RunRemoteInventory=false)")
+	end
+
+	local stats = {
+		discovered = 0,
+		processed = 0,
+		skippedClass = 0,
+		uniqueBytecode = 0,
+		decompiled = 0,
+		cached = 0,
+		duplicate = 0,
+		failed = 0,
+		bytecodeDumped = 0,
+		stoppedReason = nil,
+		lastProcessedPath = nil,
+		lastProcessedIndex = nil,
+	}
+
+	local sourceCache = {}
+	local consecutiveFailures = 0
+	local manifestLineCount = 0
+
+	if CONFIG.RunScriptDecompile then
+		print("[Potassium Native Exporter] phase=getscripts")
+		writeCheckpoint("begin_script_list")
+		local scripts = getScripts()
+		stats.discovered = #scripts
+		print(("[Potassium Native Exporter] phase=getscripts done count=%d"):format(#scripts))
+		table.sort(scripts, function(left, right)
+			return left.Name < right.Name
+		end)
+		writeCheckpoint(("script_count=%d"):format(#scripts))
+		print("[Potassium Native Exporter] phase=decompile")
+
+		local limit = CONFIG.MaxScriptsToProcess or #scripts
+		if limit < #scripts then
+			warn(("[Potassium Native Exporter] MaxScriptsToProcess=%d (of %d)"):format(limit, #scripts))
+		end
+
+		for index, scriptInstance in ipairs(scripts) do
+			if index > limit then
+				stats.stoppedReason = ("stopped at MaxScriptsToProcess=%d"):format(limit)
+				break
+			end
+
+			local className = scriptInstance.ClassName
+			if not CONFIG.SkipClassNames[className] then
+				local fullName = safeFullName(scriptInstance)
+				stats.lastProcessedIndex = index
+				stats.lastProcessedPath = fullName
+				writeCheckpoint(("pre_decompile index=%d/%d path=%s"):format(index, #scripts, fullName))
+
+				local hash, hashError = safeHash(scriptInstance)
+				local cacheKey = hash or ("no_hash_" .. fullName:gsub("[^%w]", "_"))
+				local sourcePath = CONFIG.OutputRoot .. "/sources/" .. cacheKey .. ".luau"
+				local errorPath = CONFIG.OutputRoot .. "/errors/" .. cacheKey .. ".txt"
+
+				local record = {
+					index = index,
+					name = scriptInstance.Name,
+					className = className,
+					robloxPath = fullName,
+					pathSegments = pathSegments(scriptInstance),
+					bytecodeHash = hash,
+					sourceFile = nil,
+					bytecodeFile = nil,
+					bytecodeRobloxEncoded = CONFIG.BytecodeUsesRobloxEncoding,
+					decompiler = nil,
+					status = nil,
+					sourceBytes = 0,
+					error = hashError,
+				}
+
+				local performedDecompile = false
+				local cachedSource = nil
+				if not CONFIG.OverwriteCachedSources and isFile(sourcePath) then
+					local readOk, readResult = pcall(readFile, sourcePath)
+					if readOk and type(readResult) == "string" and not looksLikeDecompilerFailure(readResult) then
+						cachedSource = readResult
+					end
+				end
+
+				if sourceCache[cacheKey] then
+					local cached = sourceCache[cacheKey]
+					record.status = cached.status == "decompiled" and "duplicate" or cached.status
+					record.sourceFile = cached.sourceFile
+					record.sourceBytes = cached.sourceBytes
+					record.error = cached.error
+					record.decompiler = cached.decompiler
+					record.bytecodeFile = cached.bytecodeFile
+					record.bytecodeRobloxEncoded = cached.bytecodeRobloxEncoded
+					stats.duplicate += 1
+				elseif cachedSource then
+					record.status = "cached"
+					record.sourceFile = sourcePath
+					record.sourceBytes = #cachedSource
+					record.decompiler = "potassium-native"
+					stats.cached += 1
+					stats.uniqueBytecode += 1
+					sourceCache[cacheKey] = {
+						status = record.status,
+						sourceFile = record.sourceFile,
+						sourceBytes = record.sourceBytes,
+						error = record.error,
+						decompiler = record.decompiler,
+						bytecodeFile = record.bytecodeFile,
+						bytecodeRobloxEncoded = record.bytecodeRobloxEncoded,
+					}
+				else
+					performedDecompile = true
+					stats.uniqueBytecode += 1
+					local ok, result = pcall(nativeDecompile, scriptInstance)
+
+					writeCheckpoint(
+						("post_decompile index=%d ok=%s bytes=%s"):format(
+							index,
+							tostring(ok),
+							ok and type(result) == "string" and tostring(#result) or "n/a"
+						)
+					)
+
+					local success = ok
+						and type(result) == "string"
+						and #result > 0
+						and not looksLikeDecompilerFailure(result)
+
+					if success then
+						writeFile(sourcePath, result)
+						record.status = "decompiled"
+						record.sourceFile = sourcePath
+						record.sourceBytes = #result
+						record.decompiler = "potassium-native"
+						stats.decompiled += 1
+						consecutiveFailures = 0
+						if CONFIG.DumpBytecodeAlways then
+							local relative = dumpBytecode(scriptInstance, cacheKey)
+							if relative then
+								record.bytecodeFile = relative
+								stats.bytecodeDumped += 1
+							end
+						end
+					else
+						local reason = tostring(result)
+						record.status = "failed"
+						record.error = reason
+						record.decompiler = "none"
+						writeFile(errorPath, table.concat({
+							"Roblox path: " .. fullName,
+							"Class: " .. className,
+							"Hash: " .. tostring(hash),
+							"Error:",
+							reason,
+						}, "\n"))
+						stats.failed += 1
+						consecutiveFailures += 1
+
+						if CONFIG.DumpBytecodeOnFailure or CONFIG.DumpBytecodeAlways then
+							local relative, dumpError = dumpBytecode(scriptInstance, cacheKey)
+							if relative then
+								record.bytecodeFile = relative
+								stats.bytecodeDumped += 1
+							elseif dumpError then
+								record.error = reason .. " | bytecode dump: " .. dumpError
+							end
+						end
+
+						if ok and type(result) == "string" and string.find(string.lower(result), "https://lua.expert/", 1, true) then
+							stats.stoppedReason = "decompile was replaced by or routed to lua.expert"
+						elseif
+							CONFIG.MaxConsecutiveFailures
+							and consecutiveFailures >= CONFIG.MaxConsecutiveFailures
+						then
+							stats.stoppedReason = ("stopped after %d consecutive failures"):format(consecutiveFailures)
+						end
+					end
+
+					sourceCache[cacheKey] = {
+						status = record.status,
+						sourceFile = record.sourceFile,
+						sourceBytes = record.sourceBytes,
+						error = record.error,
+						decompiler = record.decompiler,
+						bytecodeFile = record.bytecodeFile,
+						bytecodeRobloxEncoded = record.bytecodeRobloxEncoded,
+					}
+				end
+
+				stats.processed += 1
+				manifestLineCount += 1
+				appendFile(CONFIG.OutputRoot .. "/manifest.partial.jsonl", HttpService:JSONEncode(record) .. "\n")
+
+				if performedDecompile then
+					task.wait(CONFIG.CooldownSeconds)
+				end
+
+				if index % CONFIG.YieldEvery == 0 then
+					print(
+						("[Potassium Native Exporter] %d/%d | ok=%d cached=%d duplicate=%d failed=%d skipped=%d bytecode=%d"):format(
+							index,
+							math.min(limit, #scripts),
+							stats.decompiled,
+							stats.cached,
+							stats.duplicate,
+							stats.failed,
+							stats.skippedClass,
+							stats.bytecodeDumped
+						)
+					)
+					task.wait()
+					maybeCollectGarbage(1, index)
+				end
+
+				if stats.stoppedReason then
+					warn("[Potassium Native Exporter] " .. stats.stoppedReason)
+					break
+				end
+			else
+				stats.skippedClass += 1
+			end
+		end
+		writeCheckpoint("end_script_decompile")
+	else
+		warn("[Potassium Native Exporter] Script decompile SKIPPED (RunScriptDecompile=false)")
+	end
+
+	sourceCache = nil
+	maybeCollectGarbage(1, 1)
+
+	local report = {
+		schemaVersion = 2,
+		format = "potassium-native-export",
+		formatVersion = 1,
+		owner = "Ahlstarr Mayijshan",
+		executor = tostring(executorName),
+		executorVersion = tostring(executorVersion),
+		placeId = game.PlaceId,
+		gameId = game.GameId,
+		generatedAtUnix = (function()
 			local ok, t = pcall(os.time)
 			return ok and t or 0
 		end)(),
-		message = message,
-	})
-	appendFile(CONFIG.OutputRoot .. "/crash_probe.log", line .. "\n")
-end
-
-local function dumpBytecode(scriptInstance, cacheKey)
-	if not getScriptBytecode then
-		return nil, "getscriptbytecode unavailable"
-	end
-	local ok, result = pcall(getScriptBytecode, scriptInstance)
-	if not ok or type(result) ~= "string" or #result == 0 then
-		return nil, tostring(result)
-	end
-	local relative = "bytecode/" .. cacheKey .. ".bin"
-	local path = CONFIG.OutputRoot .. "/" .. relative
-	writeFile(path, result)
-	return relative, nil
-end
-
-ensureFolder(CONFIG.OutputRoot)
-ensureFolder(CONFIG.OutputRoot .. "/sources")
-ensureFolder(CONFIG.OutputRoot .. "/errors")
-ensureFolder(CONFIG.OutputRoot .. "/bytecode")
-writeFile(CONFIG.OutputRoot .. "/manifest.partial.jsonl", "")
-writeFile(CONFIG.OutputRoot .. "/remotes.partial.jsonl", "")
-writeFile(CONFIG.OutputRoot .. "/crash_probe.log", "")
-
-local remoteClasses = {
-	RemoteEvent = true,
-	RemoteFunction = true,
-	UnreliableRemoteEvent = true,
-}
-
-local remoteRecords = {}
-local remoteCount = 0
-
-local function remoteScanRoots()
-	local names = {
-		"ReplicatedStorage",
-		"ReplicatedFirst",
-		"StarterGui",
-		"StarterPack",
-		"StarterPlayer",
-		"Lighting",
-		"SoundService",
-		"Teams",
-		"Chat",
-		"TextChatService",
-		"MaterialService",
+		outputRoot = CONFIG.OutputRoot,
+		stats = stats,
+		manifestLineCount = manifestLineCount,
+		manifestPartialPath = CONFIG.OutputRoot .. "/manifest.partial.jsonl",
+		remoteCount = #remoteRecords,
+		remotes = remoteRecords,
+		lightweightFinalManifest = CONFIG.LightweightFinalManifest == true,
+		tovek = {
+			bytecodeOnFailure = CONFIG.DumpBytecodeOnFailure == true,
+			robloxEncoded = CONFIG.BytecodeUsesRobloxEncoding == true,
+		},
 	}
-	if CONFIG.ScanWorkspaceForRemotes then
-		table.insert(names, 1, "Workspace")
-	end
-	local roots = {}
-	for _, name in ipairs(names) do
-		local ok, service = pcall(function()
-			return game:GetService(name)
-		end)
-		if ok and service then
-			roots[#roots + 1] = service
-		end
-	end
-	if CONFIG.ScanPlayersForRemotes then
-		local players = game:GetService("Players")
-		for _, player in ipairs(players:GetPlayers()) do
-			roots[#roots + 1] = player
-		end
-	end
-	return roots
-end
 
-if CONFIG.RunRemoteInventory then
-	writeCheckpoint("begin_remote_inventory")
-	print("[Potassium Native Exporter] phase=remote-scan (not the whole place)")
-	for _, root in ipairs(remoteScanRoots()) do
-		print(("[Potassium Native Exporter] remote-scan root=%s"):format(root.Name))
-		writeCheckpoint("remote_root=" .. root.Name)
-		walkDescendants(root, function(instance)
-			if remoteClasses[instance.ClassName] then
-				remoteCount += 1
-				local record = {
-					index = remoteCount,
-					name = instance.Name,
-					className = instance.ClassName,
-					robloxPath = safeFullName(instance),
-					pathSegments = pathSegments(instance),
-				}
-				remoteRecords[#remoteRecords + 1] = record
-				appendFile(CONFIG.OutputRoot .. "/remotes.partial.jsonl", HttpService:JSONEncode(record) .. "\n")
-			end
-		end, CONFIG.RemoteScanYieldEvery, function(visited, depth)
-			print(
-				("[Potassium Native Exporter] remote-scan root=%s visited=%d remotes=%d depth=%d"):format(
-					root.Name,
-					visited,
-					remoteCount,
-					depth
-				)
-			)
-			maybeCollectGarbage(1, visited)
-		end)
-	end
-	table.sort(remoteRecords, function(left, right)
-		return left.robloxPath < right.robloxPath
+	writeFile(CONFIG.OutputRoot .. "/summary.json", HttpService:JSONEncode(stats))
+
+	local remotesOk, remotesJson = pcall(function()
+		return HttpService:JSONEncode(remoteRecords)
 	end)
-	print(("[Potassium Native Exporter] phase=remote-scan done remotes=%d"):format(#remoteRecords))
-	writeCheckpoint(("end_remote_inventory count=%d"):format(#remoteRecords))
-else
-	warn("[Potassium Native Exporter] Remote inventory SKIPPED (RunRemoteInventory=false)")
-end
+	if remotesOk then
+		writeFile(CONFIG.OutputRoot .. "/remotes.json", remotesJson)
+	else
+		warn("[Potassium Native Exporter] remotes.json skipped: " .. tostring(remotesJson))
+		writeFile(CONFIG.OutputRoot .. "/remotes.json", "[]")
+	end
 
-local stats = {
-	discovered = 0,
-	processed = 0,
-	skippedClass = 0,
-	uniqueBytecode = 0,
-	decompiled = 0,
-	cached = 0,
-	duplicate = 0,
-	failed = 0,
-	bytecodeDumped = 0,
-	stoppedReason = nil,
-	lastProcessedPath = nil,
-	lastProcessedIndex = nil,
-}
-
-local sourceCache = {}
-local consecutiveFailures = 0
-local manifestLineCount = 0
-
-if CONFIG.RunScriptDecompile then
-	print("[Potassium Native Exporter] phase=getscripts")
-	writeCheckpoint("begin_script_list")
-	local scripts = getScripts()
-	stats.discovered = #scripts
-	print(("[Potassium Native Exporter] phase=getscripts done count=%d"):format(#scripts))
-	table.sort(scripts, function(left, right)
-		return left.Name < right.Name
+	local manifestOk, manifestJson = pcall(function()
+		return HttpService:JSONEncode(report)
 	end)
-	writeCheckpoint(("script_count=%d"):format(#scripts))
-	print("[Potassium Native Exporter] phase=decompile")
-
-	local limit = CONFIG.MaxScriptsToProcess or #scripts
-	if limit < #scripts then
-		warn(("[Potassium Native Exporter] MaxScriptsToProcess=%d (of %d)"):format(limit, #scripts))
+	if manifestOk then
+		writeFile(CONFIG.OutputRoot .. "/manifest.json", manifestJson)
+	else
+		warn("[Potassium Native Exporter] manifest.json encode failed: " .. tostring(manifestJson))
+		writeFile(
+			CONFIG.OutputRoot .. "/manifest.json",
+			HttpService:JSONEncode({
+				schemaVersion = 2,
+				format = "potassium-native-export",
+				formatVersion = 1,
+				outputRoot = CONFIG.OutputRoot,
+				stats = stats,
+				note = "Full report JSONEncode failed; use manifest.partial.jsonl",
+			})
+		)
 	end
 
-	for index, scriptInstance in ipairs(scripts) do
-		if index > limit then
-			stats.stoppedReason = ("stopped at MaxScriptsToProcess=%d"):format(limit)
-			break
+	local function writeConversionGuide()
+		local state = if stats.stoppedReason then "Stopped early" else "Export completed"
+		local lines = {
+			"# Convert Raw Export to Rojo Project",
+			"",
+			("%s. Processed %d scripts (%d failed, %d bytecode files saved for offline Tovek)."):format(
+				state,
+				stats.processed,
+				stats.failed,
+				stats.bytecodeDumped
+			),
+		}
+		if stats.stoppedReason then
+			table.insert(lines, "Stop reason recorded in `summary.json` under `stoppedReason`.")
 		end
+		table.insert(
+			lines,
+			[[
+1. Keep this entire folder together so relative source and bytecode paths stay valid.
+2. Open Potassium Rojo TUI 0.5.0 and select this folder or `manifest.partial.jsonl`.
+3. Choose an output location, press `C`, and confirm conversion.
+4. Open the generated folder containing `default.project.json` and `src/` to work with Rojo.
 
-		local className = scriptInstance.ClassName
-		if not CONFIG.SkipClassNames[className] then
-			local fullName = safeFullName(scriptInstance)
-			stats.lastProcessedIndex = index
-			stats.lastProcessedPath = fullName
-			writeCheckpoint(("pre_decompile index=%d/%d path=%s"):format(index, #scripts, fullName))
-
-			local hash, hashError = safeHash(scriptInstance)
-			local cacheKey = hash or ("no_hash_" .. fullName:gsub("[^%w]", "_"))
-			local sourcePath = CONFIG.OutputRoot .. "/sources/" .. cacheKey .. ".luau"
-			local errorPath = CONFIG.OutputRoot .. "/errors/" .. cacheKey .. ".txt"
-
-			local record = {
-				index = index,
-				name = scriptInstance.Name,
-				className = className,
-				robloxPath = fullName,
-				pathSegments = pathSegments(scriptInstance),
-				bytecodeHash = hash,
-				sourceFile = nil,
-				bytecodeFile = nil,
-				bytecodeRobloxEncoded = CONFIG.BytecodeUsesRobloxEncoding,
-				decompiler = nil,
-				status = nil,
-				sourceBytes = 0,
-				error = hashError,
-			}
-
-			local performedDecompile = false
-			local cachedSource = nil
-			if not CONFIG.OverwriteCachedSources and isFile(sourcePath) then
-				local readOk, readResult = pcall(readFile, sourcePath)
-				if readOk and type(readResult) == "string" and not looksLikeDecompilerFailure(readResult) then
-					cachedSource = readResult
-				end
-			end
-
-			if sourceCache[cacheKey] then
-				local cached = sourceCache[cacheKey]
-				record.status = cached.status == "decompiled" and "duplicate" or cached.status
-				record.sourceFile = cached.sourceFile
-				record.sourceBytes = cached.sourceBytes
-				record.error = cached.error
-				record.decompiler = cached.decompiler
-				record.bytecodeFile = cached.bytecodeFile
-				record.bytecodeRobloxEncoded = cached.bytecodeRobloxEncoded
-				stats.duplicate += 1
-			elseif cachedSource then
-				record.status = "cached"
-				record.sourceFile = sourcePath
-				record.sourceBytes = #cachedSource
-				record.decompiler = "potassium-native"
-				stats.cached += 1
-				stats.uniqueBytecode += 1
-				sourceCache[cacheKey] = {
-					status = record.status,
-					sourceFile = record.sourceFile,
-					sourceBytes = record.sourceBytes,
-					error = record.error,
-					decompiler = record.decompiler,
-					bytecodeFile = record.bytecodeFile,
-					bytecodeRobloxEncoded = record.bytecodeRobloxEncoded,
-				}
-			else
-				performedDecompile = true
-				stats.uniqueBytecode += 1
-				local ok, result = pcall(nativeDecompile, scriptInstance)
-
-				writeCheckpoint(
-					("post_decompile index=%d ok=%s bytes=%s"):format(
-						index,
-						tostring(ok),
-						ok and type(result) == "string" and tostring(#result) or "n/a"
-					)
-				)
-
-				local success = ok
-					and type(result) == "string"
-					and #result > 0
-					and not looksLikeDecompilerFailure(result)
-
-				if success then
-					writeFile(sourcePath, result)
-					record.status = "decompiled"
-					record.sourceFile = sourcePath
-					record.sourceBytes = #result
-					record.decompiler = "potassium-native"
-					stats.decompiled += 1
-					consecutiveFailures = 0
-					if CONFIG.DumpBytecodeAlways then
-						local relative = dumpBytecode(scriptInstance, cacheKey)
-						if relative then
-							record.bytecodeFile = relative
-							stats.bytecodeDumped += 1
-						end
-					end
-				else
-					local reason = tostring(result)
-					record.status = "failed"
-					record.error = reason
-					record.decompiler = "none"
-					writeFile(errorPath, table.concat({
-						"Roblox path: " .. fullName,
-						"Class: " .. className,
-						"Hash: " .. tostring(hash),
-						"Error:",
-						reason,
-					}, "\n"))
-					stats.failed += 1
-					consecutiveFailures += 1
-
-					if CONFIG.DumpBytecodeOnFailure or CONFIG.DumpBytecodeAlways then
-						local relative, dumpError = dumpBytecode(scriptInstance, cacheKey)
-						if relative then
-							record.bytecodeFile = relative
-							stats.bytecodeDumped += 1
-						elseif dumpError then
-							record.error = reason .. " | bytecode dump: " .. dumpError
-						end
-					end
-
-					if ok and type(result) == "string" and string.find(string.lower(result), "https://lua.expert/", 1, true) then
-						stats.stoppedReason = "decompile was replaced by or routed to lua.expert"
-					elseif consecutiveFailures >= CONFIG.MaxConsecutiveFailures then
-						stats.stoppedReason = ("stopped after %d consecutive failures"):format(consecutiveFailures)
-					end
-				end
-
-				sourceCache[cacheKey] = {
-					status = record.status,
-					sourceFile = record.sourceFile,
-					sourceBytes = record.sourceBytes,
-					error = record.error,
-					decompiler = record.decompiler,
-					bytecodeFile = record.bytecodeFile,
-					bytecodeRobloxEncoded = record.bytecodeRobloxEncoded,
-				}
-			end
-
-			stats.processed += 1
-			manifestLineCount += 1
-			appendFile(CONFIG.OutputRoot .. "/manifest.partial.jsonl", HttpService:JSONEncode(record) .. "\n")
-
-			if performedDecompile then
-				task.wait(CONFIG.CooldownSeconds)
-			end
-
-			if index % CONFIG.YieldEvery == 0 then
-				print(
-					("[Potassium Native Exporter] %d/%d | ok=%d cached=%d duplicate=%d failed=%d skipped=%d bytecode=%d"):format(
-						index,
-						math.min(limit, #scripts),
-						stats.decompiled,
-						stats.cached,
-						stats.duplicate,
-						stats.failed,
-						stats.skippedClass,
-						stats.bytecodeDumped
-					)
-				)
-				task.wait()
-				maybeCollectGarbage(1, index)
-			end
-
-			if stats.stoppedReason then
-				warn("[Potassium Native Exporter] " .. stats.stoppedReason)
-				break
-			end
-		else
-			stats.skippedClass += 1
-		end
+Check `summary.json` and `errors/` for missing sources. Note: prefer the unified `Potassium Decompiler.luau` exporter for full Instance IDs, `Disabled`/`RunContext`, and Studio archives.
+When background reference linking finishes, open `_ref/INDEX.md` and `_ref/REMOTES.md` to browse require and remote links.]]
+		)
+		writeFile(CONFIG.OutputRoot .. "/HOW-TO-CONVERT.md", table.concat(lines, "\n") .. "\n")
 	end
-	writeCheckpoint("end_script_decompile")
-else
-	warn("[Potassium Native Exporter] Script decompile SKIPPED (RunScriptDecompile=false)")
-end
 
-sourceCache = nil
-maybeCollectGarbage(1, 1)
+	local guideOk, guideError = pcall(writeConversionGuide)
+	if not guideOk then
+		warn("[Potassium Native Exporter] Could not write conversion guide: " .. tostring(guideError))
+	end
 
-local report = {
-	schemaVersion = 2,
-	format = "potassium-native-export",
-	formatVersion = 1,
-	owner = "Ahlstarr Mayijshan",
-	executor = tostring(executorName),
-	executorVersion = tostring(executorVersion),
-	placeId = game.PlaceId,
-	gameId = game.GameId,
-	generatedAtUnix = (function()
-		local ok, t = pcall(os.time)
-		return ok and t or 0
-	end)(),
-	outputRoot = CONFIG.OutputRoot,
-	stats = stats,
-	manifestLineCount = manifestLineCount,
-	manifestPartialPath = CONFIG.OutputRoot .. "/manifest.partial.jsonl",
-	remoteCount = #remoteRecords,
-	remotes = remoteRecords,
-	lightweightFinalManifest = CONFIG.LightweightFinalManifest == true,
-	tovek = {
-		bytecodeOnFailure = CONFIG.DumpBytecodeOnFailure == true,
-		robloxEncoded = CONFIG.BytecodeUsesRobloxEncoding == true,
-	},
-}
-
-writeFile(CONFIG.OutputRoot .. "/summary.json", HttpService:JSONEncode(stats))
-
-local remotesOk, remotesJson = pcall(function()
-	return HttpService:JSONEncode(remoteRecords)
-end)
-if remotesOk then
-	writeFile(CONFIG.OutputRoot .. "/remotes.json", remotesJson)
-else
-	warn("[Potassium Native Exporter] remotes.json skipped: " .. tostring(remotesJson))
-	writeFile(CONFIG.OutputRoot .. "/remotes.json", "[]")
-end
-
-local manifestOk, manifestJson = pcall(function()
-	return HttpService:JSONEncode(report)
-end)
-if manifestOk then
-	writeFile(CONFIG.OutputRoot .. "/manifest.json", manifestJson)
-else
-	warn("[Potassium Native Exporter] manifest.json encode failed: " .. tostring(manifestJson))
-	writeFile(
-		CONFIG.OutputRoot .. "/manifest.json",
-		HttpService:JSONEncode({
-			schemaVersion = 2,
-			format = "potassium-native-export",
-			formatVersion = 1,
-			outputRoot = CONFIG.OutputRoot,
-			stats = stats,
-			note = "Full report JSONEncode failed; use manifest.partial.jsonl",
-		})
-	)
-end
-
-print(
-	("[Potassium Native Exporter] Complete: %s | discovered=%d processed=%d ok=%d cached=%d dup=%d failed=%d remotes=%d bytecode=%d"):format(
-		CONFIG.OutputRoot,
-		stats.discovered,
-		stats.processed,
-		stats.decompiled,
-		stats.cached,
-		stats.duplicate,
-		stats.failed,
-		#remoteRecords,
-		stats.bytecodeDumped
-	)
-)
-
-if stats.lastProcessedPath then
 	print(
-		("[Potassium Native Exporter] Last script touched: #%s %s (see crash_probe.log if client died on next)"):format(
-			tostring(stats.lastProcessedIndex),
-			stats.lastProcessedPath
+		("[Potassium Native Exporter] %s: %s | discovered=%d processed=%d ok=%d cached=%d dup=%d failed=%d remotes=%d bytecode=%d"):format(
+			if stats.stoppedReason then "Stopped early" elseif stats.failed > 0 then "Finished with errors" else "Complete",
+			CONFIG.OutputRoot,
+			stats.discovered,
+			stats.processed,
+			stats.decompiled,
+			stats.cached,
+			stats.duplicate,
+			stats.failed,
+			#remoteRecords,
+			stats.bytecodeDumped
 		)
 	)
+
+	if stats.lastProcessedPath then
+		print(
+			("[Potassium Native Exporter] Last script touched: #%s %s (see crash_probe.log if client died on next)"):format(
+				tostring(stats.lastProcessedIndex),
+				stats.lastProcessedPath
+			)
+		)
+	end
+
+	return report
 end
 
-return report
+return oneExportAtATime(runExport)

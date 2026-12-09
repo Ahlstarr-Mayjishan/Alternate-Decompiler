@@ -268,6 +268,7 @@ class Export:
             info = regular(path)
             self.stamps[path] = (info.st_size, info.st_mtime_ns)
         loaded = {}
+        by_sha = {}
         total = 0
         for node in self.scripts:
             path = source_path(self.root, node.rojo, self.checked)
@@ -276,11 +277,17 @@ class Export:
                 total += len(raw)
                 if total > MAX_INPUT:
                     raise RefError("Total unique source files exceed 512 MiB")
-                try:
-                    text = raw.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
-                except UnicodeError as error:
-                    raise RefError(f"Non-UTF-8 source: {node.rojo}") from error
-                loaded[path] = raw, text, digest(raw)
+                sha = digest(raw)
+                if sha in by_sha:
+                    loaded[path] = by_sha[sha]
+                else:
+                    try:
+                        text = raw.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+                    except UnicodeError as error:
+                        raise RefError(f"Non-UTF-8 source: {node.rojo}") from error
+                    entry = (raw, text, sha)
+                    by_sha[sha] = entry
+                    loaded[path] = entry
                 info = regular(path, self.checked)
                 self.stamps[path] = (info.st_size, info.st_mtime_ns)
             node.raw, node.text, node.sha = loaded[path]
@@ -333,17 +340,18 @@ class Export:
                 raise RefError(f"Input changed during analysis: {path.name}")
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(slots=True)
 class Token:
     kind: str
     value: str
     line: int
     start: int
     end: int
+    syntax: str = ""
 
-    @property
-    def syntax(self):
-        return self.value if self.kind not in {"string", "opaque", "number"} else "<literal>"
+    def __post_init__(self):
+        if not self.syntax:
+            self.syntax = self.value if self.kind not in {"string", "opaque", "number", "interp_start", "interp_mid", "interp_end"} else "<literal>"
 
 
 class SyntaxIssue(Exception):
@@ -352,16 +360,37 @@ class SyntaxIssue(Exception):
         self.token = token
 
 
+_WS = re.compile(r"[ \t\r\n\f\v]+")
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z_0-9]*")
 _NUMBER = re.compile(r"(?:0[xX][\da-fA-F_]+(?:\.[\da-fA-F_]+)?(?:[pP][+-]?[\d_]+)?|0[bB][01_]+|(?:\d[\d_]*(?:\.(?!\.)[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?[\d_]+)?)")
 _LONG = re.compile(r"\[(=*)\[")
+_OP = re.compile(r"\.\.\.|\.\.=|//=|==|~=|<=|>=|\+=|-=|\*=|/=|%=|\^=|::|->|\.\.|//")
+_FAST_LEX = re.compile(
+    r"(?P<ws>[ \t\r\n\f\v]+)"
+    r"|(?P<name>[A-Za-z_][A-Za-z_0-9]*)"
+    r"|(?P<num>0[xX][\da-fA-F_]+(?:\.[\da-fA-F_]+)?(?:[pP][+-]?[\d_]+)?|0[bB][01_]+|(?:\d[\d_]*(?:\.(?!\.)[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?[\d_]+)?)"
+    r"|(?P<lcom>--\[=*\[)"
+    r"|(?P<com>--[^\n]*)"
+    r"|(?P<lstr>\[=*\[)"
+    r"|(?P<dstr>\"[^\"\\\r\n]*\")"
+    r"|(?P<sstr>'[^'\\\r\n]*')"
+    r"|(?P<op>\.\.\.|\.\.=|//=|==|~=|<=|>=|\+=|-=|\*=|/=|%=|\^=|::|->|\.\.|//)"
+    r"|(?P<sym>[()\[\]{}.,:;+\-*/%^#<>~=|&?@])"
+)
+_SIMPLE_ESCAPES = {"a": "\a", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v", "\\": "\\", '"': '"', "'": "'", "\n": "\n"}
+_INTERP_ESCAPES = {**_SIMPLE_ESCAPES, "`": "`", "{": "{", "}": "}"}
 
 
-def decode_string(raw):
+def decode_string(raw, interpolated=False):
+    if "\\" not in raw:
+        if "\r" in raw or "\n" in raw:
+            raise ValueError("Unescaped newline in quoted string")
+        return raw
     result = bytearray()
     pos = 0
-    escapes = {"a": "\a", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v", "\\": "\\", '"': '"', "'": "'", "\n": "\n"}
-    while pos < len(raw):
+    escapes = _INTERP_ESCAPES if interpolated else _SIMPLE_ESCAPES
+    length = len(raw)
+    while pos < length:
         char = raw[pos]
         pos += 1
         if char != "\\":
@@ -369,14 +398,14 @@ def decode_string(raw):
                 raise ValueError("Unescaped newline in quoted string")
             result.extend(char.encode("utf-8"))
             continue
-        if pos >= len(raw):
+        if pos >= length:
             raise ValueError("Unfinished escape")
         char = raw[pos]
         pos += 1
         if char in escapes:
             result.extend(escapes[char].encode("utf-8"))
         elif char == "z":
-            while pos < len(raw) and raw[pos] in " \t\n\r\v\f":
+            while pos < length and raw[pos] in " \t\n\r\v\f":
                 pos += 1
         elif char == "x":
             value = raw[pos:pos + 2]
@@ -384,7 +413,7 @@ def decode_string(raw):
                 raise ValueError("Invalid hex escape")
             result.append(int(value, 16))
             pos += 2
-        elif char == "u" and pos < len(raw) and raw[pos] == "{":
+        elif char == "u" and pos < length and raw[pos] == "{":
             end = raw.find("}", pos + 1)
             value = raw[pos + 1:end] if end >= 0 else ""
             if not re.fullmatch(r"[\da-fA-F]+", value):
@@ -396,7 +425,7 @@ def decode_string(raw):
             pos = end + 1
         elif char.isdigit() and char.isascii():
             digits = char
-            while pos < len(raw) and len(digits) < 3 and raw[pos].isascii() and raw[pos].isdigit():
+            while pos < length and len(digits) < 3 and raw[pos].isascii() and raw[pos].isdigit():
                 digits += raw[pos]
                 pos += 1
             if int(digits) > 255:
@@ -407,78 +436,172 @@ def decode_string(raw):
     return result.decode("utf-8")
 
 
+def _scan_interp_segment(text, pos, line, is_start):
+    """Scan a Luau backtick string segment from after '`' or '}' until '{' or '`'."""
+    length = len(text)
+    seg_start = pos
+    at_line = line
+    while pos < length:
+        ch = text[pos]
+        if ch == "\\":
+            if pos + 1 >= length:
+                raise SyntaxIssue("Unterminated interpolated string", Token("bad", "", at_line, seg_start, length))
+            if text[pos + 1] == "\n":
+                line += 1
+            pos += 2
+        elif ch == "\n":
+            raise SyntaxIssue("Unescaped newline in interpolated string", Token("bad", "", line, seg_start, pos))
+        elif ch == "`":
+            raw = text[seg_start:pos]
+            try:
+                value = decode_string(raw, interpolated=True)
+            except ValueError as error:
+                raise SyntaxIssue(str(error), Token("bad", "", at_line, seg_start, pos + 1)) from error
+            kind = "string" if is_start else "interp_end"
+            return Token(kind, value, at_line, seg_start, pos + 1), pos + 1, line, False
+        elif ch == "{":
+            if pos + 1 < length and text[pos + 1] == "{":
+                raise SyntaxIssue("Double brace '{{' is invalid in interpolated string", Token("bad", "", line, pos, pos + 2))
+            raw = text[seg_start:pos]
+            try:
+                value = decode_string(raw, interpolated=True)
+            except ValueError as error:
+                raise SyntaxIssue(str(error), Token("bad", "", at_line, seg_start, pos + 1)) from error
+            kind = "interp_start" if is_start else "interp_mid"
+            return Token(kind, value, at_line, seg_start, pos + 1), pos + 1, line, True
+        else:
+            pos += 1
+    raise SyntaxIssue("Unterminated interpolated string", Token("bad", "", at_line, seg_start, length))
+
+
 def lex(text):
     tokens = []
     pos = 0
     line = 1
-    while pos < len(text):
-        start, at_line = pos, line
-        char = text[pos]
-        if char.isspace():
-            line += char == "\n"
-            pos += 1
-            continue
-        comment = text.startswith("--", pos)
-        content = pos + 2 if comment else pos
-        long = _LONG.match(text, content)
-        if long:
-            closing = "]" + long[1] + "]"
-            end = text.find(closing, long.end())
-            if end < 0:
-                raise SyntaxIssue("Unterminated long string/comment", Token("bad", "", at_line, start, len(text)))
-            pos = end + len(closing)
-            line += text[start:pos].count("\n")
-            if not comment:
-                value = text[long.end():end]
+    length = len(text)
+    interp_stack = []
+    fast_match = _FAST_LEX.match
+    long_match = _LONG.match
+    append = tokens.append
+    tok_cls = Token
+    while pos < length:
+        m = fast_match(text, pos)
+        if m is not None:
+            kind = m.lastgroup
+            val = m.group()
+            end = m.end()
+            if kind == "ws":
+                if "\n" in val:
+                    line += val.count("\n")
+                pos = end
+                continue
+            if kind == "name":
+                append(tok_cls("name", val, line, pos, end, val))
+                pos = end
+                continue
+            if kind == "num":
+                append(tok_cls("number", val, line, pos, end, "<literal>"))
+                pos = end
+                continue
+            if kind == "com":
+                pos = end
+                continue
+            if kind == "dstr" or kind == "sstr":
+                append(tok_cls("string", val[1:-1], line, pos, end, "<literal>"))
+                pos = end
+                continue
+            if kind == "op":
+                append(tok_cls("symbol", val, line, pos, end, val))
+                pos = end
+                continue
+            if kind == "sym":
+                if interp_stack:
+                    if val == "{":
+                        interp_stack[-1] += 1
+                    elif val == "}":
+                        if interp_stack[-1] > 0:
+                            interp_stack[-1] -= 1
+                        else:
+                            interp_stack.pop()
+                            tok, pos, line, opened = _scan_interp_segment(text, end, line, False)
+                            append(tok)
+                            if opened:
+                                interp_stack.append(0)
+                            continue
+                append(tok_cls("symbol", val, line, pos, end, val))
+                pos = end
+                continue
+            if kind == "lcom":
+                eq = val[3:-1]
+                closing = "]" + eq + "]"
+                close_pos = text.find(closing, end)
+                if close_pos < 0:
+                    raise SyntaxIssue("Unterminated long string/comment", tok_cls("bad", "", line, pos, length))
+                new_pos = close_pos + len(closing)
+                line += text.count("\n", pos, new_pos)
+                pos = new_pos
+                continue
+            if kind == "lstr":
+                eq = val[1:-1]
+                closing = "]" + eq + "]"
+                close_pos = text.find(closing, end)
+                if close_pos < 0:
+                    raise SyntaxIssue("Unterminated long string/comment", tok_cls("bad", "", line, pos, length))
+                new_pos = close_pos + len(closing)
+                at_line = line
+                line += text.count("\n", pos, new_pos)
+                value = text[end:close_pos]
                 if value.startswith("\n"):
                     value = value[1:]
-                tokens.append(Token("string", value, at_line, start, pos))
-            continue
-        if comment:
-            pos = text.find("\n", content)
-            if pos < 0:
-                pos = len(text)
-            continue
-        if char in ('"', "'", "`"):
+                append(tok_cls("string", value, at_line, pos, new_pos, "<literal>"))
+                pos = new_pos
+                continue
+        start, at_line = pos, line
+        char = text[pos]
+        if char == '"' or char == "'":
             pos += 1
-            while pos < len(text):
-                if text[pos] == "\\":
+            while pos < length:
+                c = text[pos]
+                if c == "\\":
                     pos += 2
-                elif text[pos] == char:
+                elif c == char:
                     break
                 else:
                     pos += 1
-            if pos >= len(text):
-                raise SyntaxIssue("Unterminated string", Token("bad", "", at_line, start, len(text)))
+            if pos >= length:
+                raise SyntaxIssue("Unterminated string", tok_cls("bad", "", at_line, start, length))
             raw = text[start + 1:pos]
             pos += 1
-            line += text[start:pos].count("\n")
+            if "\n" in raw:
+                line += raw.count("\n")
             try:
-                value = raw if char == "`" else decode_string(raw)
+                value = decode_string(raw)
             except ValueError as error:
-                raise SyntaxIssue(str(error), Token("bad", "", at_line, start, pos)) from error
-            tokens.append(Token("opaque" if char == "`" else "string", value, at_line, start, pos))
+                raise SyntaxIssue(str(error), tok_cls("bad", "", at_line, start, pos)) from error
+            append(tok_cls("string", value, at_line, start, pos, "<literal>"))
             continue
-        match = _IDENT.match(text, pos) or _NUMBER.match(text, pos)
-        if match:
-            pos = match.end()
-            tokens.append(Token("name" if char.isalpha() or char == "_" else "number", match[0], at_line, start, pos))
+        if char == "`":
+            tok, pos, line, opened = _scan_interp_segment(text, pos + 1, line, True)
+            append(tok_cls(tok.kind, tok.value, at_line, start, tok.end, tok.syntax))
+            if opened:
+                interp_stack.append(0)
             continue
-        operator = next((op for op in ("...", "..=", "//=", "==", "~=", "<=", ">=", "+=", "-=", "*=", "/=", "%=", "^=", "::", "->", "..", "//") if text.startswith(op, pos)), char)
-        pos += len(operator)
-        tokens.append(Token("symbol", operator, at_line, start, pos))
-    tokens.append(Token("eof", "<eof>", line, len(text), len(text)))
+        pos += 1
+        append(tok_cls("symbol", char, at_line, start, pos, char))
+    if interp_stack:
+        raise SyntaxIssue("Unterminated interpolated string expression", tok_cls("bad", "", line, length, length))
+    append(tok_cls("eof", "<eof>", line, length, length, "<eof>"))
     return tokens
 
 
-@dataclasses.dataclass(eq=False)
+@dataclasses.dataclass(eq=False, slots=True)
 class Binding:
     name: str
     value: Expr | None = None
     mutated: bool = False
 
 
-@dataclasses.dataclass(eq=False)
+@dataclasses.dataclass(eq=False, slots=True)
 class Expr:
     kind: str
     data: object
@@ -494,6 +617,7 @@ class Parser:
         self.tokens = lex(text)
         self.text = text
         self.pos = 0
+        self.current = self.tokens[0]
         self.scopes = [{}]
         self.global_writes = set()
         self.calls = []
@@ -505,19 +629,20 @@ class Parser:
         self.depth = 0
         self.function_depth = 0
 
-    @property
-    def current(self):
-        return self.tokens[self.pos]
-
     def take(self):
         token = self.current
         if token.kind != "eof":
             self.pos += 1
+            self.current = self.tokens[self.pos]
         return token
 
     def accept(self, value):
-        if self.current.syntax == value:
-            return self.take()
+        token = self.current
+        if token.syntax == value:
+            if token.kind != "eof":
+                self.pos += 1
+                self.current = self.tokens[self.pos]
+            return token
         return None
 
     def expect(self, value):
@@ -577,21 +702,48 @@ class Parser:
         self.block(stops)
         self.scopes.pop()
 
+    def consume_attributes(self, first_at_taken=False):
+        """Consume Luau function attribute decorators: @native, @checked, @[attr1, attr2]."""
+        first = True
+        while True:
+            if first and first_at_taken:
+                first = False
+            elif self.accept("@"):
+                first = False
+            else:
+                break
+            if self.accept("["):
+                while self.current.syntax != "]":
+                    self.name()
+                    if self.accept("("):
+                        if self.current.syntax != ")":
+                            self.exprlist()
+                        self.expect(")")
+                    if not self.accept(","):
+                        break
+                self.expect("]")
+            else:
+                self.name()
+
     def function(self, token, method=False):
         if self.accept("<"):
             self.skip_type({">"})
             self.expect(">")
         self.expect("(")
         params = {}
+        param_names = []
         if method:
             params["self"] = Binding("self")
+            param_names.append("self")
         while self.current.syntax != ")":
             if self.accept("..."):
+                param_names.append("...")
                 if self.accept(":"):
                     self.skip_type({")"})
                 break
             param = self.name()
             params[param.value] = Binding(param.value)
+            param_names.append(param.value)
             if self.accept(":"):
                 self.skip_type({",", ")"})
             if not self.accept(","):
@@ -605,7 +757,7 @@ class Parser:
         end = self.expect("end")
         self.function_depth -= 1
         self.scopes.pop()
-        return Expr("function", None, token, end.end)
+        return Expr("function", param_names, token, end.end)
 
     def assigned(self, left, right, compound=False):
         if left.kind == "binding":
@@ -625,6 +777,37 @@ class Parser:
         token = self.current
         if self.accept(";"):
             return
+        if self.current.syntax == "@":
+            self.consume_attributes()
+            if self.current.syntax == "local" and self.tokens[self.pos + 1].syntax == "function":
+                self.take()
+                self.take()
+                name = self.name()
+                binding = Binding(name.value)
+                self.scopes[-1][name.value] = binding
+                binding.value = self.function(token)
+                return
+            if self.current.syntax == "function":
+                self.take()
+                owner = self.variable(self.name())
+                while self.accept("."):
+                    name = self.name()
+                    owner = self.member(owner, name, name.value, name.end)
+                method = False
+                if self.accept(":"):
+                    name = self.name()
+                    owner = self.member(owner, name, name.value, name.end)
+                    method = True
+                self.function(token, method)
+                if owner.kind == "member":
+                    base, name = owner.data
+                    self.functions.append((base, name, token.line, method))
+                elif owner.kind == "binding":
+                    owner.data.mutated = True
+                elif owner.kind == "global":
+                    self.global_writes.add(owner.data)
+                return
+            raise SyntaxIssue("Unsupported attribute target; expected function declaration", token)
         if self.accept("local") or self.accept("const"):
             if self.accept("function"):
                 name = self.name()
@@ -755,13 +938,19 @@ class Parser:
         if value in {"not", "#", "-"}:
             operand = self.expression(7)
             expr = Expr("computed", None, token, operand.end)
+        elif value == "@":
+            self.consume_attributes(first_at_taken=True)
+            self.expect("function")
+            expr = self.function(token)
         elif value == "function":
             expr = self.function(token)
         elif value == "(":
             expr = self.expression()
             self.expect(")")
         elif value == "{":
-            expr = Expr("table", None, token, token.end)
+            fields = []
+            total_fields = 0
+            expr = Expr("table", (fields, 0), token, token.end)
             while self.current.syntax != "}":
                 name = None
                 field_token = self.current
@@ -774,10 +963,14 @@ class Parser:
                     name = self.take().value
                     self.take()
                 field = self.expression()
+                total_fields += 1
+                if len(fields) < 48:
+                    fields.append((name, field))
                 if name is not None and field.kind == "function":
                     self.functions.append((expr, name, field_token.line, False))
                 if not (self.accept(",") or self.accept(";")):
                     break
+            expr.data = (fields, total_fields)
             expr.end = self.expect("}").end
         elif value == "if":
             self.expression()
@@ -792,6 +985,18 @@ class Parser:
             expr = Expr("computed", None, token, last.end)
         elif token.kind == "string":
             expr = Expr("string", token.value, token, token.end)
+        elif token.kind == "interp_start":
+            end_pos = token.end
+            while True:
+                self.expression()
+                if self.current.kind == "interp_mid":
+                    self.take()
+                elif self.current.kind == "interp_end":
+                    end_pos = self.take().end
+                    break
+                else:
+                    raise SyntaxIssue("Expected closing '}' in interpolated string", self.current)
+            expr = Expr("computed", None, token, end_pos)
         elif token.kind == "number" or value in {"true", "false", "nil"}:
             expr = Expr("literal", token.value, token, token.end)
         elif token.kind == "opaque":
@@ -817,7 +1022,7 @@ class Parser:
                 args, end = self.arguments()
                 expr = Expr("call", (callee, args, True), expr.token, end)
                 self.calls.append(expr)
-            elif self.current.syntax in {"(", "{"} or self.current.kind == "string":
+            elif self.current.syntax in {"(", "{"} or self.current.kind in {"string", "interp_start"}:
                 args, end = self.arguments()
                 expr = Expr("call", (expr, args, False), expr.token, end)
                 self.calls.append(expr)
@@ -837,13 +1042,13 @@ class Parser:
         if self.accept("("):
             args = [] if self.current.syntax == ")" else self.exprlist()
             return args, self.expect(")").end
-        if self.current.kind == "string" or self.current.syntax == "{":
+        if self.current.kind in {"string", "interp_start"} or self.current.syntax == "{":
             expr = self.expression(9)
             return [expr], expr.end
         raise SyntaxIssue("Expected function arguments", self.current)
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(slots=True)
 class Resolved:
     kind: str
     value: object = None
@@ -990,10 +1195,132 @@ class Resolver:
         return Resolved("unknown", reason="Computed/dynamic expression")
 
 
-def analyze_script(export, node):
+_TAG_APIS = {"GetTagged", "HasTag", "AddTag", "RemoveTag", "GetInstanceAddedSignal", "GetInstanceRemovedSignal"}
+_ATTR_APIS = {"GetAttribute", "SetAttribute", "GetAttributeChangedSignal"}
+_LOOP_EVENTS = {"Heartbeat", "RenderStepped", "Stepped", "PreRender", "PostSimulation"}
+_MARKETPLACE_APIS = {"UserOwnsGamePassAsync", "PromptGamePassPurchase", "PromptProductPurchase", "GetProductInfo", "PlayerOwnsAsset"}
+_NOTABLE_SERVICES = {
+    "CollectionService", "UserInputService", "ContextActionService", "RunService",
+    "MarketplaceService", "DataStoreService", "TeleportService", "ProximityPromptService",
+    "BadgeService", "SoundService", "TweenService", "PhysicsService", "PathfindingService",
+    "HttpService", "TextChatService", "GuiService", "MemoryStoreService", "MessagingService",
+}
+_CMD_FIELD_KEYS = {"action", "type", "command", "cmd", "event", "kind", "op", "method", "name", "id", "request"}
+_CTOR_OWNERS = {"Vector3", "Vector2", "CFrame", "Color3", "UDim2", "UDim", "BrickColor", "Rect", "NumberRange", "NumberSequence", "ColorSequence", "TweenInfo", "RaycastParams", "OverlapParams", "Instance", "buffer", "vector"}
+
+
+def _clean_inline(text, limit=64):
+    """Sanitize arbitrary code/identifier text for inline markdown/mermaid without breaking links."""
+    s = str(text).replace("\r", " ").replace("\n", " ").replace("`", "'").replace("](", "] (")
+    s = re.sub(r"\s+", " ", s).strip()
+    return s if len(s) <= limit else s[:limit - 3] + "..."
+
+
+def _enum_chain(expr):
+    """Return ('KeyCode', 'E') if expr is Enum.KeyCode.E, else None."""
+    if expr.kind != "member":
+        return None
+    owner, leaf = expr.data
+    if not isinstance(leaf, str) or owner.kind != "member":
+        return None
+    root, enum_type = owner.data
+    if isinstance(enum_type, str) and root.kind == "global" and root.data == "Enum":
+        return (enum_type, leaf)
+    return None
+
+
+def _summarize_expr(expr, resolver, depth=0):
+    if depth > 2:
+        return "expr"
+    if expr.kind == "string":
+        return json.dumps(shorten(expr.data, 24), ensure_ascii=False)
+    if expr.kind == "literal":
+        val = expr.data
+        if val in {"true", "false"}:
+            return val
+        if val == "nil":
+            return "nil"
+        return str(val)[:16]
+    if expr.kind == "function":
+        params = expr.data if isinstance(expr.data, list) else []
+        return "fn(" + ", ".join(params[:4]) + (", ..." if len(params) > 4 else "") + ")"
+    if expr.kind == "table":
+        fields, total = expr.data if isinstance(expr.data, tuple) else ([], 0)
+        named = [k for k, _ in fields if isinstance(k, str)]
+        if named:
+            shown = ", ".join(named[:4]) + (", ..." if len(named) > 4 or total > len(named) else "")
+            return "{" + shown + "}"
+        return f"table[{total}]" if total else "{}"
+    enum_hit = _enum_chain(expr)
+    if enum_hit:
+        return f"Enum.{enum_hit[0]}.{enum_hit[1]}"
+    if expr.kind == "call":
+        callee, _, _ = expr.data
+        if callee.kind == "member":
+            owner, name = callee.data
+            if owner.kind == "global" and owner.data in _CTOR_OWNERS:
+                return owner.data
+            if isinstance(name, str) and name == "GetPlayers":
+                return "Players[]"
+        return "call"
+    res = resolver.resolve(expr)
+    if res.kind == "string":
+        return json.dumps(shorten(res.value, 24), ensure_ascii=False)
+    if res.kind == "literal":
+        return str(res.value)[:16]
+    if res.kind == "node":
+        return f"Instance({resolver.export.nodes[res.value].cls})"
+    if res.kind == "table" and isinstance(res.value, Expr) and res.value is not expr:
+        return _summarize_expr(res.value, resolver, depth + 1)
+    if res.kind == "function" and isinstance(res.value, Expr) and res.value is not expr:
+        return _summarize_expr(res.value, resolver, depth + 1)
+    if expr.kind == "binding":
+        return expr.data.name[:20]
+    if expr.kind == "global":
+        return expr.data[:20]
+    if expr.kind == "member":
+        _, name = expr.data
+        if isinstance(name, str):
+            return f".{name[:20]}"
+    return "expr"
+
+
+def _extract_command_literal(args, api, resolver):
+    start_idx = 1 if api in {"FireClient", "InvokeClient"} else 0
+    if len(args) <= start_idx:
+        return None
+    first = args[start_idx]
+    res = resolver.resolve(first)
+    if res.kind == "string" and 1 <= len(res.value) <= 48 and all(ord(c) >= 32 for c in res.value):
+        return res.value
+    if res.kind == "table" and isinstance(res.value, Expr) and isinstance(res.value.data, tuple):
+        fields, _ = res.value.data
+        for k, v_expr in fields:
+            if isinstance(k, str) and k.lower() in _CMD_FIELD_KEYS:
+                vr = resolver.resolve(v_expr)
+                if vr.kind == "string" and 1 <= len(vr.value) <= 48 and all(ord(c) >= 32 for c in vr.value):
+                    return f"{k}={vr.value}"
+    return None
+
+
+def _extract_func_params(expr, resolver):
+    if expr is None:
+        return None
+    if expr.kind == "function" and isinstance(expr.data, list):
+        return list(expr.data)
+    res = resolver.resolve(expr)
+    if res.kind == "function" and isinstance(res.value, Expr) and isinstance(res.value.data, list):
+        return list(res.value.data)
+    return None
+
+
+def analyze_script(export, node, parse_cache=None):
     result = {"requires": [], "requiredBy": [], "remotes": [], "exports": [],
               "parseStatus": "missing-source" if node.missing else "ok", "exportsStatus": "not-module",
               "requireSites": 0, "remoteSites": 0, "unresolved": []}
+    mech = {"tags": [], "attributes": [], "keybinds": [], "loops": [], "marketplaceIds": [],
+            "services": set(), "dataTable": None}
+    proto_events = []
     lines = node.text.split("\n")
 
     def issue(kind, line, reason):
@@ -1004,16 +1331,29 @@ def analyze_script(export, node):
         issue("source", 1, node.error or "Source is missing; this file is an export placeholder")
         if node.cls == "ModuleScript":
             result["exportsStatus"] = "unknown"
-        return result
+        return result, proto_events, mech
+
     parser = None
-    try:
-        parser = Parser(node.text)
-        parser.block()
-    except (SyntaxIssue, RecursionError) as error:
+    cached_error = None
+    if parse_cache is not None and node.sha in parse_cache:
+        parser, cached_error = parse_cache[node.sha]
+    else:
+        try:
+            parser = Parser(node.text)
+            parser.block()
+            # Drop heavy token & scope buffers once AST collections are built.
+            parser.tokens = []
+            parser.scopes = []
+        except (SyntaxIssue, RecursionError) as error:
+            cached_error = error
+        if parse_cache is not None:
+            parse_cache[node.sha] = (parser, cached_error)
+
+    if cached_error is not None:
         result["parseStatus"] = "unsupported-syntax"
         result["exportsStatus"] = "unknown" if node.cls == "ModuleScript" else "not-module"
-        line = error.token.line if isinstance(error, SyntaxIssue) else 1
-        issue("syntax", line, str(error) or "Syntax recursion limit reached")
+        line = cached_error.token.line if isinstance(cached_error, SyntaxIssue) else 1
+        issue("syntax", line, str(cached_error) or "Syntax recursion limit reached")
         # Count lexically visible candidates even when semantic analysis failed.
         # Comments and strings are not scanned as executable code.
         if parser is not None:
@@ -1025,7 +1365,7 @@ def analyze_script(export, node):
                 if token.kind == "name" and token.value in SEND_APIS | EVENT_APIS | CALLBACK_APIS and index and parser.tokens[index - 1].syntax in {".", ":"}:
                     result["remoteSites"] += 1
                     issue("remote", token.line, "File syntax was not fully analyzed; remote is not asserted")
-        return result
+        return result, proto_events, mech
     resolver = Resolver(export, node, parser)
     for token in parser.opaque:
         issue("syntax", token.line, "Interpolated string expressions are not analyzed")
@@ -1036,7 +1376,7 @@ def analyze_script(export, node):
         return {"kind": kind, "source": node.id, "target": target, "line": line,
                 "code": lines[line - 1] if line <= len(lines) else "", "evidence": "static-source", **extra}
 
-    def remote(owner_expr, api, line, mode, accepted, direction):
+    def remote(owner_expr, api, line, mode, accepted, direction, proto_extra=None):
         owner = resolver.resolve(owner_expr)
         if owner.kind in {"table", "module", "literal", "string", "function", "builtin", "game"}:
             return
@@ -1046,6 +1386,9 @@ def analyze_script(export, node):
         result["remoteSites"] += 1
         if owner.kind == "node" and export.nodes[owner.value].cls in accepted:
             result["remotes"].append(edge("remote", owner.value, line, api=api, mode=mode, direction=direction))
+            if proto_extra is not None:
+                proto_events.append({"remote": owner.value, "script": node.id, "line": line,
+                                     "api": api, "mode": mode, "direction": direction, **proto_extra})
         else:
             reason = owner.reason if owner.kind != "node" else f"Target class is {export.nodes[owner.value].cls}, incompatible with {api}"
             issue("remote", line, f"{api}: {reason or 'remote target is unknown'}")
@@ -1072,41 +1415,92 @@ def analyze_script(export, node):
         if callee.kind != "member":
             continue
         owner, api = callee.data
+        if api == "GetService" and method and len(args) == 1:
+            svc = resolver.resolve(args[0])
+            if svc.kind == "string" and svc.value in _NOTABLE_SERVICES:
+                mech["services"].add(svc.value)
+        elif api in _TAG_APIS and method and args:
+            tag_idx = 1 if api in {"HasTag", "AddTag", "RemoveTag"} else 0
+            if len(args) > tag_idx:
+                tr = resolver.resolve(args[tag_idx])
+                if tr.kind == "string" and 1 <= len(tr.value) <= 80:
+                    mech["tags"].append((tr.value, call.token.line, api))
+        elif api in _ATTR_APIS and method and args:
+            ar = resolver.resolve(args[0])
+            if ar.kind == "string" and 1 <= len(ar.value) <= 80:
+                mech["attributes"].append((ar.value, call.token.line, api))
+        elif api in {"BindAction", "BindActionAtPriority"} and method and args:
+            act = resolver.resolve(args[0])
+            if act.kind == "string" and 1 <= len(act.value) <= 80:
+                mech["keybinds"].append((f"Action:{act.value}", call.token.line, api))
+        elif api == "BindToRenderStep" and method and args:
+            lbl = resolver.resolve(args[0])
+            label = lbl.value if lbl.kind == "string" and 1 <= len(lbl.value) <= 80 else "<dynamic>"
+            mech["loops"].append(("BindToRenderStep", call.token.line, label))
+        elif api in _MARKETPLACE_APIS and method and args:
+            id_idx = 0 if api == "GetProductInfo" else 1
+            if len(args) > id_idx:
+                ir = resolver.resolve(args[id_idx])
+                if ir.kind == "literal" and re.fullmatch(r"\d{4,15}", str(ir.value)):
+                    mech["marketplaceIds"].append((str(ir.value), call.token.line, api))
         if api in SEND_APIS:
             accepted, direction = SEND_APIS[api]
             if method:
-                remote(owner, api, call.token.line, "send", accepted, direction)
+                send_args = args
+                shapes = [_summarize_expr(a, resolver) for a in send_args[:6]]
+                cmd_lit = _extract_command_literal(send_args, api, resolver)
+                remote(owner, api, call.token.line, "send", accepted, direction,
+                       {"argCount": len(send_args), "argShapes": shapes, "command": cmd_lit})
             else:
                 # Dot-call form is accepted only with an explicit matching receiver.
                 lhs = resolver.resolve(owner)
                 rhs = resolver.resolve(args[0]) if args else Resolved("unknown")
                 if lhs.kind == rhs.kind == "node" and lhs.value == rhs.value:
-                    remote(owner, api, call.token.line, "send", accepted, direction)
+                    send_args = args[1:]
+                    shapes = [_summarize_expr(a, resolver) for a in send_args[:6]]
+                    cmd_lit = _extract_command_literal(send_args, api, resolver)
+                    remote(owner, api, call.token.line, "send", accepted, direction,
+                           {"argCount": len(send_args), "argShapes": shapes, "command": cmd_lit})
                 else:
                     result["remoteSites"] += 1
                     issue("remote", call.token.line, f"{api}: dot call has no proven matching receiver")
         elif api in {"Connect", "Once", "Wait"}:
             event = resolver.resolve(owner)
+            fn_params = _extract_func_params(args[0], resolver) if args and api != "Wait" else None
             if event.kind == "event" and method:
                 ident, event_api = event.value
                 _, direction = EVENT_APIS[event_api]
                 result["remoteSites"] += 1
                 result["remotes"].append(edge("remote", ident, call.token.line, api=f"{event_api}:{api}", mode="listen", direction=direction))
+                proto_events.append({"remote": ident, "script": node.id, "line": call.token.line,
+                                     "api": f"{event_api}:{api}", "mode": "listen", "direction": direction,
+                                     "params": fn_params})
                 if owner.kind == "member":
                     consumed_events.add(owner)
             elif owner.kind == "member" and owner.data[1] in EVENT_APIS:
                 base, event_api = owner.data
                 accepted, direction = EVENT_APIS[event_api]
-                remote(base, event_api, call.token.line, "listen", accepted, direction)
+                remote(base, event_api, call.token.line, "listen", accepted, direction, {"params": fn_params})
                 consumed_events.add(owner)
+            elif owner.kind == "member" and method:
+                ev_name = owner.data[1]
+                if ev_name in _LOOP_EVENTS:
+                    mech["loops"].append((f"{ev_name}:{api}", call.token.line, ""))
+                elif ev_name in {"InputBegan", "InputEnded", "InputChanged"}:
+                    mech["keybinds"].append((f"UIS.{ev_name}", call.token.line, api))
     for left, right in parser.assignments:
         owner, api = left.data
         if api in CALLBACK_APIS:
             accepted, direction = CALLBACK_APIS[api]
             clear = right.kind in {"nil", "literal"} and right.data in {None, "nil"}
-            remote(owner, api, left.token.line, "clear-handler" if clear else "handler", accepted, direction)
+            fn_params = None if clear else _extract_func_params(right, resolver)
+            remote(owner, api, left.token.line, "clear-handler" if clear else "handler", accepted, direction,
+                   None if clear else {"params": fn_params})
     for member in parser.members:
         owner, api = member.data
+        enum_hit = _enum_chain(member)
+        if enum_hit and enum_hit[0] in {"KeyCode", "UserInputType"}:
+            mech["keybinds"].append((f"{enum_hit[0]}.{enum_hit[1]}", member.token.line, "Enum"))
         if api in EVENT_APIS and member not in consumed_events and member not in called_members:
             accepted, direction = EVENT_APIS[api]
             remote(owner, api, member.token.line, "reference", accepted, direction)
@@ -1137,12 +1531,18 @@ def analyze_script(export, node):
                         functions.append({"name": name, "line": line, "method": method})
             result["exports"] = sorted(functions, key=lambda value: (value["name"], value["line"]))
             result["exportsStatus"] = "partial-table" if any(item["kind"] == "exports" for item in result["unresolved"]) else "static-table"
+            if isinstance(table.data, tuple):
+                t_fields, t_total = table.data
+                fn_names = {f["name"] for f in functions}
+                data_keys = [k for k, v in t_fields if isinstance(k, str) and k not in fn_names and v.kind != "function"]
+                if (t_total >= 2 and not functions) or (t_total >= 5 and len(data_keys) >= 4):
+                    mech["dataTable"] = {"entries": t_total, "sampleKeys": data_keys[:12]}
         elif all(value.kind in {"literal", "string", "function"} for value in returned):
             result["exportsStatus"] = "non-table"
         else:
             result["exportsStatus"] = "unknown"
             issue("exports", parser.returns[0][0].token.line if parser.returns[0] else 1, "Returned value/table is dynamic or re-exported; exports are not guessed")
-    return result
+    return result, proto_events, mech
 
 
 def logical_key(node):
@@ -1255,10 +1655,92 @@ def compare(hashes, previous, watch):
     return sorted(changes, key=lambda item: (not item["watch"], item["path"], item["collection"], item["kind"]))
 
 
+def compute_pagerank(export, scripts):
+    """Deterministic PageRank + fan-in centrality over the static require graph."""
+    module_ids = sorted(node.id for node in export.scripts if node.cls == "ModuleScript")
+    if not module_ids:
+        return []
+    module_set = set(module_ids)
+    # Build outgoing unique require edges from ALL scripts -> modules, and module -> module.
+    all_ids = sorted(scripts.keys())
+    n = len(all_ids)
+    if n == 0:
+        return []
+    outgoing = {sid: sorted({e["target"] for e in scripts[sid]["requires"] if e["target"] in module_set}) for sid in all_ids}
+    incoming = collections.defaultdict(list)
+    for sid, targets in outgoing.items():
+        for tgt in targets:
+            incoming[tgt].append(sid)
+    d = 0.85
+    ranks = {sid: 1.0 / n for sid in all_ids}
+    for _ in range(20):
+        sink = sum(ranks[sid] for sid in all_ids if not outgoing[sid])
+        base = (1.0 - d) / n + d * sink / n
+        next_ranks = {}
+        for sid in all_ids:
+            acc = base
+            for src in incoming.get(sid, ()):
+                acc += d * ranks[src] / len(outgoing[src])
+            next_ranks[sid] = acc
+        ranks = next_ranks
+    hubs = []
+    for mid in module_ids:
+        node = export.nodes[mid]
+        item = scripts[mid]
+        hubs.append({
+            "id": mid,
+            "logicalPath": node.logical,
+            "readableFile": node.readable,
+            "pageRank": round(ranks[mid], 6),
+            "requiredByCount": len(item["requiredBy"]),
+            "requiresCount": len({e["target"] for e in item["requires"]}),
+            "exports": [fn["name"] for fn in item["exports"][:12]],
+            "exportCount": len(item["exports"]),
+        })
+    hubs.sort(key=lambda h: (-h["pageRank"], -h["requiredByCount"], h["logicalPath"], h["id"]))
+    return hubs[:25]
+
+
+def _subsystem_name(node):
+    if not node.segments:
+        return "[detached]"
+    if len(node.segments) >= 2 and node.segments[0] in {"ReplicatedStorage", "StarterPlayer", "ServerScriptService", "ServerStorage", "Workspace", "StarterGui"}:
+        return f"{node.segments[0]}/{node.segments[1]}"
+    return node.segments[0]
+
+
 def build_graph(export, watch, previous):
     scripts = {}
+    parse_cache = {}
+    all_proto = collections.defaultdict(list)
+    mech_tags = collections.defaultdict(list)
+    mech_attrs = collections.defaultdict(list)
+    mech_keys = collections.defaultdict(list)
+    mech_loops = []
+    mech_market = collections.defaultdict(list)
+    mech_services = collections.defaultdict(list)
+    mech_tables = []
+
     for node in export.scripts:
-        scripts[node.id] = analyze_script(export, node)
+        analysis, proto_events, mech = analyze_script(export, node, parse_cache)
+        scripts[node.id] = analysis
+        for ev in proto_events:
+            all_proto[ev["remote"]].append(ev)
+        for tag, line, api in mech["tags"]:
+            mech_tags[tag].append({"script": node.id, "line": line, "api": api})
+        for attr, line, api in mech["attributes"]:
+            mech_attrs[attr].append({"script": node.id, "line": line, "api": api})
+        for key, line, src in mech["keybinds"]:
+            mech_keys[key].append({"script": node.id, "line": line, "source": src})
+        for api, line, label in mech["loops"]:
+            mech_loops.append({"script": node.id, "line": line, "api": api, "label": label})
+        for mid, line, api in mech["marketplaceIds"]:
+            mech_market[mid].append({"script": node.id, "line": line, "api": api})
+        for svc in sorted(mech["services"]):
+            mech_services[svc].append(node.id)
+        if mech["dataTable"] is not None:
+            mech_tables.append({"id": node.id, "logicalPath": node.logical, "readableFile": node.readable, **mech["dataTable"]})
+    parse_cache.clear()
     edges = []
     unresolved = []
     for ident, analysis in scripts.items():
@@ -1282,6 +1764,7 @@ def build_graph(export, watch, previous):
             remote_users[edge["target"]].append(edge)
     have_server_scripts = any(node.cls == "Script" and not node.missing for node in export.scripts)
     remotes = []
+    protocol = []
     for ident in sorted(export.nodes):
         node = export.nodes[ident]
         if node.cls not in REMOTES:
@@ -1295,6 +1778,18 @@ def build_graph(export, watch, previous):
         remotes.append({"id": ident, "senders": sorted({edge["source"] for edge in uses if edge["mode"] == "send"}),
                         "listeners": sorted({edge["source"] for edge in uses if edge["mode"] in {"listen", "handler"}}),
                         "references": sorted({edge["source"] for edge in uses if edge["mode"] == "reference"}), "server": server})
+        pevs = sorted(all_proto.get(ident, []), key=lambda x: (x["script"], x["line"], x["api"]))
+        if pevs:
+            commands = sorted({ev["command"] for ev in pevs if ev.get("command")})
+            sends = [{"script": ev["script"], "line": ev["line"], "api": ev["api"], "direction": ev["direction"],
+                      "argCount": ev.get("argCount", 0), "argShapes": ev.get("argShapes", []), "command": ev.get("command")}
+                     for ev in pevs if ev["mode"] == "send"]
+            listeners = [{"script": ev["script"], "line": ev["line"], "api": ev["api"], "direction": ev["direction"],
+                          "params": ev.get("params")}
+                         for ev in pevs if ev["mode"] in {"listen", "handler"}]
+            protocol.append({"id": ident, "logicalPath": node.logical, "className": node.cls,
+                             "server": server, "commands": commands, "sends": sends, "listeners": listeners})
+    protocol.sort(key=lambda p: (-(len(p["sends"]) + len(p["listeners"])), p["logicalPath"], p["id"]))
 
     def identity(node):
         return {"id": node.id, "pathSegments": list(node.segments), "classPath": list(node.ancestry), "className": node.cls}
@@ -1320,9 +1815,23 @@ def build_graph(export, watch, previous):
     nodes = [{**identity(node), "parentId": node.parent, "name": node.name, "logicalPath": node.logical,
               "rojoFile": node.rojo.replace("\\", "/") if node.rojo else None, "readableFile": node.readable,
               "sourceMissing": node.missing, "status": node.status, "error": node.error} for node in sorted(export.nodes.values(), key=lambda node: node.id)]
+    hubs = compute_pagerank(export, scripts)
+    mech_loops.sort(key=lambda x: (x["api"], export.nodes[x["script"]].logical, x["line"]))
+    mech_tables.sort(key=lambda x: (-x["entries"], x["logicalPath"], x["id"]))
+    mechanics = {
+        "tags": {k: sorted(v, key=lambda x: (x["script"], x["line"], x["api"])) for k, v in sorted(mech_tags.items())},
+        "attributes": {k: sorted(v, key=lambda x: (x["script"], x["line"], x["api"])) for k, v in sorted(mech_attrs.items())},
+        "keybinds": {k: sorted(v, key=lambda x: (x["script"], x["line"], x["source"])) for k, v in sorted(mech_keys.items())},
+        "loops": mech_loops,
+        "marketplaceIds": {k: sorted(v, key=lambda x: (x["script"], x["line"], x["api"])) for k, v in sorted(mech_market.items())},
+        "services": {k: sorted(set(v)) for k, v in sorted(mech_services.items())},
+        "dataTables": mech_tables,
+        "gameContext": export.manifest.get("gameContext") if isinstance(export.manifest, dict) else None,
+    }
     graph = {"format": FORMAT, "formatVersion": 1, "analyzerVersion": VERSION, "sourceSchemaVersion": 2,
              "headerLines": HEADER_LINES, "nodes": nodes, "scripts": scripts, "edges": edges,
-             "remotes": remotes, "unresolved": unresolved, "stats": stats, "watch": watch,
+             "remotes": remotes, "protocol": protocol, "hubs": hubs, "mechanics": mechanics,
+             "unresolved": unresolved, "stats": stats, "watch": watch,
              "comparisonProvided": previous is not None,
              "limitations": ["Static source references are not runtime observations.",
                              "Dynamic paths, reassigned bindings, missing source and unsupported syntax remain unresolved.",
@@ -1417,6 +1926,16 @@ def render(directory, export, graph, hashes):
     index += f"{len(export.scripts)} file đọc được; {sum(n.cls == 'ModuleScript' for n in export.scripts)} ModuleScript; {len(graph['remotes'])} remote/bindable.\n\n"
     index += f"Require đã nối: **{rate(graph['stats']['require'])}**. Remote usage đã nối: **{rate(graph['stats']['remote'])}**.\n\n"
     index += f"Source thiếu: {graph['stats']['missingSources']}; file phân tích đầy đủ: {graph['stats']['fullyParsedFiles']}; một phần/không hỗ trợ: {graph['stats']['partialOrUnsupportedFiles']}.\n\n"
+    tovek_meta = export.manifest.get("tovek") if isinstance(export.manifest, dict) else None
+    if isinstance(tovek_meta, dict) and tovek_meta.get("uniqueBytecodes", 0) > 0:
+        t_strict = tovek_meta.get("recoveredStrict", 0)
+        t_disp = tovek_meta.get("recoveredDispatcher", 0)
+        t_fb = tovek_meta.get("recoveredFallback", 0)
+        t_fail = tovek_meta.get("failed", 0)
+        t_hits = (tovek_meta.get("cache") or {}).get("hits", 0)
+        t_ver = tovek_meta.get("toolVersion") or tovek_meta.get("mode") or "offline"
+        index += f"Offline decompiler ({md(str(t_ver))}): recovered {t_strict} strict, {t_disp} dispatcher, {t_fb} fallback; failed {t_fail}; cache hits {t_hits}.\n\n"
+    index += "AI Agent Start Here: [GAME-BRAIN.md](GAME-BRAIN.md) · [PROTOCOL.md](PROTOCOL.md) · [MECHANICS.md](MECHANICS.md).\n\n"
     index += "Đọc [CHANGES.md](CHANGES.md) trước, rồi [REMOTES.md](REMOTES.md), [UNRESOLVED.md](UNRESOLVED.md) hoặc header source.\n\n"
     index += f"[Toàn bộ nhóm thư mục]({quote(overview[0])}).\n\n"
     index += "Bản sao chỉ phục vụ đọc. Số dòng source = số dòng bản sao − 10. Tên hậu tố không làm mất tên gốc trong graph.json.\n\n"
@@ -1458,6 +1977,269 @@ def render(directory, export, graph, hashes):
     write_file(directory, "CHANGES.md", bounded_preview(change_doc, change_preview))
     write_file(directory, "watch.txt", "# Effective watchlist; supply --watch from outside _ref to preserve manual edits.\n" + "\n".join(graph["watch"]) + ("\n" if graph["watch"] else ""))
 
+    # --- AI-Agent Suite: PROTOCOL.md + protocol/list*.md ---
+    proto_entries = []
+    for pitem in graph["protocol"]:
+        entry = f"## {md(pitem['logicalPath'])}\n\n"
+        entry += f"Class: {md(pitem['className'])} — {md(pitem['server'])}.\n\n"
+        if pitem["commands"]:
+            cmds = ", ".join(f"`{_clean_inline(c, 48)}`" for c in pitem["commands"][:24])
+            entry += f"Detected literal commands/actions ({len(pitem['commands'])}): {cmds}\n\n"
+        if pitem["sends"]:
+            entry += "Senders & static payload shapes:\n\n"
+            for s in pitem["sends"][:40]:
+                args_str = ", ".join(_clean_inline(a, 36) for a in s["argShapes"])
+                if s["argCount"] > len(s["argShapes"]):
+                    args_str += ", ..."
+                src_node = export.nodes[s["script"]]
+                entry += f"- {md(src_node.logical)}:{s['line']} — `{md(s['api'])}({md(args_str)})` ({s['direction']})\n"
+            if len(pitem["sends"]) > 40:
+                entry += f"- ... and {len(pitem['sends']) - 40} more call sites.\n"
+            entry += "\n"
+        if pitem["listeners"]:
+            entry += "Listeners & handler parameter signatures:\n\n"
+            for l in pitem["listeners"][:40]:
+                src_node = export.nodes[l["script"]]
+                sig = f"function({', '.join(_clean_inline(x, 24) for x in l['params'])})" if l["params"] is not None else "callback ref"
+                entry += f"- {md(src_node.logical)}:{l['line']} — `{md(l['api'])}` -> `{md(sig)}` ({l['direction']})\n"
+            if len(pitem["listeners"]) > 40:
+                entry += f"- ... and {len(pitem['listeners']) - 40} more listener sites.\n"
+            entry += "\n"
+        proto_entries.append(entry.strip())
+    proto_pages = pages(
+        directory,
+        "protocol/list",
+        "Static Remote Protocol Specification",
+        proto_entries,
+        "Statically inferred argument shapes, literal action strings, and handler parameter names from source code. No code was executed.",
+    )
+    cmd_remotes = [p for p in graph["protocol"] if p["commands"]]
+    proto_doc = (
+        "# Remote Protocol Specification\n\n"
+        f"{len(graph['protocol'])}/{len(graph['remotes'])} remotes/bindables have statically linked call or listener contracts; "
+        f"{len(cmd_remotes)} carry literal string command/action discriminators.\n\n"
+        f"[Full per-remote protocol contracts]({quote(proto_pages[0])}) ({len(proto_pages)} page(s)) · "
+        "[Game Brain](GAME-BRAIN.md) · [Mechanics](MECHANICS.md) · [Remotes](REMOTES.md).\n\n"
+        "## Top Active Remotes & Detected Commands\n\n"
+    )
+    proto_preview = []
+    for pitem in graph["protocol"][:25]:
+        cmd_note = ""
+        if pitem["commands"]:
+            shown = ", ".join(_clean_inline(c, 28) for c in pitem["commands"][:5])
+            more = f" +{len(pitem['commands']) - 5}" if len(pitem["commands"]) > 5 else ""
+            cmd_note = f"; commands: `{md(shown)}{more}`"
+        proto_preview.append(
+            f"- **{md(shorten(pitem['logicalPath'], 110))}** ({md(pitem['className'])}) — "
+            f"{len(pitem['sends'])} send, {len(pitem['listeners'])} listen{cmd_note}"
+        )
+    if not proto_preview:
+        proto_preview.append("- No statically linked remote protocol contracts detected in this export.")
+    write_file(directory, "PROTOCOL.md", bounded_preview(proto_doc, proto_preview))
+
+    # --- AI-Agent Suite: MECHANICS.md + mechanics/list*.md ---
+    mech = graph["mechanics"]
+    live_ctx = mech.get("gameContext") if isinstance(mech.get("gameContext"), dict) else None
+    mech_entries = []
+    if mech["tags"]:
+        lines_out = ["## CollectionService Tags (Static Code)\n"]
+        for tag, uses in sorted(mech["tags"].items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            locs = ", ".join(f"{md(shorten(export.nodes[u['script']].logical, 70))}:{u['line']} ({u['api']})" for u in uses[:6])
+            extra = f" +{len(uses) - 6} more" if len(uses) > 6 else ""
+            lines_out.append(f"- `{md(_clean_inline(tag, 60))}` ({len(uses)}): {locs}{extra}")
+        mech_entries.append("\n".join(lines_out))
+    if mech["attributes"]:
+        lines_out = ["## Runtime Attributes (GetAttribute / SetAttribute)\n"]
+        for attr, uses in sorted(mech["attributes"].items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            locs = ", ".join(f"{md(shorten(export.nodes[u['script']].logical, 70))}:{u['line']} ({u['api']})" for u in uses[:5])
+            extra = f" +{len(uses) - 5} more" if len(uses) > 5 else ""
+            lines_out.append(f"- `{md(_clean_inline(attr, 60))}` ({len(uses)}): {locs}{extra}")
+        mech_entries.append("\n".join(lines_out))
+    if mech["keybinds"]:
+        lines_out = ["## Player Inputs & Keybinds\n"]
+        for key, uses in sorted(mech["keybinds"].items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            locs = ", ".join(f"{md(shorten(export.nodes[u['script']].logical, 70))}:{u['line']}" for u in uses[:5])
+            extra = f" +{len(uses) - 5} more" if len(uses) > 5 else ""
+            lines_out.append(f"- `{md(_clean_inline(key, 60))}` ({len(uses)}): {locs}{extra}")
+        mech_entries.append("\n".join(lines_out))
+    if mech["loops"]:
+        lines_out = ["## Active Game Loops (RunService)\n"]
+        for item in mech["loops"][:120]:
+            lbl = f" (`{md(_clean_inline(item['label'], 48))}`)" if item["label"] else ""
+            lines_out.append(f"- {md(export.nodes[item['script']].logical)}:{item['line']} — `{md(item['api'])}`{lbl}")
+        if len(mech["loops"]) > 120:
+            lines_out.append(f"- ... and {len(mech['loops']) - 120} more loop bindings.")
+        mech_entries.append("\n".join(lines_out))
+    if mech["marketplaceIds"]:
+        lines_out = ["## MarketplaceService Product / GamePass IDs\n"]
+        for mid, uses in sorted(mech["marketplaceIds"].items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            locs = ", ".join(f"{md(shorten(export.nodes[u['script']].logical, 70))}:{u['line']} ({u['api']})" for u in uses[:5])
+            lines_out.append(f"- `{mid}`: {locs}")
+        mech_entries.append("\n".join(lines_out))
+    if mech["dataTables"]:
+        lines_out = ["## Pure-Data / Config Table Modules\n"]
+        for tbl in mech["dataTables"][:80]:
+            keys_s = ", ".join(_clean_inline(k, 24) for k in tbl["sampleKeys"][:8])
+            lines_out.append(f"- [{md(shorten(tbl['logicalPath'], 90))}](../{quote(tbl['readableFile'])}) — {tbl['entries']} entries" + (f"; keys: `{md(keys_s)}`" if keys_s else ""))
+        mech_entries.append("\n".join(lines_out))
+    if mech["services"]:
+        lines_out = ["## Core Roblox Services Used\n"]
+        for svc, sids in sorted(mech["services"].items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            sample = ", ".join(md(shorten(export.nodes[s].logical, 60)) for s in sids[:6])
+            more = f" +{len(sids) - 6} more" if len(sids) > 6 else ""
+            lines_out.append(f"- **{md(svc)}** ({len(sids)} scripts): {sample}{more}")
+        mech_entries.append("\n".join(lines_out))
+    mech_pages = pages(
+        directory,
+        "mechanics/list",
+        "Game Mechanics Surface Index",
+        mech_entries,
+        "Static code inventory of CollectionService tags, instance attributes, player controls, RunService loops, Marketplace IDs, data tables, and core Roblox services.",
+    )
+    mech_doc = (
+        "# Game Mechanics Surface Index\n\n"
+        f"Static inventory: **{len(mech['tags'])}** CollectionService tags, **{len(mech['attributes'])}** runtime attributes, "
+        f"**{len(mech['keybinds'])}** input/keybind signals, **{len(mech['loops'])}** RunService loops, "
+        f"**{len(mech['marketplaceIds'])}** Marketplace IDs, **{len(mech['dataTables'])}** config/data modules.\n\n"
+        f"[Full mechanics index]({quote(mech_pages[0])}) ({len(mech_pages)} page(s)) · "
+        "[Game Brain](GAME-BRAIN.md) · [Protocol](PROTOCOL.md) · [Index](INDEX.md).\n\n"
+    )
+    mech_preview = []
+    if live_ctx:
+        live_tags = live_ctx.get("collectionTags") if isinstance(live_ctx.get("collectionTags"), list) else []
+        live_attrs = live_ctx.get("playerAttributes") if isinstance(live_ctx.get("playerAttributes"), dict) else {}
+        live_ls = live_ctx.get("leaderstats") if isinstance(live_ctx.get("leaderstats"), list) else []
+        if live_tags or live_attrs or live_ls:
+            mech_preview.append("## Live Export Context Snapshot\n")
+            if live_ls:
+                ls_s = ", ".join(f"{md(_clean_inline(x.get('name', '?'), 32))} ({md(str(x.get('className', '?')))})" for x in live_ls[:15] if isinstance(x, dict))
+                mech_preview.append(f"- **leaderstats**: {ls_s}")
+            if live_attrs:
+                at_s = ", ".join(f"{md(_clean_inline(k, 32))}:{md(str(v.get('type', '?')))}" for k, v in sorted(live_attrs.items())[:15] if isinstance(v, dict))
+                mech_preview.append(f"- **LocalPlayer attributes ({len(live_attrs)})**: {at_s}")
+            if live_tags:
+                tg_s = ", ".join(f"{md(_clean_inline(t.get('tag', '?'), 32))} ({t.get('count', 0)})" for t in live_tags[:15] if isinstance(t, dict))
+                mech_preview.append(f"- **Live CollectionService tags ({len(live_tags)})**: {tg_s}")
+            mech_preview.append("")
+    if mech["tags"]:
+        mech_preview.append("## Top CollectionService Tags (Static)\n")
+        for tag, uses in sorted(mech["tags"].items(), key=lambda kv: (-len(kv[1]), kv[0]))[:12]:
+            mech_preview.append(f"- `{md(_clean_inline(tag, 50))}` — {len(uses)} reference(s)")
+        mech_preview.append("")
+    if mech["attributes"]:
+        mech_preview.append("## Top Instance Attributes (Static)\n")
+        for attr, uses in sorted(mech["attributes"].items(), key=lambda kv: (-len(kv[1]), kv[0]))[:12]:
+            mech_preview.append(f"- `{md(_clean_inline(attr, 50))}` — {len(uses)} reference(s)")
+        mech_preview.append("")
+    if mech["keybinds"]:
+        mech_preview.append("## Top Controls & Keybinds\n")
+        for key, uses in sorted(mech["keybinds"].items(), key=lambda kv: (-len(kv[1]), kv[0]))[:12]:
+            mech_preview.append(f"- `{md(_clean_inline(key, 50))}` — {len(uses)} reference(s)")
+        mech_preview.append("")
+    if mech["dataTables"]:
+        mech_preview.append("## Largest Data / Config Modules\n")
+        for tbl in mech["dataTables"][:10]:
+            keys_s = ", ".join(_clean_inline(k, 20) for k in tbl["sampleKeys"][:6])
+            mech_preview.append(f"- [{md(shorten(tbl['logicalPath'], 80))}]({quote(tbl['readableFile'])}) — {tbl['entries']} entries" + (f" (`{md(keys_s)}`)" if keys_s else ""))
+    write_file(directory, "MECHANICS.md", bounded_preview(mech_doc, mech_preview))
+
+    # --- AI-Agent Suite: GAME-BRAIN.md (llms.txt-style Executive Onboarding) ---
+    place_id = export.manifest.get("placeId") if isinstance(export.manifest, dict) else None
+    place_line = f"PlaceId `{place_id}` · " if isinstance(place_id, int) and place_id > 0 else ""
+    module_count = sum(n.cls == "ModuleScript" for n in export.scripts)
+    local_count = sum(n.cls == "LocalScript" for n in export.scripts)
+    server_count = sum(n.cls == "Script" for n in export.scripts)
+    brain = (
+        "# Game Brain — AI Architecture Overview\n\n"
+        f"{place_line}{len(export.scripts)} scripts ({module_count} ModuleScript, {local_count} LocalScript, {server_count} Script) · "
+        f"{len(graph['remotes'])} remotes/bindables.\n\n"
+        f"- **Static link coverage**: requires **{rate(graph['stats']['require'])}**, remotes **{rate(graph['stats']['remote'])}**.\n"
+        f"- **Parse health**: {graph['stats']['fullyParsedFiles']} fully parsed, {graph['stats']['partialOrUnsupportedFiles']} partial/unsupported, {graph['stats']['missingSources']} missing source.\n"
+    )
+    if isinstance(tovek_meta, dict) and tovek_meta.get("uniqueBytecodes", 0) > 0:
+        t_rec = tovek_meta.get("recoveredStrict", 0) + tovek_meta.get("recoveredDispatcher", 0) + tovek_meta.get("recoveredFallback", 0)
+        brain += (
+            f"- **Offline decompiler**: {md(str(tovek_meta.get('toolVersion') or tovek_meta.get('mode') or 'Tovek'))} "
+            f"recovered {t_rec}/{tovek_meta.get('uniqueBytecodes', 0)} unique bytecodes (failed {tovek_meta.get('failed', 0)}).\n"
+        )
+    brain += (
+        "\n## Start Here (Recommended Agent Reading Order)\n\n"
+        "1. [GAME-BRAIN.md](GAME-BRAIN.md) — Core hub modules, subsystem map, top remotes, and data tables (this file).\n"
+        "2. [PROTOCOL.md](PROTOCOL.md) — Client/server remote contracts, literal command strings, payload shapes, and handler signatures.\n"
+        "3. [MECHANICS.md](MECHANICS.md) — CollectionService tags, runtime attributes, controls/keybinds, RunService loops, and config tables.\n"
+        "4. [REMOTES.md](REMOTES.md) · [INDEX.md](INDEX.md) · [CHANGES.md](CHANGES.md) · [UNRESOLVED.md](UNRESOLVED.md).\n\n"
+    )
+    brain_lines = []
+    # Subsystem Mermaid Flowchart (top 14 edges by traffic)
+    sub_edges = collections.Counter()
+    for e in graph["edges"]:
+        src_n = export.nodes.get(e["source"])
+        tgt_n = export.nodes.get(e["target"])
+        if src_n is None or tgt_n is None:
+            continue
+        s_sub = _subsystem_name(src_n)
+        t_sub = _subsystem_name(tgt_n)
+        if s_sub != t_sub:
+            sub_edges[(s_sub, t_sub, e["kind"])] += 1
+    if sub_edges:
+        top_sub = sorted(sub_edges.items(), key=lambda kv: (-kv[1], kv[0]))[:14]
+        sub_names = sorted({k[0] for k, _ in top_sub} | {k[1] for k, _ in top_sub})
+        sub_ids = {name: f"S{idx}" for idx, name in enumerate(sub_names)}
+        brain_lines.append("## Subsystem Dependency Map\n")
+        brain_lines.append("```mermaid")
+        brain_lines.append("flowchart LR")
+        for name, sid in sub_ids.items():
+            safe_lbl = _clean_inline(name, 40).replace('"', "'").replace("[", "(").replace("]", ")")
+            brain_lines.append(f'    {sid}["{safe_lbl}"]')
+        for (s_sub, t_sub, kind), cnt in top_sub:
+            arrow = f"-->|{cnt} req|" if kind == "require" else f"-.->|{cnt} rem|"
+            brain_lines.append(f"    {sub_ids[s_sub]} {arrow} {sub_ids[t_sub]}")
+        brain_lines.append("```\n")
+    if graph["hubs"]:
+        brain_lines.append("## Core Hub Modules (Ranked by PageRank & Fan-In)\n")
+        for hub in graph["hubs"][:15]:
+            exps = ", ".join(_clean_inline(fn, 24) for fn in hub["exports"][:5])
+            more_e = f" +{hub['exportCount'] - 5}" if hub["exportCount"] > 5 else ""
+            exp_txt = f" — exports: `{md(exps)}{more_e}`" if exps else ""
+            brain_lines.append(
+                f"- [{md(shorten(hub['logicalPath'], 85))}]({quote(hub['readableFile'])}) "
+                f"(used by **{hub['requiredByCount']}**, req {hub['requiresCount']}){exp_txt}"
+            )
+        brain_lines.append("")
+    if graph["protocol"]:
+        brain_lines.append("## Top Active Remotes\n")
+        for pitem in graph["protocol"][:10]:
+            cmd_txt = ""
+            if pitem["commands"]:
+                cmds = ", ".join(_clean_inline(c, 22) for c in pitem["commands"][:4])
+                cmd_txt = f" — cmds: `{md(cmds)}`"
+            brain_lines.append(
+                f"- **{md(shorten(pitem['logicalPath'], 85))}** ({md(pitem['className'])}, "
+                f"{len(pitem['sends'])} send / {len(pitem['listeners'])} listen){cmd_txt}"
+            )
+        brain_lines.append("")
+    if mech["dataTables"]:
+        brain_lines.append("## Key Data / Config Modules\n")
+        for tbl in mech["dataTables"][:8]:
+            keys_s = ", ".join(_clean_inline(k, 20) for k in tbl["sampleKeys"][:5])
+            brain_lines.append(
+                f"- [{md(shorten(tbl['logicalPath'], 85))}]({quote(tbl['readableFile'])}) "
+                f"({tbl['entries']} entries" + (f": `{md(keys_s)}`" if keys_s else "") + ")"
+            )
+        brain_lines.append("")
+    if live_ctx and isinstance(live_ctx.get("services"), dict):
+        svc_lines = []
+        for sname in ("ReplicatedStorage", "Workspace", "StarterGui"):
+            sinfo = live_ctx["services"].get(sname)
+            if isinstance(sinfo, dict) and sinfo.get("childCount", 0) > 0:
+                tops = [c.get("name", "") for c in (sinfo.get("topChildren") or [])[:8] if isinstance(c, dict) and c.get("name")]
+                svc_lines.append(f"- **{sname}** ({sinfo.get('childCount', 0)} children): `{md(_clean_inline(', '.join(tops), 100))}`")
+        if svc_lines:
+            brain_lines.append("## Live World & Service Layout\n")
+            brain_lines.extend(svc_lines)
+            brain_lines.append("")
+    write_file(directory, "GAME-BRAIN.md", bounded_preview(brain, brain_lines))
+
     def brief(values):
         text = json.dumps(values, ensure_ascii=False, separators=(",", ":"))
         return f"{len(values)}; " + (text if len(text) <= 300 else text[:297] + "...")
@@ -1484,7 +2266,7 @@ def render(directory, export, graph, hashes):
         write_file(directory, node.readable, body)
     write_file(directory, "graph.json", json_bytes(graph))
     write_file(directory, "hashes.json", json_bytes(hashes))
-    for name in ("INDEX.md", "REMOTES.md", "CHANGES.md"):
+    for name in ("INDEX.md", "REMOTES.md", "CHANGES.md", "GAME-BRAIN.md", "PROTOCOL.md", "MECHANICS.md"):
         if (directory / name).stat().st_size > PAGE_BYTES:
             raise RefError(f"Summary {name} exceeds the 10000-byte document budget")
     actual = sum(1 for path in (directory / "readable").rglob("*.luau") if path.is_file()) if export.scripts else 0

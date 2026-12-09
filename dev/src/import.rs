@@ -1,8 +1,9 @@
 //! Direct readers for portable AHL bundles and Roblox place/model files.
 mod binary;
-mod xml;
 mod snapshot;
+mod xml;
 use crate::control::CancelToken;
+use crate::tovek::{self, BytecodeJob, ResolveOptions};
 use crate::{Node, Result, is_script};
 use rbx_dom_weak::{WeakDom, types::Variant};
 use serde::Deserialize;
@@ -10,7 +11,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     io::{BufRead, BufReader},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 #[derive(Default, Clone, Debug)]
@@ -18,6 +19,7 @@ pub struct Summary {
     pub classes: BTreeMap<String, usize>,
     pub nodes: usize,
     pub missing_sources: usize,
+    pub recoverable_bytecode: usize,
 }
 impl Summary {
     pub fn text(&self) -> String {
@@ -29,8 +31,13 @@ impl Summary {
             .iter()
             .map(|c| self.classes.get(*c).copied().unwrap_or(0))
             .sum();
+        let bytecode_note = if self.recoverable_bytecode > 0 {
+            format!(" ({} bytecode ready for Tovek)", self.recoverable_bytecode)
+        } else {
+            String::new()
+        };
         format!(
-            "{} nodes, {scripts} scripts, {remotes} remotes, {} scripts without source{}",
+            "{} nodes, {scripts} scripts, {remotes} remotes, {} scripts without source{bytecode_note}{}",
             self.nodes,
             self.missing_sources,
             if self
@@ -53,11 +60,25 @@ struct AhlNode {
     source_id: Option<String>,
     #[serde(default)]
     properties: BTreeMap<String, Value>,
+    #[serde(default)]
+    bytecode_file: Option<String>,
+    #[serde(default)]
+    bytecode_hash: Option<String>,
+    #[serde(default)]
+    bytecode_roblox_encoded: Option<bool>,
+}
+#[derive(Clone, Debug)]
+pub struct BytecodeRef {
+    pub cache_key: String,
+    pub path: PathBuf,
+    pub roblox_encoded: bool,
 }
 #[derive(Deserialize)]
 struct Ahl {
     #[serde(rename = "placeId", default)]
     place_id: u64,
+    #[serde(rename = "gameContext", default)]
+    game_context: Value,
     format: String,
     #[serde(rename = "formatVersion")]
     version: u64,
@@ -78,7 +99,11 @@ pub struct Import {
     pub summary: Summary,
     sources: HashMap<String, std::sync::Arc<[u8]>>,
     properties: HashMap<String, BTreeMap<String, Value>>,
+    bytecode_refs: HashMap<String, BytecodeRef>,
+    export_root: Option<PathBuf>,
     cleanup: Value,
+    place_id: u64,
+    game_context: Value,
 }
 pub fn supported(path: &Path) -> bool {
     path.extension().and_then(|s| s.to_str()).is_some_and(|s| {
@@ -141,25 +166,55 @@ fn read_ahl(path: &Path, cancel: &CancelToken) -> Result<Import> {
             return Err("Duplicate or empty AHL source ID".into());
         }
     }
+    let export_root = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .and_then(|p| p.canonicalize().ok());
     let mut result = Import {
         nodes: Vec::new(),
         summary: Summary::default(),
         sources: HashMap::new(),
         properties: HashMap::new(),
+        bytecode_refs: HashMap::new(),
+        export_root: export_root.clone(),
         cleanup: Value::Null,
+        place_id: file.place_id,
+        game_context: file.game_context,
     };
     for item in file.nodes {
         cancel.check()?;
         if item.node.source_file.is_some() {
             return Err("AHL sources must be embedded; external sourceFile is not allowed".into());
         }
-        if let Some(id) = item.source_id {
+        let has_source = if let Some(id) = item.source_id {
             if !is_script(&item.node.class_name) {
                 return Err("Source on a non-script AHL node".into());
             }
             result.sources.insert(
                 item.node.id.clone(),
                 by_source.get(&id).ok_or("Missing AHL source ID")?.clone(),
+            );
+            true
+        } else {
+            false
+        };
+        if !has_source
+            && is_script(&item.node.class_name)
+            && let Some(relative) = item.bytecode_file
+            && let Some(root) = export_root.as_deref()
+            && let Some(bc_path) = resolve_bytecode_under_root(root, &relative)?
+        {
+            let cache_key = item
+                .bytecode_hash
+                .filter(|h| !h.trim().is_empty())
+                .unwrap_or_else(|| item.node.id.clone());
+            result.bytecode_refs.insert(
+                item.node.id.clone(),
+                BytecodeRef {
+                    cache_key,
+                    path: bc_path,
+                    roblox_encoded: item.bytecode_roblox_encoded.unwrap_or(true),
+                },
             );
         }
         validate_properties(&item.node.class_name, &item.properties)?;
@@ -170,9 +225,42 @@ fn read_ahl(path: &Path, cancel: &CancelToken) -> Result<Import> {
     }
     crate::validate_nodes_with_cancel(&result.nodes, cancel)?;
     if file.place_id == 1537690962 {
-        result.cleanup = snapshot::clean_bss(&mut result.nodes, &mut result.sources, &mut result.properties, cancel)?;
+        result.cleanup = snapshot::clean_bss(
+            &mut result.nodes,
+            &mut result.sources,
+            &mut result.properties,
+            cancel,
+        )?;
     }
     finish(result, cancel)
+}
+fn resolve_bytecode_under_root(root: &Path, relative: &str) -> Result<Option<PathBuf>> {
+    let rel_path = Path::new(relative);
+    if rel_path.is_absolute()
+        || rel_path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return Err("AHL bytecodeFile escapes export directory".into());
+    }
+    let joined = root.join(relative.replace('/', std::path::MAIN_SEPARATOR_STR));
+    if !joined.exists() {
+        return Ok(None);
+    }
+    let canon = joined.canonicalize()?;
+    if !canon.starts_with(root) {
+        return Err("AHL bytecodeFile escapes export directory".into());
+    }
+    if canon.is_file() {
+        Ok(Some(canon))
+    } else {
+        Ok(None)
+    }
 }
 pub(crate) fn validate_properties(class: &str, props: &BTreeMap<String, Value>) -> Result<()> {
     for (name, value) in props {
@@ -198,7 +286,11 @@ fn from_dom(dom: WeakDom, cancel: &CancelToken) -> Result<Import> {
         summary: Summary::default(),
         sources: HashMap::new(),
         properties: HashMap::new(),
+        bytecode_refs: HashMap::new(),
+        export_root: None,
         cleanup: Value::Null,
+        place_id: 0,
+        game_context: Value::Null,
     };
     let mut stack: Vec<_> = dom
         .root()
@@ -295,6 +387,9 @@ fn from_dom(dom: WeakDom, cancel: &CancelToken) -> Result<Import> {
 fn finish(mut result: Import, cancel: &CancelToken) -> Result<Import> {
     crate::validate_nodes_with_cancel(&result.nodes, cancel)?;
     result.summary.nodes = result.nodes.len();
+    result.summary.missing_sources = 0;
+    result.summary.recoverable_bytecode = 0;
+    result.summary.classes.clear();
     for n in &result.nodes {
         cancel.check()?;
         *result
@@ -304,6 +399,9 @@ fn finish(mut result: Import, cancel: &CancelToken) -> Result<Import> {
             .or_default() += 1;
         if is_script(&n.class_name) && !result.sources.contains_key(&n.id) {
             result.summary.missing_sources += 1;
+            if result.bytecode_refs.contains_key(&n.id) {
+                result.summary.recoverable_bytecode += 1;
+            }
         }
     }
     Ok(result)
@@ -330,20 +428,111 @@ pub fn convert_with_cancel(
     cancel: &CancelToken,
     mut progress: impl FnMut(&'static str),
 ) -> Result<String> {
+    let mut forward = |msg: &str| match msg {
+        "Reading and validating the input file" => {
+            progress("Reading and validating the input file")
+        }
+        "Writing script and remote workspace" => progress("Writing script and remote workspace"),
+        _ => progress("Running offline Tovek decompiler"),
+    };
+    convert_with_options(
+        path,
+        output,
+        name,
+        cancel,
+        &ResolveOptions::default(),
+        Some(&mut forward),
+    )
+}
+
+pub fn convert_with_options(
+    path: &Path,
+    output: &Path,
+    name: &str,
+    cancel: &CancelToken,
+    tovek_options: &ResolveOptions,
+    mut progress: Option<&mut dyn FnMut(&str)>,
+) -> Result<String> {
     cancel.check()?;
-    progress("Reading and validating the input file");
-    let imported = read_with_cancel(path, cancel)?;
-    progress("Writing script and remote workspace");
+    if let Some(cb) = progress.as_deref_mut() {
+        cb("Reading and validating the input file");
+    }
+    let mut imported = read_with_cancel(path, cancel)?;
+    let mut tovek_meta = Value::Null;
+    let mut recovered_nodes = 0usize;
+
+    if !imported.bytecode_refs.is_empty() && tovek_options.enabled {
+        let jobs: Vec<BytecodeJob> = imported
+            .bytecode_refs
+            .values()
+            .map(|r| BytecodeJob {
+                cache_key: r.cache_key.clone(),
+                bytecode_path: r.path.clone(),
+                roblox_encoded: r.roblox_encoded,
+            })
+            .collect();
+        let resolved = tovek::resolve_sources(
+            &jobs,
+            imported.export_root.as_deref(),
+            tovek_options,
+            cancel,
+            progress
+                .as_mut()
+                .map(|cb| &mut **cb as &mut dyn FnMut(&str)),
+        )?;
+        for node in &mut imported.nodes {
+            cancel.check()?;
+            if imported.sources.contains_key(&node.id) {
+                continue;
+            }
+            if let Some(bc_ref) = imported.bytecode_refs.get(&node.id) {
+                if let Some(src) = resolved.sources.get(&bc_ref.cache_key) {
+                    imported.sources.insert(node.id.clone(), src.bytes.clone());
+                    node.status = Some(src.decompiler.clone());
+                    node.error = None;
+                    recovered_nodes += 1;
+                } else if let Some(err) = resolved.errors.get(&bc_ref.cache_key) {
+                    let prev = node.error.as_deref().unwrap_or("");
+                    node.error = Some(if prev.is_empty() {
+                        format!("Offline decompile: {err}")
+                    } else {
+                        format!("{prev} | offline decompile: {err}")
+                    });
+                }
+            }
+        }
+        tovek_meta = tovek::summary_json(&resolved.summary);
+        imported = finish(imported, cancel)?;
+    }
+
+    if let Some(cb) = progress {
+        cb("Writing script and remote workspace");
+    }
     crate::write_hierarchy_with_cancel(
         &imported.nodes,
         &imported.sources,
         &imported.properties,
         output,
         name,
-        json!({"inputFormat":path.extension().unwrap_or_default().to_string_lossy(), "snapshotCleanup": imported.cleanup, "note":"Script/remote workspace. Snapshot cleanup, when applied, is recorded in snapshotCleanup. Other scene data and properties are not converted."}),
+        json!({
+            "inputFormat": path.extension().unwrap_or_default().to_string_lossy(),
+            "placeId": imported.place_id,
+            "gameContext": imported.game_context,
+            "snapshotCleanup": imported.cleanup,
+            "tovek": tovek_meta,
+            "tovekFilled": recovered_nodes,
+            "note": "Script/remote workspace. Snapshot cleanup and offline Tovek recovery, when applied, are recorded in snapshotCleanup and tovek. Other scene data and properties are not converted."
+        }),
         cancel,
     )?;
-    Ok(format!("Created workspace: {}", imported.summary.text()))
+    if recovered_nodes > 0 {
+        Ok(format!(
+            "Created workspace (Tovek recovered {recovered_nodes} scripts): {}",
+            imported.summary.text()
+        ))
+    } else {
+        Ok(format!("Created workspace: {}", imported.summary.text()))
+    }
 }
 #[cfg(test)]
 mod tests {

@@ -32,8 +32,8 @@ def worker(args):
         native.send(native.press(ord(ch.upper()), ord(ch)))
     def buttons(rows):
         row = next(i for i,text in enumerate(rows) if 'SOURCE' in text and 'DESTINATION' in text)
-        left = rows[row].find('[Ổ]')
-        right = rows[row].find('[Ổ]', left+1)
+        left = rows[row].find('[D]')
+        right = rows[row].find('[D]', left+1)
         assert left >= 0 and right > left, 'both columns need a visible drive button'
         return [(left+1,row),(right+1,row)]
     def root_in_column(rows, column, letter):
@@ -48,7 +48,7 @@ def worker(args):
             native.send(native.click(*buttons(rows)[column]))
         else:
             press(key)
-        title = 'Ổ ĐĨA · NGUỒN' if column == 0 else 'Ổ ĐĨA · NƠI LƯU'
+        title = 'DRIVES · SOURCE' if column == 0 else 'DRIVES · OUTPUT'
         wait(lambda rows: any(title in row for row in rows), 'wrong picker column')
         press(letter.lower())
         native.send(native.press(0x0D))
@@ -77,7 +77,7 @@ def worker(args):
         # An unrelated file is visible, but selecting it never starts a program.
         exe_row = next(i for i,row in enumerate(rows) if 'Potassium.exe' in row)
         native.send(native.click(source_x,exe_row))
-        wait(lambda rows: any('hiển thị' in row for row in rows), 'unsupported file not explained')
+        wait(lambda rows: any('browsing only' in row for row in rows), 'unsupported file not explained')
         report['checks']['unrelated_executable_not_opened_as_input'] = True
         rows = choose(1,'D')
         assert any(str(folder) in row for row in rows[:6])

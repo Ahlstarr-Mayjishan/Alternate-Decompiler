@@ -44,7 +44,7 @@ def worker(args):
             assert not (fixture/'potassium-rojo-tui.json').exists()
             key('c')
             rows=wait(lambda rows:any('Confirm Potassium' in row for row in rows),'C should work without choosing a folder')
-            assert any('Tự tạo' in row for row in rows)
+            assert any('Auto-creates' in row for row in rows)
             assert any('My Game-rojo' in row for row in rows)
             # Cancel once; no output folder or implicit preference is left behind.
             native.send(native.press(0x1B))

@@ -57,7 +57,7 @@ def worker(args):
         dest_x = header.index('DESTINATION') + 2
         native.send([native.move(dest_x, 6)])
         key(0x44, 'd')
-        rows = observe(lambda rows, _: any('Ổ ĐĨA · NƠI LƯU' in row for row in rows),
+        rows = observe(lambda rows, _: any('DRIVES · OUTPUT' in row for row in rows),
                        'D did not open a drive picker for the active destination')
         report['screens']['picker'] = rows
         mask = native.k.GetLogicalDrives()
@@ -93,9 +93,9 @@ def worker(args):
         assert 24 <= len(small_rows[0]) < 104 and len(small_rows) >= 10
         report['checks']['actual_small_terminal'] = [len(small_rows[0]), len(small_rows)]
         key(0x44, 'd')
-        observe(lambda rows, _: any('Ổ ĐĨA' in row for row in rows), 'no picker after resize')
+        observe(lambda rows, _: any('DRIVES' in row for row in rows), 'no picker after resize')
         native.send(native.press(0x1B))
-        observe(lambda rows, _: not any('Ổ ĐĨA · NƠI LƯU' in row for row in rows), 'Esc did not close picker')
+        observe(lambda rows, _: not any('DRIVES · OUTPUT' in row for row in rows), 'Esc did not close picker')
         assert app.poll() is None
         report['checks']['small_terminal_picker_and_escape'] = True
         key(0x51, 'q')

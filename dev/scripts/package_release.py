@@ -8,6 +8,7 @@ import zipfile
 from pathlib import Path
 
 ROOT_FILES = ["Cargo.toml", "Cargo.lock", "Potassium Decompiler.luau", "README.md", "SCHEMA.md",
+              "NATIVE-EXPORTER.md", "potassium-rojo-tui.example.json",
               "REFERENCE-ANALYSIS.md", "START-HERE.txt", "THIRD-PARTY-NOTICES.txt",
               "TEST-RESULTS.txt", "UX-AUDIT.md", "Enable AHL files.ps1", "Enable AHL files.cmd"]
 DIRECTORIES = ["src", "tests", "scripts", "licenses", "vendor"]

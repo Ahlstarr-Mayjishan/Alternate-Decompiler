@@ -87,6 +87,9 @@ impl Outcome {
     pub fn details(&self, output: &Path) -> Vec<String> {
         match self {
             Self::Ready(stats) => vec![
+                format!("AI Game Brain: {}", output.join("_ref/GAME-BRAIN.md").display()),
+                format!("Remote Protocol: {}", output.join("_ref/PROTOCOL.md").display()),
+                format!("Mechanics Index: {}", output.join("_ref/MECHANICS.md").display()),
                 format!("Source map: {}", output.join("_ref/INDEX.md").display()),
                 format!("Changes: {}", output.join("_ref/CHANGES.md").display()),
                 format!("Linked require: {}/{} ({})", stats.require.resolved, stats.require.total, stats.require.display()),

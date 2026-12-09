@@ -42,6 +42,10 @@ pub(super) fn read(path: &Path, cancel: &CancelToken) -> Result<Import> {
         summary: Summary::default(),
         sources: HashMap::new(),
         properties: HashMap::new(),
+        bytecode_refs: HashMap::new(),
+        export_root: None,
+        place_id: 0,
+        game_context: Value::Null,
     };
     loop {
         cancel.check()?;

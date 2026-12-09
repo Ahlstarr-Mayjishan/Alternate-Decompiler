@@ -1,0 +1,9 @@
+{
+  "tovekPath": "",
+  "tovekArgs": ["-e"],
+  "tovekAutoUpdate": true,
+  "tovekStyle": "default",
+  "tovekAssumeStandardLibraries": false,
+  "tovekCacheDir": "",
+  "fallbackDecompilers": []
+}

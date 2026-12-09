@@ -80,8 +80,28 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     if all.first().is_some_and(|a| a == "--help") {
         println!(
-            "manifest_to_rojo <manifest.json> <new-or-empty-output-dir> [project-name]\nmanifest_to_rojo --inspect <manifest.json>"
+            "manifest_to_rojo [--no-tovek] [--no-tovek-update] <input> <new-or-empty-output-dir> [project-name]\n\
+             manifest_to_rojo --inspect <input>\n\
+             manifest_to_rojo --update-tovek [--check]"
         );
+        return Ok(());
+    }
+    if all.first().is_some_and(|a| a == "--update-tovek") {
+        let check_only = all.iter().any(|a| a == "--check");
+        let app_dir = env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let outcome = rbxl_script_extractor::tovek::update_tovek(
+            app_dir.as_deref(),
+            None,
+            check_only,
+            !check_only,
+            &cancel,
+        )?;
+        println!("{}", outcome.message);
+        if outcome.status == "error" {
+            return Err(outcome.message.into());
+        }
         return Ok(());
     }
     if all.first().is_some_and(|a| a == "--inspect") {
@@ -94,7 +114,19 @@ fn main() -> Result<(), Box<dyn Error>> {
         );
         return Ok(());
     }
-    let mut args = all.into_iter();
+    let mut tovek_enabled = true;
+    let mut tovek_auto_update = true;
+    let mut positional = Vec::new();
+    for arg in all {
+        if arg == "--no-tovek" {
+            tovek_enabled = false;
+        } else if arg == "--no-tovek-update" {
+            tovek_auto_update = false;
+        } else {
+            positional.push(arg);
+        }
+    }
+    let mut args = positional.into_iter();
     let manifest_path = PathBuf::from(
         args.next()
             .ok_or("usage: manifest_to_rojo <manifest.json> <output-project-dir> [project-name]")?,
@@ -112,13 +144,31 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("too many arguments".into());
     }
 
-    if rbxl_script_extractor::import::supported(&manifest_path) {
-        return rbxl_script_extractor::convert_with_cancel(
-            &manifest_path,
-            &output_root,
-            &project_name,
-            &cancel,
+    let app_dir = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let tovek_opts = rbxl_script_extractor::tovek::ResolveOptions {
+        enabled: tovek_enabled,
+        allow_auto_update: tovek_auto_update,
+        application_dir: app_dir,
+    };
+
+    if rbxl_script_extractor::native_export::is_native_export(&manifest_path)
+        || (manifest_path.is_dir() && manifest_path.join("export.ahl").is_file())
+        || rbxl_script_extractor::import::supported(&manifest_path)
+    {
+        println!(
+            "{}",
+            rbxl_script_extractor::convert_result_with_options(
+                &manifest_path,
+                &output_root,
+                &project_name,
+                &cancel,
+                &tovek_opts,
+                None,
+            )?
         );
+        return Ok(());
     }
     let value = rbxl_script_extractor::read_json_with_cancel(&manifest_path, &cancel)?;
     if value

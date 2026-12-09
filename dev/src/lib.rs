@@ -4,6 +4,7 @@ pub mod import;
 pub mod native_export;
 #[cfg(windows)]
 pub mod process;
+pub mod tovek;
 use control::CancelToken;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -260,12 +261,17 @@ pub fn inspect_with_cancel(path: &Path, cancel: &CancelToken) -> Result<String> 
     if native_export::is_native_export(path) {
         return native_export::inspect(path, cancel);
     }
+    if path.is_dir() && path.join("export.ahl").is_file() {
+        return Ok(import::read_with_cancel(&path.join("export.ahl"), cancel)?
+            .summary
+            .text());
+    }
     if import::supported(path) {
         return Ok(import::read_with_cancel(path, cancel)?.summary.text());
     }
     if path.is_dir() {
         return Err(
-            "Not a Potassium native export folder (need manifest.partial.jsonl or native manifest.json)"
+            "Not a supported export folder (expected export.ahl, manifest.partial.jsonl, or native manifest.json)"
                 .into(),
         );
     }
@@ -346,7 +352,7 @@ pub fn convert_result_with_cancel(
 }
 
 /// Same as [`convert_result_with_cancel`], with an optional application directory
-/// used to locate Tovek config / supervised logs for native exports.
+/// used to locate Tovek config / supervised logs.
 pub fn convert_result_with_cancel_and_app(
     path: &Path,
     output: &Path,
@@ -354,12 +360,45 @@ pub fn convert_result_with_cancel_and_app(
     cancel: &CancelToken,
     application: Option<&Path>,
 ) -> Result<String> {
+    let options = tovek::ResolveOptions {
+        enabled: true,
+        allow_auto_update: true,
+        application_dir: application.map(Path::to_path_buf),
+    };
+    convert_result_with_options(path, output, name, cancel, &options, None)
+}
+
+pub fn convert_result_with_options(
+    path: &Path,
+    output: &Path,
+    name: &str,
+    cancel: &CancelToken,
+    tovek_options: &tovek::ResolveOptions,
+    progress: Option<&mut dyn FnMut(&str)>,
+) -> Result<String> {
     cancel.check()?;
     if native_export::is_native_export(path) {
-        return native_export::convert(path, output, name, cancel, application);
+        return native_export::convert_with_options(
+            path,
+            output,
+            name,
+            cancel,
+            tovek_options,
+            progress,
+        );
+    }
+    if path.is_dir() && path.join("export.ahl").is_file() {
+        return import::convert_with_options(
+            &path.join("export.ahl"),
+            output,
+            name,
+            cancel,
+            tovek_options,
+            progress,
+        );
     }
     if import::supported(path) {
-        return import::convert_with_cancel(path, output, name, cancel, |_| {});
+        return import::convert_with_options(path, output, name, cancel, tovek_options, progress);
     }
     let report = read_with_cancel(path, cancel)?;
     let root = path

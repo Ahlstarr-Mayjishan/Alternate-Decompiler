@@ -1,48 +1,22 @@
-# Potassium / AHL Export Tools 0.4.5
+# Potassium / AHL Export Tools 0.5.0
 
-The release gate includes Studio/Terminal and actual-input checks.
-Consult current-release.json for the locally active release.
+The release gate includes Rust, Luau, Python, Windows Terminal, mouse soak, live executor + Tovek, and Roblox Studio edit-context checks.
+Consult `current-release.json` for the locally active release.
 
-### Bản đồ source cho agent
+### What's New in 0.5.0
 
-Trong build **`0.4.5-background-ref.1`**, bước tạo `_ref/` chạy nền tự động sau
-khi convert schema 2: tên đọc được, require/remote/exports, liên kết ngược,
-unresolved, hash và so sánh snapshot/watchlist. Mã phân tích được nhúng trong exe;
-không cần chạy `.py` hoặc chọn thêm thao tác. Giao diện giữ loading tới khi xong;
-I xem đường dẫn kết quả và tỉ lệ nối, L xem log, Esc hủy phần đang chạy.
-Nếu phân tích lỗi/bị hủy, workspace đã convert được giữ và trạng thái nói rõ.
-Python 3.11+ có sẵn được tìm và chạy ẩn; thiếu runtime được báo trong chi tiết.
-`scripts/potassium_ref.py` còn dùng để kiểm thử/chạy riêng khi cần.
-Xem [hướng dẫn](scripts/REFERENCE-TOOL.md). Bản cài 0.4.5 cũ cần dùng đúng build mới.
+- **Unified Hybrid/Bytecode Exporter (`Potassium Decompiler.luau`)**: merges AHL schema 2 (exact Instance IDs, `Disabled`/`RunContext`, Studio archives, missing-source diagnostics) with optional `bytecode/<hash>.bin` dumping and 3 decompile modes (`Auto` with smart auto-degrade after 12 consecutive native failures, `Bytecode-Only` for instant ~2s dumps, and `Native`). Export folders now emit English `HOW-TO-CONVERT.md`.
+- **Fast Offline Tovek Pipeline & External Cache (`src/tovek.rs`)**: runs `luau-lifter.exe decompile-folder` in parallel across all CPU cores with an external executable-keyed cache (`%LOCALAPPDATA%\PotassiumRojoTUI\tovek-cache`), Pass 2 `--allow-certified-dispatcher` retry for strict refusals, and Pass 3 `fallbackDecompilers` chain (e.g. LunaUX, PumbaaDev). Input folders are never modified.
+- **Verified Tovek Auto-Update**: checks `Kiet1308/Tovek` GitHub releases every 24h (or via `--update-tovek` / `U` in TUI), verifies `SHA256SUMS.txt`, and promotes atomically with rollback. Disable with `"tovekAutoUpdate": false` or `--no-tovek-update`; toggle Tovek with `T` or `--no-tovek`.
+- **Modular English TUI & Background Remote/Require Linking (`_ref/`)**: `potassium_rojo_tui.rs` is split into focused modules under `src/bin/tui/`, standardized to 100% English, and automatically builds `_ref/INDEX.md` and `_ref/REMOTES.md` with two-way `require()` and RemoteEvent/RemoteFunction links plus offline decompiler recovery telemetry.
 
-### Bản build giao diện bổ sung ngày 25/10/2026
+### Background Reference Linking (`_ref/`)
 
-Bản **`builds/0.4.5-background-ref.1/`** kế thừa toàn bộ thay đổi giao diện
-của **`0.4.5-drive-picker.2`** dưới đây và bổ sung bước nối source chạy nền.
-Mỗi cột có nút **[Ổ]** riêng;
-**1** chọn ổ nguồn, **2** chọn ổ đích. Đã sửa trạng thái cột sau Tab. Trình duyệt
-hiện cả file thường và đi qua shortcut thư mục `.lnk` như workspace/scripts/autoexec;
-ký hiệu ↗ chỉ shortcut. Backspace/.. tại gốc shortcut trở về nơi chứa shortcut.
-File không dùng làm input hiện mờ; chọn file chương trình không thực thi nó.
+After schema-2 conversion, the TUI automatically runs the embedded `potassium_ref.py` analyzer in a supervised background task to produce readable copies, `require()` and remote graphs, reverse links, unresolved diagnostics, and snapshot/watchlist diffs. Press `I` for paths and link rates, `L` for logs, `Esc` to cancel safely. If analysis fails or is cancelled, the converted workspace is preserved. Python 3.11+ is discovered automatically and run hidden. See [REFERENCE-TOOL.md](scripts/REFERENCE-TOOL.md).
 
-Nếu chưa chọn nơi xuất, thả một file lên exe rồi nhấn **C** và xác nhận: tạo
-`Tên file-rojo` cạnh file đầu vào, thêm số khi trùng. Không phải chọn thư mục bằng S;
-S vẫn chọn nơi lưu khác. Hủy xác nhận không tạo kết quả. Kéo thả được kiểm thử
-theo cách thả lên `.exe`; chưa có xử lý kéo thả vào cửa sổ terminal đang chạy.
-Các build riêng giữ nguyên bản cài/pointer 0.4.5; mở launcher trong đúng thư mục
-build muốn dùng. Chọn `0.4.5-background-ref.1` để có bước nối chạy nền.
+### Drive Navigation & Automatic Output
 
-`builds/0.4.5-drive-picker.1/` có bộ chọn ổ đĩa C:, D:, USB/ổ đã được Windows
-gán ký tự. Chuyển tới cột nguồn hoặc nơi lưu, nhấn **D**, rồi chọn ổ bằng
-phím mũi tên và Enter hoặc click. Esc đóng bộ chọn; R/D làm mới danh sách ổ.
-Sidebar cũng liệt kê ổ và mở trong cột vừa dùng. Bộ chọn vẫn dùng được khi
-terminal hẹp và không có sidebar.
-
-Trong bản này, **S** chọn thư mục chứa kết quả. **C** tạo thư mục con theo tên
-bản export, thêm số khi trùng tên, bảo toàn file cũ. Hộp xác nhận hiển thị tên
-thư mục kết quả; **I** hiển thị đường dẫn đầy đủ. Đây là bản build riêng dựa
-trên converter 0.4.5, chưa thay pointer/bản cài hiện tại và chưa bao gồm candidate
-hardening binary đang được rà độc lập. Xem README và checksum trong thư mục build.
+Each browser column has a `[D]` drive button; `1` opens source drives, `2` opens destination drives, `D` opens drives for the focused column. The browser lists ordinary files and traverses `.lnk` folder shortcuts (`↗`). Unsupported files remain visible (dimmed) for browsing and never execute or replace the chosen input. When no output folder is saved, pressing `C` and confirming creates `<input>-rojo` beside the input (adding a numeric suffix on collision). Press `S` in the Destination pane to choose another parent folder.
 
 The exporter offers a Roblox UI to choose `.ahl` or a native Roblox place (`.rbxl`/`.rbxlx`). TUI reads AHL
 and Roblox XML/binary files directly; conversion does not require rojo.exe.

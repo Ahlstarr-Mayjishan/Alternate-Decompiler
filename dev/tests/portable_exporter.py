@@ -81,7 +81,7 @@ assert(report.stats.decompileFailed==0 and report.stats.invalidSource==0 and #re
 cases['default_folder']=(
  'env.__AHL_EXPORT_OPTIONS.OutputRoot=nil',
  '''assert(report.outputFile=="potassium_export_123_testrun/export.ahl")
-assert(report.outputDirectory=="potassium_export_123_testrun" and report.guideFile==report.outputDirectory.."/HUONG-DAN-CHUYEN-DOI.md")
+assert(report.outputDirectory=="potassium_export_123_testrun" and report.guideFile==report.outputDirectory.."/HOW-TO-CONVERT.md")
 assert(files[report.missingSourceReport] and files[report.outputDirectory.."/missing-source/decompile-failed.json"])''')
 cases['default_writefile_only']=(
  'env.__AHL_EXPORT_OPTIONS.OutputRoot=nil;makefolder=nil',
@@ -121,13 +121,28 @@ local saveinstance=function() error("native save blocked") end''',
  'assert(report.outputFormat=="ahl" and report.outputFile=="potassium_export_123_testrun/export.ahl" and report.fallbackReason:find("native save blocked",1,true) and files[report.missingSourceReport])')
 cases['guide_write_failure']=(
  '''env.__AHL_EXPORT_OPTIONS.OutputRoot=nil;local originalWrite=writefile
-writefile=function(path,value) if path:find("HUONG-DAN-CHUYEN-DOI.md",1,true) then error("guide write blocked") end;originalWrite(path,value) end''',
+writefile=function(path,value) if path:find("HOW-TO-CONVERT.md",1,true) then error("guide write blocked") end;originalWrite(path,value) end''',
  'assert(files[report.outputFile] and files[report.missingSourceReport] and report.guideFile==nil and report.guideWarning:find("guide write blocked",1,true))')
+cases['auto_degrade_to_bytecode']=(
+ '''env.__AHL_EXPORT_OPTIONS.OutputRoot=nil;env.__AHL_EXPORT_OPTIONS.DegradeAfterFailures=3
+local calls=0
+local getscriptbytecode=function(n) return string.char(6,3,0,1)..tostring(n.Name) end
+decompile=function() calls+=1; return "-- Failed to decompile" end''',
+ '''assert(calls==3,"Expected auto-degrade after 3 consecutive failures, got "..tostring(calls))
+assert(report.stats.degradedToBytecode==true and report.stats.bytecodeDumped>0 and report.stats.bytecodeAttached==#scripts)
+local attached=0;for _,n in ipairs(report.nodes) do if n.bytecodeFile then attached+=1;assert(files[report.outputDirectory.."/"..n.bytecodeFile]) end end
+assert(attached==#scripts)''')
+cases['bytecode_only_mode']=(
+ '''env.__AHL_EXPORT_OPTIONS.OutputRoot=nil;env.__AHL_EXPORT_OPTIONS.DecompileMode="bytecode"
+local getscriptbytecode=function(n) return string.char(6,3,0,1)..tostring(n.Name) end
+decompile=function() error("decompile must not run in bytecode-only mode") end''',
+ '''assert(report.stats.decompileMode=="bytecode" and report.stats.bytecodeDumped>0 and report.stats.bytecodeAttached==#scripts)
+assert(files[report.guideFile]:find("Offline Tovek bytecode cache",1,true))''')
 with tempfile.TemporaryDirectory(prefix='ahl-api-') as directory:
  root=Path(directory)
  for name,(setup,assertions) in cases.items():
   head=prefix+'\nenv.__AHL_EXPORT_OPTIONS.OutputFormat="ahl"\n'+setup+'\n'
-  capture='''local captured={};for name,value in pairs(files) do if value:sub(1,8)=="<roblox!" then local hex=value:gsub(".",function(c) return string.format("%02x",string.byte(c)) end);captured[name]={binaryHex=hex} else captured[name]=value end end;print("CAPTURE:"..encode(captured))'''
+  capture='''local captured={};for name,value in pairs(files) do if value:sub(1,8)=="<roblox!" or name:match("%.bin$") then local hex=value:gsub(".",function(c) return string.format("%02x",string.byte(c)) end);captured[name]={binaryHex=hex} else captured[name]=value end end;print("CAPTURE:"..encode(captured))'''
   invariants='''if report.stats then
 assert(report.stats.failed==report.stats.sourceUnavailable+report.stats.decompileFailed+report.stats.invalidSource)
 local unavailable,failed,invalid=0,0,0
@@ -159,12 +174,14 @@ end'''
    target=root/Path(filename).name
    if isinstance(content,dict):target.write_bytes(bytes.fromhex(content['binaryHex']))
    else:target.write_text(content,encoding='utf-8')
+   if target.suffix=='.bin':
+    continue
    if target.suffix=='.json':
     assert isinstance(json.loads(content),list)
     continue
    if target.suffix=='.md':
-    if 'Script không có source xuất được:' in content:
-     assert 'giải biên dịch báo lỗi:' in content and 'stats.failed' in content
+    if 'Scripts without exported source:' in content:
+     assert 'decompile failed:' in content and 'stats.failed' in content
     continue
    check=subprocess.run([str(a.bin_dir/'potassium-rojo-tui.exe'),'--inspect',str(target)],capture_output=True,text=True,encoding='utf-8')
    assert check.returncode==0,(name,check.stdout,check.stderr)

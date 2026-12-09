@@ -1,58 +1,20 @@
-//! Native decompile export folders → hierarchy-v2 workspaces, with optional Tovek fill.
+//! Native decompile export folders (`manifest.partial.jsonl`) -> hierarchy-v2 workspaces,
+//! powered by the unified immutable offline Tovek pipeline.
+
 use crate::control::CancelToken;
+use crate::tovek::{self, BytecodeJob, ResolveOptions};
 use crate::{Node, Result, write_hierarchy_with_cancel};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    env,
     fs::{self, File},
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    process::Command,
     sync::Arc,
-    time::Duration,
 };
 
-const DEFAULT_TOVEK: &str =
-    r"C:\Users\Zlota\OneDrive\Documents\ChatGPT\Reverse Scripting\.tools\tovek-v2.7\tovek.cmd";
-
-// #region agent log
-fn agent_dbg(hypothesis_id: &str, location: &str, message: &str, data: Value) {
-    let payload = json!({
-        "sessionId": "e8e66d",
-        "runId": std::env::var("POTASSIUM_DEBUG_RUN").unwrap_or_else(|_| "pre".to_owned()),
-        "hypothesisId": hypothesis_id,
-        "location": location,
-        "message": message,
-        "data": data,
-        "timestamp": std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0),
-    });
-    let line = payload.to_string();
-    let candidates = [
-        PathBuf::from("debug-e8e66d.log"),
-        PathBuf::from(r"D:\Roblox Site\Scripting\Potassium Rojo TUI\debug-e8e66d.log"),
-    ];
-    for path in candidates {
-        if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(file, "{line}");
-            break;
-        }
-    }
-}
-// #endregion
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TovekConfig {
-    #[serde(default)]
-    pub tovek_path: Option<PathBuf>,
-    #[serde(default)]
-    pub tovek_args: Option<Vec<String>>,
-}
+pub use crate::tovek::{TovekConfig, load_config as load_tovek_config};
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -127,7 +89,6 @@ pub fn resolve_root(path: &Path) -> Option<PathBuf> {
 
 fn looks_like_root(path: &Path) -> bool {
     // Require the jsonl stream or an explicit native format marker.
-    // summary.json + sources alone is too weak (false-positive inspect).
     path.join("manifest.partial.jsonl").is_file()
         || (path.join("manifest.json").is_file() && meta_says_native(&path.join("manifest.json")))
 }
@@ -162,9 +123,12 @@ pub fn inspect(path: &Path, cancel: &CancelToken) -> Result<String> {
         })
         .count();
     let failed = scripts.iter().filter(|s| s.status == "failed").count();
-    let with_bytecode = scripts.iter().filter(|s| s.bytecode_file.is_some()).count();
+    let with_bytecode = scripts
+        .iter()
+        .filter(|s| s.status == "failed" && s.bytecode_file.is_some())
+        .count();
     Ok(format!(
-        "Native export: {} scripts ({} with source, {} failed, {} with bytecode), {} remotes at {}",
+        "Native export: {} scripts ({} with source, {} failed, {} bytecode ready for Tovek), {} remotes at {}",
         scripts.len(),
         with_source,
         failed,
@@ -181,15 +145,93 @@ pub fn convert(
     cancel: &CancelToken,
     application: Option<&Path>,
 ) -> Result<String> {
+    let options = ResolveOptions {
+        enabled: true,
+        allow_auto_update: true,
+        application_dir: application.map(Path::to_path_buf),
+    };
+    convert_with_options(path, output, name, cancel, &options, None)
+}
+
+pub fn convert_with_options(
+    path: &Path,
+    output: &Path,
+    name: &str,
+    cancel: &CancelToken,
+    tovek_options: &ResolveOptions,
+    mut progress: Option<&mut dyn FnMut(&str)>,
+) -> Result<String> {
     let root = resolve_root(path)
         .ok_or("Not a Potassium native export folder")?
         .canonicalize()?;
-    let tovek = load_tovek_config(application, Some(&root));
-    let filled = fill_with_tovek(&root, &tovek, cancel, application)?;
-    let scripts = read_scripts(&root, cancel)?;
+    if let Some(cb) = progress.as_deref_mut() {
+        cb("Reading native export records");
+    }
+    let mut scripts = read_scripts(&root, cancel)?;
     let remotes = read_remotes(&root, cancel)?;
     let place_id = read_place_id(&root);
-    let (nodes, sources, recovery) = build_hierarchy(&root, &scripts, &remotes, cancel)?;
+
+    // Collect offline decompile jobs without touching the input directory.
+    let mut jobs = Vec::new();
+    let mut script_cache_keys: Vec<Option<String>> = Vec::with_capacity(scripts.len());
+    for record in &scripts {
+        cancel.check()?;
+        if record.status == "failed"
+            && let Some(relative) = record.bytecode_file.as_ref()
+        {
+            let bc_path = resolve_under_root(&root, relative)?;
+            let cache_key = record
+                .bytecode_hash
+                .clone()
+                .filter(|h| !h.trim().is_empty())
+                .unwrap_or_else(|| sanitize_component(&record.name));
+            jobs.push(BytecodeJob {
+                cache_key: cache_key.clone(),
+                bytecode_path: bc_path,
+                roblox_encoded: record.bytecode_roblox_encoded.unwrap_or(true),
+            });
+            script_cache_keys.push(Some(cache_key));
+        } else {
+            script_cache_keys.push(None);
+        }
+    }
+
+    let resolved = tovek::resolve_sources(
+        &jobs,
+        Some(&root),
+        tovek_options,
+        cancel,
+        progress
+            .as_mut()
+            .map(|cb| &mut **cb as &mut dyn FnMut(&str)),
+    )?;
+
+    let mut filled = 0usize;
+    let mut tovek_sources: HashMap<usize, Arc<[u8]>> = HashMap::new();
+    for (idx, record) in scripts.iter_mut().enumerate() {
+        if let Some(cache_key) = &script_cache_keys[idx] {
+            if let Some(src) = resolved.sources.get(cache_key) {
+                tovek_sources.insert(idx, src.bytes.clone());
+                record.status = src.decompiler.clone();
+                record.decompiler = Some(src.decompiler.clone());
+                record.error = None;
+                filled += 1;
+            } else if let Some(err) = resolved.errors.get(cache_key) {
+                let prev = record.error.as_deref().unwrap_or("");
+                record.error = Some(if prev.is_empty() {
+                    format!("Offline decompile: {err}")
+                } else {
+                    format!("{prev} | offline decompile: {err}")
+                });
+            }
+        }
+    }
+
+    if let Some(cb) = progress {
+        cb("Writing script and remote workspace");
+    }
+    let (nodes, sources, recovery) =
+        build_hierarchy(&root, &scripts, &tovek_sources, &remotes, cancel)?;
     write_hierarchy_with_cancel(
         &nodes,
         &sources,
@@ -200,14 +242,15 @@ pub fn convert(
             "placeId": place_id,
             "format": "potassium-native-export",
             "formatVersion": 1,
-            "note": "Built from Potassium Native Exporter (jsonl). Missing sources are empty placeholders. Exported script Disabled/RunContext are not present in this path.",
+            "note": "Built from Potassium Native Exporter (jsonl) without modifying input files. Missing sources are empty placeholders. Exported script Disabled/RunContext are not present in this legacy path.",
             "tovekFilled": filled,
+            "tovek": tovek::summary_json(&resolved.summary),
             "sourceRecovery": recovery,
         }),
         cancel,
     )?;
     Ok(format!(
-        "Created hierarchy project from native export: {} nodes, {} sources (tovek filled {filled})",
+        "Created hierarchy project from native export: {} nodes, {} sources (Tovek recovered {filled})",
         nodes.len(),
         sources.len()
     ))
@@ -230,40 +273,14 @@ fn read_scripts(root: &Path, cancel: &CancelToken) -> Result<Vec<ScriptRecord>> 
     let file = cancel.open_input(&path)?;
     let reader = BufReader::new(file);
     let mut out = Vec::new();
-    let mut line_no = 0usize;
     for line in reader.lines() {
         cancel.check()?;
-        line_no += 1;
         let line = line?;
-        let had_bom = line_no == 1 && line.as_bytes().starts_with(&[0xEF, 0xBB, 0xBF]);
         let trimmed = line.trim().trim_start_matches('\u{feff}');
         if trimmed.is_empty() {
             continue;
         }
-        // #region agent log
-        if had_bom {
-            agent_dbg(
-                "H5",
-                "native_export.rs:read_scripts",
-                "BOM detected on first jsonl line",
-                json!({"bytesHead": line.as_bytes().iter().take(4).cloned().collect::<Vec<_>>(), "stripped": true}),
-            );
-        }
-        // #endregion
-        match serde_json::from_str::<ScriptRecord>(trimmed) {
-            Ok(record) => out.push(record),
-            Err(error) => {
-                // #region agent log
-                agent_dbg(
-                    "H5",
-                    "native_export.rs:read_scripts",
-                    "jsonl parse failed",
-                    json!({"lineNo": line_no, "error": error.to_string(), "prefix": trimmed.chars().take(24).collect::<String>()}),
-                );
-                // #endregion
-                return Err(error.into());
-            }
-        }
+        out.push(serde_json::from_str::<ScriptRecord>(trimmed)?);
     }
     Ok(out)
 }
@@ -290,7 +307,7 @@ fn read_remotes(root: &Path, cancel: &CancelToken) -> Result<Vec<RemoteRecord>> 
     for line in reader.lines() {
         cancel.check()?;
         let line = line?;
-        let trimmed = line.trim();
+        let trimmed = line.trim().trim_start_matches('\u{feff}');
         if trimmed.is_empty() {
             continue;
         }
@@ -299,241 +316,21 @@ fn read_remotes(root: &Path, cancel: &CancelToken) -> Result<Vec<RemoteRecord>> 
     Ok(out)
 }
 
-pub fn load_tovek_config(application: Option<&Path>, export_root: Option<&Path>) -> TovekConfig {
-    let mut config = TovekConfig::default();
-    let mut candidates = Vec::new();
-    if let Some(root) = export_root {
-        candidates.push(root.join("potassium-rojo-tui.json"));
-        if let Some(parent) = root.parent() {
-            candidates.push(parent.join("potassium-rojo-tui.json"));
-        }
-    }
-    if let Some(app) = application {
-        candidates.push(app.join("potassium-rojo-tui.json"));
-    }
-    if let Ok(cwd) = env::current_dir() {
-        candidates.push(cwd.join("potassium-rojo-tui.json"));
-    }
-    // Earlier candidates win (export-local overrides application/cwd).
-    for path in candidates {
-        if let Ok(bytes) = fs::read(&path)
-            && let Ok(parsed) = serde_json::from_slice::<TovekConfig>(&bytes)
-        {
-            if config.tovek_path.is_none() && parsed.tovek_path.is_some() {
-                config.tovek_path = parsed.tovek_path;
-            }
-            if config.tovek_args.is_none() && parsed.tovek_args.is_some() {
-                config.tovek_args = parsed.tovek_args;
-            }
-        }
-    }
-    if config.tovek_path.is_none()
-        && let Ok(path) = env::var("POTASSIUM_TOVEK")
-    {
-        config.tovek_path = Some(PathBuf::from(path));
-    }
-    if config.tovek_path.is_none() && Path::new(DEFAULT_TOVEK).is_file() {
-        config.tovek_path = Some(PathBuf::from(DEFAULT_TOVEK));
-    }
-    if config.tovek_args.is_none() {
-        config.tovek_args = Some(vec!["-e".to_owned()]);
-    }
-    config
-}
-
-fn fill_with_tovek(
-    root: &Path,
-    config: &TovekConfig,
-    cancel: &CancelToken,
-    application: Option<&Path>,
-) -> Result<usize> {
-    let Some(tovek) = config.tovek_path.as_ref() else {
-        return Ok(0);
-    };
-    if !tovek.is_file() {
-        return Ok(0);
-    }
-    let args = config
-        .tovek_args
-        .clone()
-        .unwrap_or_else(|| vec!["-e".to_owned()]);
-    let mut scripts = read_scripts(root, cancel)?;
-    let mut filled = 0usize;
-    let mut rewritten = Vec::new();
-    let base_logs = application
-        .map(|p| p.join("logs"))
-        .unwrap_or_else(|| root.join("logs"));
-    let log_dir = base_logs.join(format!(
-        "tovek-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
-    ));
-    fs::create_dir_all(&log_dir)?;
-    // #region agent log
-    agent_dbg(
-        "H1",
-        "native_export.rs:fill_with_tovek",
-        "fill start",
-        json!({
-            "logDir": log_dir.display().to_string(),
-            "failedWithBytecode": scripts.iter().filter(|s| s.status == "failed" && s.bytecode_file.is_some()).count(),
-            "tovek": tovek.display().to_string(),
-        }),
-    );
-    // #endregion
-
-    let mut tovek_attempt = 0usize;
-    for record in &mut scripts {
-        cancel.check()?;
-        if record.status != "failed" {
-            rewritten.push(serde_json::to_string(record)?);
-            continue;
-        }
-        let Some(relative) = record.bytecode_file.as_ref() else {
-            rewritten.push(serde_json::to_string(record)?);
-            continue;
-        };
-        let bytecode = match resolve_under_root(root, relative) {
-            Ok(path) => path,
-            Err(error) => {
-                // #region agent log
-                agent_dbg(
-                    "H3",
-                    "native_export.rs:fill_with_tovek",
-                    "bytecode resolve failed",
-                    json!({"relative": relative, "error": error.to_string()}),
-                );
-                // #endregion
-                return Err(error);
-            }
-        };
-        if !bytecode.is_file() {
-            // #region agent log
-            agent_dbg(
-                "H3",
-                "native_export.rs:fill_with_tovek",
-                "bytecode missing on disk",
-                json!({"path": bytecode.display().to_string()}),
-            );
-            // #endregion
-            rewritten.push(serde_json::to_string(record)?);
-            continue;
-        }
-        let cache_key = record
-            .bytecode_hash
-            .clone()
-            .unwrap_or_else(|| sanitize_component(&record.name));
-        let source_rel = format!("sources/{cache_key}.luau");
-        let source_path = root.join(&source_rel);
-        let mut command = Command::new(tovek);
-        command.arg(&bytecode);
-        let use_encoding = record.bytecode_roblox_encoded.unwrap_or(true);
-        if use_encoding {
-            for arg in &args {
-                command.arg(arg);
-            }
-        }
-        tovek_attempt += 1;
-        // Keep shared label for pre-fix so H1 can be confirmed by logs.
-        let label = format!("tovek-{tovek_attempt}-{}", sanitize_component(&cache_key));
-        let stdout_log = log_dir.join(format!("{label}.stdout.log"));
-        // #region agent log
-        agent_dbg(
-            "H1",
-            "native_export.rs:fill_with_tovek",
-            "before process::run",
-            json!({
-                "attempt": tovek_attempt,
-                "label": label,
-                "stdoutLogExists": stdout_log.exists(),
-                "hash": cache_key,
-            }),
-        );
-        // #endregion
-        #[cfg(windows)]
-        {
-            let result = match crate::process::run(
-                &mut command,
-                cancel,
-                Duration::from_secs(120),
-                &log_dir,
-                &label,
-            ) {
-                Ok(result) => result,
-                Err(error) => {
-                    // #region agent log
-                    agent_dbg(
-                        "H1",
-                        "native_export.rs:fill_with_tovek",
-                        "process::run error",
-                        json!({
-                            "attempt": tovek_attempt,
-                            "label": label,
-                            "error": error.to_string(),
-                            "stdoutLogExists": stdout_log.exists(),
-                        }),
-                    );
-                    // #endregion
-                    return Err(error);
-                }
-            };
-            // #region agent log
-            agent_dbg(
-                "H2",
-                "native_export.rs:fill_with_tovek",
-                "process::run finished",
-                json!({
-                    "attempt": tovek_attempt,
-                    "success": result.status.success(),
-                    "stdoutBytes": result.stdout.len(),
-                    "label": label,
-                }),
-            );
-            // #endregion
-            if !result.status.success() {
-                rewritten.push(serde_json::to_string(record)?);
-                continue;
-            }
-            let mut file = fs::File::create(&source_path)?;
-            file.write_all(&result.stdout)?;
-            if result.stdout.is_empty() {
-                rewritten.push(serde_json::to_string(record)?);
-                continue;
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (&command, &source_path, &label);
-            rewritten.push(serde_json::to_string(record)?);
-            continue;
-        }
-        record.status = "tovek".to_owned();
-        record.source_file = Some(source_rel.replace('\\', "/"));
-        record.decompiler = Some("tovek".to_owned());
-        record.error = None;
-        filled += 1;
-        rewritten.push(serde_json::to_string(record)?);
-    }
-
-    if filled > 0 {
-        let mut file = fs::File::create(root.join("manifest.partial.jsonl"))?;
-        for line in rewritten {
-            cancel.check()?;
-            writeln!(file, "{line}")?;
-        }
-    }
-    Ok(filled)
-}
-
 fn resolve_under_root(root: &Path, relative: &str) -> Result<PathBuf> {
-    let candidate = if Path::new(relative).is_absolute() {
-        PathBuf::from(relative)
-    } else {
-        root.join(relative.replace('/', std::path::MAIN_SEPARATOR_STR))
-    };
+    let rel_path = Path::new(relative);
+    if rel_path.is_absolute()
+        || rel_path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return Err("Bytecode path escapes native export root".into());
+    }
+    let candidate = root.join(relative.replace('/', std::path::MAIN_SEPARATOR_STR));
     let canon = candidate.canonicalize().unwrap_or(candidate);
     if !canon.starts_with(root) {
         return Err("Bytecode path escapes native export root".into());
@@ -541,117 +338,47 @@ fn resolve_under_root(root: &Path, relative: &str) -> Result<PathBuf> {
     Ok(canon)
 }
 
+type BuiltHierarchy = (Vec<Node>, HashMap<String, Arc<[u8]>>, Vec<Value>);
+
 fn build_hierarchy(
     root: &Path,
     scripts: &[ScriptRecord],
+    tovek_sources: &HashMap<usize, Arc<[u8]>>,
     remotes: &[RemoteRecord],
     cancel: &CancelToken,
-) -> Result<(Vec<Node>, HashMap<String, Arc<[u8]>>, Vec<Value>)> {
+) -> Result<BuiltHierarchy> {
     let mut nodes: Vec<Node> = Vec::new();
     let mut id_by_path: HashMap<String, String> = HashMap::new();
     let mut sources: HashMap<String, Arc<[u8]>> = HashMap::new();
     let mut recovery = Vec::new();
 
-    let ensure_path = |parts: &[String],
-                       leaf_class: Option<&str>,
-                       leaf_name: Option<&str>,
-                       nodes: &mut Vec<Node>,
-                       id_by_path: &mut HashMap<String, String>,
-                       cancel: &CancelToken|
-     -> Result<String> {
+    let ensure_ancestors = |ancestors: &[String],
+                            nodes: &mut Vec<Node>,
+                            id_by_path: &mut HashMap<String, String>,
+                            cancel: &CancelToken|
+     -> Result<Option<String>> {
         let mut parent: Option<String> = None;
         let mut key = String::new();
-        for (index, part) in parts.iter().enumerate() {
+        for (index, part) in ancestors.iter().enumerate() {
             cancel.check()?;
             if index != 0 {
                 key.push('\u{1f}');
             }
             key.push_str(part);
-            let is_leaf = index + 1 == parts.len();
             if let Some(existing) = id_by_path.get(&key).cloned() {
-                // #region agent log
-                if is_leaf {
-                    if let Some(node) = nodes.iter().find(|n| n.id == existing) {
-                        agent_dbg(
-                            "H4",
-                            "native_export.rs:ensure_path",
-                            "reusing existing leaf path",
-                            json!({
-                                "keyParts": parts,
-                                "existingId": existing,
-                                "existingClass": node.class_name,
-                                "wantedClass": leaf_class,
-                            }),
-                        );
-                    }
-                }
-                // #endregion
-                if is_leaf && let Some(wanted) = leaf_class {
-                    let existing_class = nodes
-                        .iter()
-                        .find(|n| n.id == existing)
-                        .map(|n| n.class_name.clone())
-                        .unwrap_or_default();
-                    let existing_script = is_script_class(&existing_class);
-                    let wanted_script = is_script_class(wanted);
-                    if !existing_script && wanted_script {
-                        // Prefer script when a remote/folder already claimed the path.
-                        if let Some(node) = nodes.iter_mut().find(|n| n.id == existing) {
-                            node.class_name = wanted.to_owned();
-                            if let Some(name) = leaf_name {
-                                node.name = name.to_owned();
-                            }
-                        }
-                    } else if existing_script && !wanted_script {
-                        // Keep script; place colliding remote as a same-parent sibling.
-                        let sibling_name = format!(
-                            "{}_{}",
-                            leaf_name.unwrap_or(part),
-                            sanitize_component(wanted)
-                        );
-                        let sibling_key = match key.rsplit_once('') {
-                            Some((prefix, _)) => format!("{prefix}{sibling_name}"),
-                            None => sibling_name.clone(),
-                        };
-                        if let Some(existing_sibling) = id_by_path.get(&sibling_key) {
-                            parent = Some(existing_sibling.clone());
-                            continue;
-                        }
-                        let id = format!("n{}", nodes.len());
-                        nodes.push(Node {
-                            id: id.clone(),
-                            parent_id: parent.clone(),
-                            name: sibling_name.clone(),
-                            class_name: wanted.to_owned(),
-                            source_file: None,
-                            status: None,
-                            error: None,
-                        });
-                        id_by_path.insert(sibling_key, id.clone());
-                        parent = Some(id);
-                        continue;
-                    }
-                }
                 parent = Some(existing);
                 continue;
             }
-            let class_name = if is_leaf {
-                leaf_class.unwrap_or("Folder").to_owned()
-            } else if index == 0 {
+            let class_name = if index == 0 {
                 part.clone()
             } else {
                 "Folder".to_owned()
-            };
-            let name = if is_leaf {
-                leaf_name.unwrap_or(part).to_owned()
-            } else {
-                part.clone()
             };
             let id = format!("n{}", nodes.len());
             nodes.push(Node {
                 id: id.clone(),
                 parent_id: parent.clone(),
-                name,
+                name: part.clone(),
                 class_name,
                 source_file: None,
                 status: None,
@@ -660,35 +387,92 @@ fn build_hierarchy(
             id_by_path.insert(key.clone(), id.clone());
             parent = Some(id);
         }
-        parent.ok_or_else(|| "Empty path".into())
+        Ok(parent)
     };
 
-    // Scripts first so a ModuleScript wins the shared Roblox path over a remote.
-    for script in scripts {
+    // Scripts first so script containers become real script nodes when child scripts exist under them.
+    let mut script_leaf_ids: HashMap<String, String> = HashMap::new();
+    for (idx, script) in scripts.iter().enumerate() {
         cancel.check()?;
         if !is_script_class(&script.class_name) {
             continue;
         }
         let (parts, _mapping) = remap_script_path(script);
-        let id = ensure_path(
-            &parts,
-            Some(script.class_name.as_str()),
-            Some(script.name.as_str()),
+        if parts.is_empty() {
+            continue;
+        }
+        let parent = ensure_ancestors(
+            &parts[..parts.len() - 1],
             &mut nodes,
             &mut id_by_path,
             cancel,
         )?;
+        let full_key = parts.join("\u{1f}");
+        let leaf_name = if script.name.trim().is_empty() {
+            parts.last().cloned().unwrap_or_else(|| "Script".to_owned())
+        } else {
+            script.name.clone()
+        };
+
+        // Preserve distinct sibling scripts with the same path instead of overwriting earlier scripts.
+        let id = if let Some(existing_id) = id_by_path.get(&full_key).cloned() {
+            let existing_is_script = nodes
+                .iter()
+                .find(|n| n.id == existing_id)
+                .is_some_and(|n| is_script_class(&n.class_name));
+            if !existing_is_script {
+                // Upgrade placeholder Folder ancestor into the actual script node.
+                if let Some(node) = nodes.iter_mut().find(|n| n.id == existing_id) {
+                    node.class_name = script.class_name.clone();
+                    node.name = leaf_name;
+                }
+                script_leaf_ids.insert(full_key, existing_id.clone());
+                existing_id
+            } else {
+                // Distinct sibling script sharing the same Roblox path: allocate a separate node ID.
+                let new_id = format!("n{}", nodes.len());
+                nodes.push(Node {
+                    id: new_id.clone(),
+                    parent_id: parent,
+                    name: leaf_name,
+                    class_name: script.class_name.clone(),
+                    source_file: None,
+                    status: None,
+                    error: None,
+                });
+                new_id
+            }
+        } else {
+            let new_id = format!("n{}", nodes.len());
+            nodes.push(Node {
+                id: new_id.clone(),
+                parent_id: parent,
+                name: leaf_name,
+                class_name: script.class_name.clone(),
+                source_file: None,
+                status: None,
+                error: None,
+            });
+            id_by_path.insert(full_key.clone(), new_id.clone());
+            script_leaf_ids.insert(full_key, new_id.clone());
+            new_id
+        };
+
         if let Some(node) = nodes.iter_mut().find(|n| n.id == id) {
             node.status = Some(script.status.clone());
             node.error = script.error.clone();
             node.source_file = script.source_file.clone();
         }
-        let recoverable = matches!(
-            script.status.as_str(),
-            "decompiled" | "cached" | "duplicate" | "tovek"
-        );
-        if recoverable && let Some(bytes) = load_source_bytes(root, script)? {
-            sources.insert(id.clone(), Arc::<[u8]>::from(bytes));
+        if let Some(bytes) = tovek_sources.get(&idx) {
+            sources.insert(id.clone(), bytes.clone());
+        } else {
+            let recoverable = matches!(
+                script.status.as_str(),
+                "decompiled" | "cached" | "duplicate" | "tovek" | "tovek-dispatcher"
+            ) || script.status.starts_with("fallback:");
+            if recoverable && let Some(bytes) = load_source_bytes(root, script)? {
+                sources.insert(id.clone(), Arc::<[u8]>::from(bytes));
+            }
         }
         recovery.push(json!({
             "id": id,
@@ -702,14 +486,63 @@ fn build_hierarchy(
     for remote in remotes {
         cancel.check()?;
         let (parts, _mapping) = remap_remote_path(remote);
-        let _ = ensure_path(
-            &parts,
-            Some(remote.class_name.as_str()),
-            Some(remote.name.as_str()),
+        if parts.is_empty() {
+            continue;
+        }
+        let parent = ensure_ancestors(
+            &parts[..parts.len() - 1],
             &mut nodes,
             &mut id_by_path,
             cancel,
         )?;
+        let full_key = parts.join("\u{1f}");
+        let leaf_name = if remote.name.trim().is_empty() {
+            parts.last().cloned().unwrap_or_else(|| "Remote".to_owned())
+        } else {
+            remote.name.clone()
+        };
+
+        if let Some(existing_id) = id_by_path.get(&full_key).cloned() {
+            let existing_is_script = nodes
+                .iter()
+                .find(|n| n.id == existing_id)
+                .is_some_and(|n| is_script_class(&n.class_name));
+            if existing_is_script {
+                // Keep script intact; place colliding remote as a same-parent sibling.
+                let sibling_name =
+                    format!("{}_{}", leaf_name, sanitize_component(&remote.class_name));
+                let sibling_key = match full_key.rsplit_once('\u{1f}') {
+                    Some((prefix, _)) => format!("{prefix}\u{1f}{sibling_name}"),
+                    None => sibling_name.clone(),
+                };
+                id_by_path.entry(sibling_key).or_insert_with(|| {
+                    let id = format!("n{}", nodes.len());
+                    nodes.push(Node {
+                        id: id.clone(),
+                        parent_id: parent,
+                        name: sibling_name,
+                        class_name: remote.class_name.clone(),
+                        source_file: None,
+                        status: None,
+                        error: None,
+                    });
+                    id
+                });
+            }
+            continue;
+        }
+
+        let id = format!("n{}", nodes.len());
+        nodes.push(Node {
+            id: id.clone(),
+            parent_id: parent,
+            name: leaf_name,
+            class_name: remote.class_name.clone(),
+            source_file: None,
+            status: None,
+            error: None,
+        });
+        id_by_path.insert(full_key, id);
     }
 
     Ok((nodes, sources, recovery))
@@ -869,6 +702,7 @@ fn sanitize_component(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::env;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_dir(label: &str) -> PathBuf {
@@ -882,7 +716,7 @@ mod tests {
     }
 
     #[test]
-    fn detects_native_export_and_builds_hierarchy() {
+    fn detects_native_export_preserves_duplicate_siblings_and_leaves_input_untouched() {
         let root = temp_dir("detect");
         fs::create_dir_all(root.join("sources")).unwrap();
         fs::write(
@@ -890,7 +724,12 @@ mod tests {
             b"return { ping = function() end }\n",
         )
         .unwrap();
-        let record = json!({
+        fs::write(
+            root.join("sources/def.luau"),
+            b"return { pong = function() end }\n",
+        )
+        .unwrap();
+        let rec1 = json!({
             "index": 1,
             "name": "Util",
             "className": "ModuleScript",
@@ -901,11 +740,23 @@ mod tests {
             "status": "decompiled",
             "decompiler": "potassium-native"
         });
-        fs::write(
-            root.join("manifest.partial.jsonl"),
-            format!("{}\n", serde_json::to_string(&record).unwrap()),
-        )
-        .unwrap();
+        let rec2 = json!({
+            "index": 2,
+            "name": "Util",
+            "className": "ModuleScript",
+            "robloxPath": "ReplicatedStorage.Util",
+            "pathSegments": ["ReplicatedStorage", "Util"],
+            "bytecodeHash": "def",
+            "sourceFile": "sources/def.luau",
+            "status": "decompiled",
+            "decompiler": "potassium-native"
+        });
+        let jsonl = format!(
+            "{}\n{}\n",
+            serde_json::to_string(&rec1).unwrap(),
+            serde_json::to_string(&rec2).unwrap()
+        );
+        fs::write(root.join("manifest.partial.jsonl"), &jsonl).unwrap();
         fs::write(root.join("remotes.json"), b"[]").unwrap();
         fs::write(
             root.join("manifest.json"),
@@ -918,19 +769,25 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        fs::write(root.join("summary.json"), b"{\"processed\":1}").unwrap();
+        fs::write(root.join("summary.json"), b"{\"processed\":2}").unwrap();
 
         assert!(is_native_export(&root));
         assert!(is_native_export(&root.join("manifest.partial.jsonl")));
         let summary = inspect(&root, &CancelToken::default()).unwrap();
-        assert!(summary.contains("1 scripts"));
+        assert!(summary.contains("2 scripts"));
 
         let out = temp_dir("out");
-        let message = convert(
+        let opts = ResolveOptions {
+            enabled: false,
+            allow_auto_update: false,
+            application_dir: None,
+        };
+        let message = convert_with_options(
             &root,
             &out.join("workspace"),
             "Native Fixture",
             &CancelToken::default(),
+            &opts,
             None,
         )
         .unwrap();
@@ -943,6 +800,22 @@ mod tests {
         .unwrap();
         assert_eq!(manifest["schemaVersion"], 2);
         assert_eq!(manifest["placeId"], 42);
+        let module_nodes: Vec<_> = manifest["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|n| n["className"] == "ModuleScript")
+            .collect();
+        assert_eq!(
+            module_nodes.len(),
+            2,
+            "duplicate sibling scripts must both survive"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("manifest.partial.jsonl")).unwrap(),
+            jsonl,
+            "input manifest.partial.jsonl must never be modified"
+        );
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&out);
     }

@@ -9,7 +9,7 @@ local function oneExportAtATime(work, ...)
 	local key = "__AHL_ACTIVE_EXPORT_THREAD"
 	local active = rawget(env, key)
 	if type(active) == "thread" and coroutine.status(active) ~= "dead" then
-		error("Một lượt xuất đang chạy. Hãy đợi lượt hiện tại kết thúc.", 0)
+		error("An export is already running. Wait for the current export to finish.", 0)
 	end
 	local owner = coroutine.running()
 	rawset(env, key, owner)
@@ -29,7 +29,10 @@ local function runExport()
 		YieldEvery = 4,
 		RemoteScanYieldEvery = 200,
 		CooldownSeconds = 0.5,
-		MaxConsecutiveFailures = 8,
+		-- Set to nil to never abort early; when native decompile fails repeatedly with valid
+		-- bytecode, degrade cleanly to bytecode-only dumping for offline Tovek instead of stopping.
+		DegradeAfterFailures = 12,
+		MaxConsecutiveFailures = nil,
 		OverwriteCachedSources = false,
 
 		-- Remote scan never calls game:GetDescendants().
@@ -474,7 +477,10 @@ local function runExport()
 
 						if ok and type(result) == "string" and string.find(string.lower(result), "https://lua.expert/", 1, true) then
 							stats.stoppedReason = "decompile was replaced by or routed to lua.expert"
-						elseif consecutiveFailures >= CONFIG.MaxConsecutiveFailures then
+						elseif
+							CONFIG.MaxConsecutiveFailures
+							and consecutiveFailures >= CONFIG.MaxConsecutiveFailures
+						then
 							stats.stoppedReason = ("stopped after %d consecutive failures"):format(consecutiveFailures)
 						end
 					end
@@ -590,24 +596,32 @@ local function runExport()
 	end
 
 	local function writeConversionGuide()
-		local state = if stats.stoppedReason then "Dừng sớm" else "Đã kết thúc lượt thu thập"
+		local state = if stats.stoppedReason then "Stopped early" else "Export completed"
 		local lines = {
-			"# Chuyển dữ liệu thô thành dự án Rojo",
+			"# Convert Raw Export to Rojo Project",
 			"",
-			("%s. Đã xử lý %d mục. Có %d mục báo lỗi."):format(state, stats.processed, stats.failed),
+			("%s. Processed %d scripts (%d failed, %d bytecode files saved for offline Tovek)."):format(
+				state,
+				stats.processed,
+				stats.failed,
+				stats.bytecodeDumped
+			),
 		}
 		if stats.stoppedReason then
-			table.insert(lines, "Lý do dừng được ghi trong `summary.json`, trường `stoppedReason`.")
+			table.insert(lines, "Stop reason recorded in `summary.json` under `stoppedReason`.")
 		end
-		table.insert(lines, [[
-	1. Giữ toàn bộ thư mục này cùng nhau để các đường dẫn đến file nguồn còn hợp lệ.
-	2. Mở Potassium Rojo TUI 0.4.6-native-tovek.1 và chọn `manifest.partial.jsonl` trong thư mục này.
-	3. Chọn nơi lưu kết quả riêng, nhấn C rồi xác nhận chuyển đổi.
-	4. Mở thư mục kết quả có `default.project.json` và `src/`. Nếu đã có hai mục đó, bạn có thể dùng dự án với Rojo ngay.
+		table.insert(
+			lines,
+			[[
+1. Keep this entire folder together so relative source and bytecode paths stay valid.
+2. Open Potassium Rojo TUI 0.5.0 and select this folder or `manifest.partial.jsonl`.
+3. Choose an output location, press `C`, and confirm conversion.
+4. Open the generated folder containing `default.project.json` and `src/` to work with Rojo.
 
-	Xem `summary.json` và `errors/` để kiểm tra những nguồn bị thiếu. Chuyển đổi vẫn có thể tạo dự án từ các mục đã ghi.
-	Khi bước lập chỉ mục hoàn tất, mở `_ref/INDEX.md` để tra cứu.]])
-		writeFile(CONFIG.OutputRoot .. "/HUONG-DAN-CHUYEN-DOI.md", table.concat(lines, "\n") .. "\n")
+Check `summary.json` and `errors/` for missing sources. Note: prefer the unified `Potassium Decompiler.luau` exporter for full Instance IDs, `Disabled`/`RunContext`, and Studio archives.
+When background reference linking finishes, open `_ref/INDEX.md` and `_ref/REMOTES.md` to browse require and remote links.]]
+		)
+		writeFile(CONFIG.OutputRoot .. "/HOW-TO-CONVERT.md", table.concat(lines, "\n") .. "\n")
 	end
 
 	local guideOk, guideError = pcall(writeConversionGuide)

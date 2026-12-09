@@ -9,6 +9,18 @@ if type(getgenv) == "function" then
 	end
 end
 local options = env.__AHL_EXPORT_OPTIONS or {}
+local function normalizeDecompileMode(value)
+	if type(value) ~= "string" then
+		return "auto"
+	end
+	local lower = value:lower()
+	if lower == "bytecode" or lower == "bytecode-only" or lower == "tovek" then
+		return "bytecode"
+	elseif lower == "native" then
+		return "native"
+	end
+	return "auto"
+end
 local CONFIG = {
 	OutputFormat = options.OutputFormat,
 	Headless = options.Headless == true,
@@ -17,6 +29,11 @@ local CONFIG = {
 	CooldownSeconds = options.CooldownSeconds or 0.02,
 	VerifySeconds = options.VerifySeconds or 30,
 	Root = options.Root or game,
+	DecompileMode = normalizeDecompileMode(options.DecompileMode),
+	DegradeAfterFailures = type(options.DegradeAfterFailures) == "number" and options.DegradeAfterFailures or 12,
+	DumpBytecodeOnFailure = options.DumpBytecodeOnFailure ~= false,
+	DumpBytecodeAlways = options.DumpBytecodeAlways == true,
+	BytecodeUsesRobloxEncoding = options.BytecodeUsesRobloxEncoding ~= false,
 }
 local api = {
 	writefile = writefile,
@@ -154,7 +171,7 @@ local function status(message, ratio)
 		uiProgress.Size = UDim2.new(math.clamp(ratio, 0, 1), 0, 1, 0)
 	end
 end
-local function collect()
+local function collect(outputDirectory)
 	local scripts, remotes, seen = {}, {}, {}
 	local systemMemo, excludedScripts, excludedRemotes = {}, 0, 0
 	local rootSet = {}
@@ -304,9 +321,59 @@ local function collect()
 		decompileFailed = 0,
 		invalidSource = 0,
 		uniqueSources = 0,
+		bytecodeDumped = 0,
+		bytecodeAttached = 0,
+		decompileMode = CONFIG.DecompileMode,
+		degradedToBytecode = false,
 		excludedSystemScripts = excludedScripts,
 		excludedSystemRemotes = excludedRemotes,
 	}
+	local bytecodeDirReady = false
+	local bytecodeDirFailed = false
+	local dumpedBytecodeByKey = {}
+	local function sanitizeKey(value)
+		local cleaned = tostring(value):gsub("[^%w_%-]", "_")
+		if #cleaned == 0 then
+			return "script"
+		end
+		return cleaned:sub(1, 64)
+	end
+	local function ensureBytecodeDir()
+		if bytecodeDirReady then
+			return true
+		end
+		if bytecodeDirFailed or not outputDirectory or not available(api.makefolder) then
+			return false
+		end
+		local ok, result = pcall(api.makefolder, outputDirectory .. "/bytecode")
+		if ok and result ~= false then
+			bytecodeDirReady = true
+			return true
+		end
+		bytecodeDirFailed = true
+		return false
+	end
+	local function saveBytecode(bytecode, cacheKey)
+		if type(bytecode) ~= "string" or #bytecode == 0 then
+			return nil
+		end
+		if not ensureBytecodeDir() then
+			return nil
+		end
+		local safeKey = sanitizeKey(cacheKey)
+		local relative = "bytecode/" .. safeKey .. ".bin"
+		if not dumpedBytecodeByKey[safeKey] then
+			local ok = pcall(api.writefile, outputDirectory .. "/" .. relative, bytecode)
+			if not ok then
+				return nil
+			end
+			dumpedBytecodeByKey[safeKey] = relative
+			stats.bytecodeDumped += 1
+		end
+		return dumpedBytecodeByKey[safeKey]
+	end
+	local degradedToBytecode = CONFIG.DecompileMode == "bytecode"
+	local consecutiveBytecodeFailures = 0
 	status(
 		("Found %d game scripts, %d remotes; excluded %d Roblox system scripts"):format(
 			#scripts,
@@ -343,6 +410,20 @@ local function collect()
 			end
 		end
 		local source, reason, method, sourceStatus
+		local rawBytecode, bytecodeFetched = nil, false
+		local function fetchBytecode()
+			if bytecodeFetched then
+				return rawBytecode
+			end
+			bytecodeFetched = true
+			if available(api.getscriptbytecode) then
+				local fetched, bytecode = pcall(api.getscriptbytecode, instance)
+				if fetched and type(bytecode) == "string" then
+					rawBytecode = bytecode
+				end
+			end
+			return rawBytecode
+		end
 		if hash and hashCache[hash] then
 			source = hashCache[hash]
 			method = "cached"
@@ -353,12 +434,23 @@ local function collect()
 			if type(value) == "string" and #value > 0 then
 				source = value
 				method = "readable"
-			elseif available(api.decompile) then
-				local emptyBytecode = false
-				if available(api.getscriptbytecode) then
-					local fetched, bytecode = pcall(api.getscriptbytecode, instance)
-					emptyBytecode = fetched and type(bytecode) == "string" and #bytecode == 0
+			elseif degradedToBytecode then
+				local bytecode = fetchBytecode()
+				if type(bytecode) == "string" and #bytecode == 0 then
+					reason = "Empty bytecode; no verifiable Source available"
+					sourceStatus = "unavailable"
+				elseif type(bytecode) == "string" and #bytecode > 0 then
+					reason = if CONFIG.DecompileMode == "bytecode"
+						then "Skipped in-game decompile (bytecode-only mode for offline Tovek)"
+						else "Skipped in-game decompile after repeated native failures (bytecode saved for offline Tovek)"
+					sourceStatus = "decompile_failed"
+				else
+					reason = "Source inaccessible and getscriptbytecode unavailable"
+					sourceStatus = "unavailable"
 				end
+			elseif available(api.decompile) then
+				local bytecode = fetchBytecode()
+				local emptyBytecode = type(bytecode) == "string" and #bytecode == 0
 				if emptyBytecode then
 					reason = "Empty bytecode; no verifiable Source available"
 					sourceStatus = "unavailable"
@@ -367,9 +459,28 @@ local function collect()
 					if decoded and type(result) == "string" and #result > 0 and not failureText(result) then
 						source = result
 						method = "decompiled"
+						consecutiveBytecodeFailures = 0
 					else
 						reason = tostring(result)
 						sourceStatus = "decompile_failed"
+						if
+							CONFIG.DecompileMode == "auto"
+							and stats.decompiled == 0
+							and outputDirectory ~= nil
+							and type(bytecode) == "string"
+							and #bytecode > 0
+						then
+							consecutiveBytecodeFailures += 1
+							if consecutiveBytecodeFailures >= CONFIG.DegradeAfterFailures then
+								degradedToBytecode = true
+								stats.degradedToBytecode = true
+								warn(
+									("[AHL Exporter] Native decompile failed %d times in a row with valid bytecode; switching remaining scripts to fast bytecode dump for offline Tovek."):format(
+										consecutiveBytecodeFailures
+									)
+								)
+							end
+						end
 					end
 					task.wait(CONFIG.CooldownSeconds)
 				end
@@ -388,6 +499,20 @@ local function collect()
 			sourceStatus = "invalid_source"
 			if hash then
 				hashCache[hash] = nil
+			end
+		end
+		local attachedBytecodePath
+		if (not source and CONFIG.DumpBytecodeOnFailure) or CONFIG.DumpBytecodeAlways then
+			local bytecode = fetchBytecode()
+			if type(bytecode) == "string" and #bytecode > 0 then
+				local cacheKey = hash or node.id
+				attachedBytecodePath = saveBytecode(bytecode, cacheKey)
+				if attachedBytecodePath then
+					node.bytecodeFile = attachedBytecodePath
+					node.bytecodeHash = hash or node.id
+					node.bytecodeRobloxEncoded = CONFIG.BytecodeUsesRobloxEncoding
+					stats.bytecodeAttached += 1
+				end
 			end
 		end
 		if source then
@@ -446,6 +571,166 @@ local function collect()
 		end
 		-- No failure counter can terminate this loop.
 	end
+	local function safeAttributePreview(value)
+		local kind = typeof(value)
+		if kind == "boolean" or kind == "number" then
+			return value
+		elseif kind == "string" then
+			if #value <= 64 then
+				return value
+			end
+			return value:sub(1, 61) .. "..."
+		end
+		return kind
+	end
+	local function collectGameContext()
+		local ctx = {
+			placeVersion = 0,
+			collectionTags = {},
+			playerAttributes = {},
+			leaderstats = {},
+			services = {},
+		}
+		local okPv, pv = pcall(function()
+			return game.PlaceVersion
+		end)
+		if okPv and type(pv) == "number" then
+			ctx.placeVersion = pv
+		end
+		local okCs, cs = pcall(function()
+			return game:GetService("CollectionService")
+		end)
+		if okCs and cs then
+			local okTags, allTags = pcall(function()
+				return cs:GetAllTags()
+			end)
+			if okTags and type(allTags) == "table" then
+				local list = {}
+				for _, tag in ipairs(allTags) do
+					if type(tag) == "string" then
+						local count = 0
+						local okTagged, tagged = pcall(function()
+							return cs:GetTagged(tag)
+						end)
+						if okTagged and type(tagged) == "table" then
+							count = #tagged
+						end
+						table.insert(list, { tag = tag, count = count })
+					end
+				end
+				table.sort(list, function(a, b)
+					if a.count ~= b.count then
+						return a.count > b.count
+					end
+					return a.tag < b.tag
+				end)
+				for i = 1, math.min(#list, 200) do
+					ctx.collectionTags[i] = list[i]
+				end
+			end
+		end
+		local okPlr, players = pcall(function()
+			return game:GetService("Players")
+		end)
+		if okPlr and players then
+			local okLp, lp = pcall(function()
+				return players.LocalPlayer
+			end)
+			if okLp and lp then
+				local okAttrs, attrs = pcall(function()
+					return lp:GetAttributes()
+				end)
+				if okAttrs and type(attrs) == "table" then
+					local keys = {}
+					for k in pairs(attrs) do
+						if type(k) == "string" then
+							table.insert(keys, k)
+						end
+					end
+					table.sort(keys)
+					for i = 1, math.min(#keys, 100) do
+						local k = keys[i]
+						local v = attrs[k]
+						ctx.playerAttributes[k] = {
+							type = typeof(v),
+							preview = safeAttributePreview(v),
+						}
+					end
+				end
+				local okLs, ls = pcall(function()
+					return lp:FindFirstChild("leaderstats")
+				end)
+				if okLs and ls then
+					local okCh, children = pcall(function()
+						return ls:GetChildren()
+					end)
+					if okCh and type(children) == "table" then
+						for i = 1, math.min(#children, 50) do
+							local child = children[i]
+							local okVal, val = pcall(function()
+								return child.Value
+							end)
+							table.insert(ctx.leaderstats, {
+								name = child.Name,
+								className = child.ClassName,
+								valueType = if okVal then typeof(val) else "unknown",
+							})
+						end
+					end
+				end
+			end
+		end
+		for _, serviceName in ipairs({ "ReplicatedStorage", "Workspace", "StarterGui", "Lighting", "SoundService" }) do
+			local okSvc, svc = pcall(function()
+				return game:GetService(serviceName)
+			end)
+			if okSvc and svc then
+				local entry = {
+					childCount = 0,
+					topChildren = {},
+					attributes = {},
+				}
+				local okCh, children = pcall(function()
+					return svc:GetChildren()
+				end)
+				if okCh and type(children) == "table" then
+					entry.childCount = #children
+					local items = {}
+					for _, ch in ipairs(children) do
+						table.insert(items, { name = ch.Name, className = ch.ClassName })
+					end
+					table.sort(items, function(a, b)
+						if a.name ~= b.name then
+							return a.name < b.name
+						end
+						return a.className < b.className
+					end)
+					for i = 1, math.min(#items, 40) do
+						entry.topChildren[i] = items[i]
+					end
+				end
+				local okAttrs, attrs = pcall(function()
+					return svc:GetAttributes()
+				end)
+				if okAttrs and type(attrs) == "table" then
+					local keys = {}
+					for k in pairs(attrs) do
+						if type(k) == "string" then
+							table.insert(keys, k)
+						end
+					end
+					table.sort(keys)
+					for i = 1, math.min(#keys, 50) do
+						local k = keys[i]
+						entry.attributes[k] = typeof(attrs[k])
+					end
+				end
+				ctx.services[serviceName] = entry
+			end
+		end
+		return ctx
+	end
+	local okCtx, gameContext = pcall(collectGameContext)
 	return {
 		schemaVersion = 2,
 		hierarchyFormat = "potassium-nodes-v2",
@@ -461,6 +746,7 @@ local function collect()
 		remotes = remoteRecords,
 		remoteCount = #remoteRecords,
 		capabilities = capability,
+		gameContext = if okCtx then gameContext else nil,
 	}
 end
 local function writeAhl(report)
@@ -477,6 +763,7 @@ local function writeAhl(report)
 		scope = "scripts-remotes-and-ancestors",
 		robloxSystemLibraries = "excluded",
 		fallbackReason = report.fallbackReason,
+		gameContext = report.gameContext,
 	}
 	local encoded = HttpService:JSONEncode(packet)
 	encoded = encoded:sub(1, -2)
@@ -609,7 +896,7 @@ local function runExport(format)
 			}
 		end
 		status("Roblox place save failed; preparing AHL fallback", 0)
-		local report = collect()
+		local report = collect(outputDirectory)
 		report.outputDirectory, report.packagingNote = outputDirectory, packagingNote
 		report.fallbackReason = tostring(result)
 		writeAhl(report)
@@ -619,7 +906,7 @@ local function runExport(format)
 		end
 		return report
 	end
-	local report = collect()
+	local report = collect(outputDirectory)
 	report.outputDirectory, report.packagingNote = outputDirectory, packagingNote
 	if format == "rbxlx" or format == "roblox" then
 		report.fallbackReason = "Roblox place unavailable: " .. table.concat(capability.missingXml, ", ")
@@ -644,6 +931,7 @@ local function runExport(format)
 			hierarchyFormat = report.hierarchyFormat,
 			placeId = report.placeId,
 			stats = report.stats,
+			gameContext = report.gameContext,
 		}
 		local encoded = HttpService:JSONEncode(packet)
 		api.writefile(
@@ -668,11 +956,15 @@ local function runExport(format)
 		1
 	)
 	if uiStatus then
-		uiStatus.Text = ("Scripts %d · missing source %d\nDecompile failed %d · remotes %d"):format(
+		local bcSuffix = if report.stats.bytecodeDumped > 0
+			then (" · bytecode " .. tostring(report.stats.bytecodeDumped))
+			else ""
+		uiStatus.Text = ("Scripts %d · missing source %d\nDecompile failed %d · remotes %d%s"):format(
 			report.stats.discovered,
 			report.stats.failed,
 			report.stats.decompileFailed,
-			report.remoteCount
+			report.remoteCount,
+			bcSuffix
 		)
 	end
 	return report
@@ -746,7 +1038,7 @@ local function oneExportAtATime(work, ...)
 	local key = "__AHL_ACTIVE_EXPORT_THREAD"
 	local active = rawget(env, key)
 	if type(active) == "thread" and coroutine.status(active) ~= "dead" then
-		error("Một lượt xuất đang chạy. Hãy đợi lượt hiện tại kết thúc.", 0)
+		error("An export is already running. Wait for the current export to finish.", 0)
 	end
 	local owner = coroutine.running()
 	rawset(env, key, owner)
@@ -769,17 +1061,17 @@ local function exportWithGuide(format)
 	end
 	local isManifest = report.outputFormat == "legacy"
 	local guidePath = if report.outputDirectory
-		then report.outputDirectory .. "/HUONG-DAN-CHUYEN-DOI.md"
+		then report.outputDirectory .. "/HOW-TO-CONVERT.md"
 		else report.outputFile .. ".md"
 	local inputHint = if isManifest
-		then "Chọn `manifest.json` trong Potassium Rojo TUI. Giữ thư mục `sources/` cạnh manifest."
-		else "Kéo file `" .. report.outputFile .. "` lên potassium-rojo-tui.exe."
+		then "Select `manifest.json` in Potassium Rojo TUI. Keep the `sources/` folder next to the manifest."
+		else "Drop `" .. report.outputFile .. "` (or its folder) onto `potassium-rojo-tui.exe`."
 	local lines = {
-		"# Chuyển dữ liệu thô thành dự án Rojo",
+		"# Convert Raw Export to Rojo Project",
 		"",
 		inputHint,
-		"Nhấn C, kiểm tra thư mục đích và xác nhận. Mở thư mục kết quả có `default.project.json` và `src/` để làm việc với Rojo.",
-		"Nếu thư mục đã có hai mục trên thì bước chuyển đổi đã xong. Khi có chỉ mục, mở `_ref/INDEX.md` để tra cứu.",
+		"Press `C`, verify the destination folder, and confirm. Open the generated folder containing `default.project.json` and `src/` to work with Rojo.",
+		"Once those two items exist, conversion is complete. When background reference linking finishes, start with `_ref/GAME-BRAIN.md` (AI-ready game architecture overview), `_ref/PROTOCOL.md` (remote payload schemas), `_ref/MECHANICS.md` (tags, attributes, inputs, loops, data tables), `_ref/INDEX.md`, and `_ref/REMOTES.md`.",
 	}
 	if report.packagingNote then
 		table.insert(lines, report.packagingNote)
@@ -787,15 +1079,26 @@ local function exportWithGuide(format)
 	if options.OutputRoot then
 		table.insert(
 			lines,
-			"OutputRoot được chỉ định giữ cách đặt tên cũ: đuôi .ahl/.rbxlx/.rbxl được nối vào stem; không tự chuyển stem thành thư mục."
+			"Explicit `OutputRoot` preserves flat stem naming: `.ahl`/`.rbxlx`/`.rbxl` is appended to the stem without creating a wrapper folder."
+		)
+	end
+	if report.stats and report.stats.bytecodeDumped and report.stats.bytecodeDumped > 0 then
+		table.insert(
+			lines,
+			("Offline Tovek bytecode cache: saved %d unique bytecode files for %d scripts under `bytecode/`. Keep `bytecode/` next to `export.ahl` so Potassium Rojo TUI can automatically decompile them offline (mode: `%s`%s)."):format(
+				report.stats.bytecodeDumped,
+				report.stats.bytecodeAttached or report.stats.bytecodeDumped,
+				tostring(report.stats.decompileMode or "auto"),
+				report.stats.degradedToBytecode and ", auto-degraded after repeated native failures" or ""
+			)
 		)
 	end
 	if report.missingSourceReport then
 		table.insert(
 			lines,
-			"Báo cáo chẩn đoán source thiếu: `"
+			"Missing-source diagnostics: `"
 				.. report.missingSourceReport
-				.. "`. suspected-server chỉ là nghi vấn từ Script RunContext Legacy/Server; không xác nhận FE và không khôi phục source."
+				.. "`. `suspected-server` only indicates unavailable source on a `Script` with Legacy/Server `RunContext`; it does not prove FE/server-only code."
 		)
 	elseif report.diagnosticWarning then
 		table.insert(lines, report.diagnosticWarning)
@@ -803,7 +1106,7 @@ local function exportWithGuide(format)
 	if report.stats then
 		table.insert(
 			lines,
-			("Script không có source xuất được: %d; source không khả dụng: %d; giải biên dịch báo lỗi: %d; source không hợp lệ: %d."):format(
+			("Scripts without exported source: %d (source unavailable: %d; decompile failed: %d; invalid source: %d)."):format(
 				report.stats.failed,
 				report.stats.sourceUnavailable,
 				report.stats.decompileFailed,
@@ -812,7 +1115,7 @@ local function exportWithGuide(format)
 		)
 		table.insert(
 			lines,
-			"Source không khả dụng gồm bytecode rỗng hoặc không đọc được Source khi thiếu API giải biên dịch. Đây không phải bằng chứng đã khôi phục source; node và hierarchy vẫn được giữ. Trường stats.failed giữ nghĩa tổng thiếu source để tương thích bản cũ."
+			"Unavailable source means empty bytecode or unreadable `Source` without a decompiler. Node hierarchy and ancestry are always preserved; `stats.failed` keeps the legacy total-missing-source meaning."
 		)
 	end
 	local ok, reason = pcall(api.writefile, guidePath, table.concat(lines, "\n\n") .. "\n")
@@ -868,11 +1171,11 @@ local function showUI()
 	local panel = create("Frame", {
 		AnchorPoint = Vector2.new(0.5, 0.5),
 		Position = UDim2.fromScale(0.5, 0.5),
-		Size = UDim2.new(0.9, 0, 0, 390),
+		Size = UDim2.new(0.9, 0, 0, 440),
 		BackgroundColor3 = Color3.fromRGB(24, 27, 35),
 		BorderSizePixel = 0,
 	}, gui)
-	create("UISizeConstraint", { MaxSize = Vector2.new(560, 390), MinSize = Vector2.new(280, 390) }, panel)
+	create("UISizeConstraint", { MaxSize = Vector2.new(560, 440), MinSize = Vector2.new(280, 440) }, panel)
 	create("UICorner", { CornerRadius = UDim.new(0, 12) }, panel)
 	local function label(text, y, height)
 		return create("TextLabel", {
@@ -887,13 +1190,13 @@ local function showUI()
 			TextXAlignment = Enum.TextXAlignment.Left,
 		}, panel)
 	end
-	label("AHL / Roblox Export", 16, 28).TextSize = 21
+	label("AHL / Roblox Export 0.5.0", 16, 28).TextSize = 21
 	label(executorName .. " · choose output format", 48, 26)
 	local function button(text, y, enabled)
 		local b = create("TextButton", {
 			Text = text,
 			Position = UDim2.new(0, 20, 0, y),
-			Size = UDim2.new(1, -40, 0, 48),
+			Size = UDim2.new(1, -40, 0, 44),
 			BackgroundColor3 = enabled and Color3.fromRGB(48, 65, 88) or Color3.fromRGB(40, 42, 48),
 			TextColor3 = enabled and fg or Color3.fromRGB(128, 130, 140),
 			Font = Enum.Font.Gotham,
@@ -904,19 +1207,28 @@ local function showUI()
 		create("UICorner", { CornerRadius = UDim.new(0, 7) }, b)
 		return b
 	end
-	local ahl = button("Export .ahl — portable scripts and remotes", 90, capability.ahl)
-	local xml = button("Export Roblox place (.rbxl / .rbxlx)", 146, capability.rbxlx)
-	local info = label("", 205, 72)
+	local ahl = button("Export .ahl — portable scripts, remotes & bytecode", 86, capability.ahl)
+	local xml = button("Export Roblox place (.rbxl / .rbxlx)", 138, capability.rbxlx)
+	local modeLabels = {
+		auto = "Decompile mode: Auto (hybrid + Tovek fallback)",
+		bytecode = "Decompile mode: Bytecode-Only (fast offline Tovek)",
+		native = "Decompile mode: Native (always try executor decompile)",
+	}
+	local modeOrder = { "auto", "bytecode", "native" }
+	local modeBtn = button(modeLabels[CONFIG.DecompileMode] or modeLabels.auto, 190, capability.ahl)
+	modeBtn.BackgroundColor3 = Color3.fromRGB(36, 46, 62)
+	modeBtn.TextSize = 13
+	local info = label("", 244, 72)
 	info.Text = not capability.ahl and ("Cannot export. Required: " .. table.concat(capability.missingCore, ", "))
 		or (
 			not capability.rbxlx and ("RBXLX unavailable. Missing: " .. table.concat(capability.missingXml, ", "))
-			or "AHL filters system libraries. RBXLX content depends on the executor; AHL is used if saving fails."
+			or "AHL filters system libraries and saves bytecode for offline Tovek when decompile fails. RBXLX falls back to AHL on error."
 		)
 	if not available(api.decompile) then
-		info.Text ..= "\nNo decompile API: readable Source is used; inaccessible sources are marked missing."
+		info.Text ..= "\nNo decompile API: readable Source and bytecode dumps are used."
 	end
 	local rail = create("Frame", {
-		Position = UDim2.new(0, 20, 0, 287),
+		Position = UDim2.new(0, 20, 0, 326),
 		Size = UDim2.new(1, -40, 0, 5),
 		BackgroundColor3 = Color3.fromRGB(48, 50, 60),
 		BorderSizePixel = 0,
@@ -926,10 +1238,10 @@ local function showUI()
 		{ Size = UDim2.new(0, 0, 1, 0), BackgroundColor3 = Color3.fromRGB(118, 174, 228), BorderSizePixel = 0 },
 		rail
 	)
-	uiStatus = label("Ready", 301, 56)
+	uiStatus = label("Ready", 340, 56)
 	local close = create("TextButton", {
 		Text = "Close",
-		Position = UDim2.new(1, -82, 0, 358),
+		Position = UDim2.new(1, -82, 0, 404),
 		Size = UDim2.fromOffset(62, 24),
 		BackgroundTransparency = 1,
 		TextColor3 = fg,
@@ -941,12 +1253,28 @@ local function showUI()
 		busy = value
 		ahl.Active = not value and capability.ahl
 		xml.Active = not value and capability.rbxlx
+		modeBtn.Active = not value and capability.ahl
 		ahl.AutoButtonColor = ahl.Active
 		xml.AutoButtonColor = xml.Active
+		modeBtn.AutoButtonColor = modeBtn.Active
 		if value then
 			uiProgress.Size = UDim2.new(0.02, 0, 1, 0)
 		end
 	end
+	modeBtn.Activated:Connect(function()
+		if busy then
+			return
+		end
+		local nextIdx = 1
+		for i, m in ipairs(modeOrder) do
+			if m == CONFIG.DecompileMode then
+				nextIdx = (i % #modeOrder) + 1
+				break
+			end
+		end
+		CONFIG.DecompileMode = modeOrder[nextIdx]
+		modeBtn.Text = modeLabels[CONFIG.DecompileMode]
+	end)
 	uiFallback = function(reason)
 		info.Text = "Saved AHL fallback. RBXLX error: " .. reason
 	end

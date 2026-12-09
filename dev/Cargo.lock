@@ -455,7 +455,7 @@ dependencies = [
 
 [[package]]
 name = "rbxl-script-extractor"
-version = "0.4.6-native-tovek.2"
+version = "0.5.0"
 dependencies = [
  "quick-xml",
  "rbx_binary",

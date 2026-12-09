@@ -1,35 +1,44 @@
-# Potassium Native Exporter
+# Potassium Rojo TUI — Offline Decompiler & Native Export Guide (0.5.0)
 
-Owner: Ahlstarr Mayijshan. Canonical script: `scripts/Potassium Native Exporter.luau` (also at portable root).
+Owner: Ahlstarr Mayijshan.
+Primary unified exporter: `Potassium Decompiler.luau`.
+Legacy compatibility exporter: `scripts/Potassium Native Exporter.luau`.
 
-## What it does
+## Unified Export Flow (Recommended)
 
-Inside the Potassium executor:
+Run `Potassium Decompiler.luau` in Potassium:
 
-1. Scans remotes under safe service roots (no whole-place `GetDescendants`).
-2. Decompiles scripts with the **native C** `decompile` (guards against Better Decompiler overwriting `getgenv().decompile`).
-3. Writes `sources/`, `errors/`, `manifest.partial.jsonl`, `remotes.json`, `summary.json`, `manifest.json`.
-4. On failure (or always if configured), dumps `bytecode/<hash>.bin` for offline **Tovek**.
+1. Choose `.ahl` (or Roblox `.rbxl`/`.rbxlx`) and decompile mode:
+   - `Auto` (default): tries native `decompile()`, dumps `bytecode/<hash>.bin` on failure, and automatically degrades to fast bytecode-only dumping after 12 consecutive native failures with valid bytecode.
+   - `Bytecode-Only`: skips in-game `decompile()` and dumps hierarchy + remotes + bytecode in seconds for offline Tovek.
+   - `Native`: attempts native `decompile()` on every script while still dumping bytecode on failure.
+2. Drop the resulting `export.ahl` (or export folder) onto `potassium-rojo-tui.exe`, or run:
+   ```powershell
+   .\potassium-rojo-tui.exe --convert "D:\Exports\potassium_export_12345_abcd" "D:\Exports\game-rojo"
+   ```
 
-## Convert to Rojo / `_ref`
+## Offline Tovek Pipeline & Multi-Decompiler Fallback
 
-```powershell
-# From portable root after building from dev/
-.\potassium-rojo-tui.exe --convert "D:\Exports\potassium_native_decompile_123" "D:\Exports\game-rojo"
-# or select manifest.partial.jsonl / the export folder in the TUI
-```
+- **Input immutability**: input folders and files are never modified.
+- **Pass 1 (strict)**: runs `luau-lifter.exe decompile-folder --threads 0 --cache-dir <external-cache>` in parallel across all CPU cores with executable-keyed caching.
+- **Pass 2 (dispatcher retry)**: retries strict-mode refusals with `--allow-certified-dispatcher`.
+- **Pass 3 (`fallbackDecompilers`)**: optionally runs additional user-configured CLI decompilers (such as LunaUX or PumbaaDev) on remaining failed bytecodes.
+- **Verified auto-update**: checks `Kiet1308/Tovek` GitHub releases every 24h (or on demand via `U` in TUI / `--update-tovek`), verifies `SHA256SUMS.txt`, and installs into a versioned folder with rollback.
 
-The converter reads the jsonl (not only `scripts[]` in `manifest.json`), optionally runs Tovek on failed rows that have bytecode, then writes hierarchy-v2 + `_ref` when Python is available.
+## Configuration (`potassium-rojo-tui.json`)
 
-## Tovek config
-
-In `potassium-rojo-tui.json` (workspace or beside the app):
+Copy `potassium-rojo-tui.example.json` to `potassium-rojo-tui.json` beside the app or workspace (never commit machine-local paths):
 
 ```json
 {
-  "tovekPath": "C:\\Users\\Zlota\\OneDrive\\Documents\\ChatGPT\\Reverse Scripting\\.tools\\tovek-v2.7\\tovek.cmd",
-  "tovekArgs": ["-e"]
+  "tovekPath": "",
+  "tovekArgs": ["-e"],
+  "tovekAutoUpdate": true,
+  "tovekStyle": "default",
+  "tovekAssumeStandardLibraries": false,
+  "tovekCacheDir": "",
+  "fallbackDecompilers": []
 }
 ```
 
-Or set env `POTASSIUM_TOVEK` to the launcher path. Binary is **not** bundled in the portable ZIP.
+Resolution order for Tovek: `POTASSIUM_TOVEK` env -> `potassium-rojo-tui.json` -> managed auto-updated `%LOCALAPPDATA%\PotassiumRojoTUI\tools\tovek\current\luau-lifter.exe` -> `PATH`.

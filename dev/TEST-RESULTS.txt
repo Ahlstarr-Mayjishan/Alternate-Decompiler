@@ -1,0 +1,157 @@
+Potassium / AHL 0.4.5 — 2026-10-02
+
+Authoritative results: validation/RELEASE-GATE.json and the individual reports
+inside the versioned release. Older root reports are retained baselines.
+Release 0.4.5 has binary-bound Studio edit-context verification of full native/AHL
+captures, controlled exporter data and manifest v2 Disabled/RunContext, bound to
+this converter/exporter. Nightbound Studio verification is included in the final
+release gate. Consult current-release.json for the locally active version.
+
+PASS: Rust/Luau formatting, clippy all-targets -D warnings, release build.
+PASS: 86 Rust checks; one render microbenchmark ignored by the normal gate.
+      Background read coalescing, stale-result rejection, 10,000 mixed events,
+      compact statistics/details, cancellation, actual denied writes, log-drain
+      failure, child/descendant cleanup and transactional output publication.
+PASS: 25 Luau exporter mock API/UI/fallback cases, including nine consecutive
+      failures, empty readable Source/native decode, empty-bytecode preflight,
+      missing/throwing APIs, invalid UTF-8 and failed native-save AHL fallback.
+PASS: 39 direct-import and 13 legacy/hierarchy integration checks; standalone
+      conversion without Rojo/converter on PATH, exact source/hierarchy,
+      Unicode, duplicate identities, nested scripts, Disabled/RunContext,
+      retained per-script errors and failure/occupied-output safeguards.
+PASS: native console loading/failure/AHL/navigation; large-tree scaling to
+      20,001 nodes; shared 2 MiB Source/256 references; 4,001-node conversion.
+PASS: prolonged mouse/wheel/focus/resize session, at least 60 seconds by default.
+      First full 0.4.0 gate: 460,800 events / 192 real viewport changes; no double
+      active row or unexpected exit; correct hover in both panes afterwards.
+PASS: actual Windows Terminal/ConPTY, 2,880 events, frontend resize, compact
+      counts and hover during conversion. Cells checked; GPU pixels not certified.
+PASS: real Nightbound XML, 148,451,238 bytes / 167,428 scene instances.
+      Independent inventory, exact 380 retained nodes and 169 source SHA256s,
+      983,804 source bytes / 139 remotes, Rojo roundtrip, input hash unchanged.
+PASS: real Studio edit context, rebuilt Nightbound: 308 target instances,
+      169 exact sources and 139 remotes. Imported code is not played.
+PASS: actual Potassium AHL artifacts: 20-node fixture, 14 scripts / 9 failures
+      followed by 5 recovered sources; all three remote types; Unicode, duplicate
+      names, nested scripts. Native decompiler recovers a live ModuleScript with
+      empty readable Source (2,208 bytes). Both bundles match current converter
+      and real Rojo. Studio also verifies the controlled fixture.
+PASS: seven release-safety checks, including exact backup/rollback, idempotent
+      activation, tamper/reparse rejection and real file-lock recovery/retry.
+      Running old apps are never killed. Per-file/ZIP SHA256, locked dependency
+      licenses, conservative archive paths and deterministic ZIP are verified.
+PASS: five isolated current-user AHL association checks: repeat registration
+      preserves unrelated applications/handlers and existing defaults; UserChoice
+      is untouched; Unicode/space paths, friendly app name and capabilities work;
+      unsafe targets/missing executables reject; owned QA state is cleaned.
+      The actual Windows Shell also recognizes Potassium Rojo TUI by its friendly
+      name. Default selection still requires Windows UI; registration is not a
+      guarantee that a user has chosen Always or that Explorer has refreshed.
+
+PASS: final-source-bound Potassium execution: game/nil-root discovery excludes
+      30,266 system scripts, retains 1,268 nodes, 956 scripts and 34 remotes.
+      884 recovered sources verified exactly; 72 failures preserve status/error.
+      Full AHL export 18.187 seconds; native Potassium RBXLX 3.766 seconds.
+      Native XML and AHL independently match converter and real Rojo roundtrips.
+PASS: native saveinstance object/options contract, custom CoreGui preservation,
+      same-name game folders, unparented containers, content-based format detection,
+      opaque scene-only classes and rejection of missing retained ancestor classes.
+PASS: runtime container archives in XML, binary Roblox, AHL and v2 manifests;
+      original identities, duplicate names, nested scripts/remotes, lookalike
+      folders and per-script failure metadata remain intact.
+PASS: full native-place and full AHL imports in real Studio edit context:
+      990 target instances each, 956 scripts and all 34 remotes. Folder archive
+      attributes are checked: one native archive, three AHL archives.
+      AHL: 884 recovered sources / 72 missing-source placeholders.
+      Native: 841 exact input Source fields / 115 missing-source placeholders.
+PASS: manifest v2 Disabled/RunContext preservation through actual Rojo;
+      invalid values/class combinations are rejected by both preview and
+      conversion. Two new Rust cases failed before the fix and pass afterwards.
+PASS: oversized manifest and external source files reject before allocation in
+      preview and conversion; bounded readers check real EOF and cancellation.
+      Per-file limits are enforced even if the file grows after metadata lookup.
+
+PASS: tiny truncated/short compressed binary files report errors without panic;
+      the same preview worker reads a valid input afterwards. The decoder receives
+      only complete checked headers; normal LZ4/ZSTD/uncompressed inputs preserve
+      the same inventory. Total declared decoded chunks are capped at 512 MiB,
+      header counts at 1,000,000 scene instances and 200,000 classes.
+PASS: complete LZ4/ZSTD chunks with false decoded length return errors instead of
+      panic (32/32 small CLI cases, all four extensions and both binaries).
+      The new Rust regression failed before the fix and passes after it. The
+      same preview worker handles both errors then reads a valid AHL input.
+      Valid uncompressed/LZ4/ZSTD binary conversions preserve exact source bytes
+      against XML, over all four supported Roblox extensions.
+PASS: vendored rbx_binary runtime matches the checksum-verified upstream 3.0.0
+      archive except reviewed decoded-length, exact/incremental string reads and
+      Content table validation in three runtime files. Codec dependencies
+      and license stay unchanged. All vendor files join the source snapshot and
+      release package; the Cargo registry/cache is not modified.
+
+Limits: inaccessible/server-only objects cannot be certified. Native XML content
+and omitted branches depend on the executor; source text preservation does not
+prove native decompilation succeeded for every script. API detection is not a
+UNC/sUNC compliance score. Opaque native calls cannot be hard-cancelled by this
+script. Studio edit-data checks do not cover all interactive workflows. Console
+cells are not GPU pixel evidence. Runtime-only RobloxReplicatedStorage, Player
+and PlayerGui are editable Folder archives; their original runtime privileges
+and behavior cannot be recreated from an export. All-platform/all-executor production certification
+is not claimed. Original place files, live source content, gateway credentials and
+private Studio helpers are not packaged.
+PASS: manifest v2 relative aliases use one canonical source buffer: the same
+      bounded 64-reference/1 MiB test drops conversion peak from 74.129 MiB to
+      11.102 MiB; all 64 source SHA256s and original path spellings match.
+      Independent files exceeding 512 MiB in total reject during metadata
+      preflight without output. Five Rust regressions exercise alias sharing,
+      aggregate limits, post-preflight change, actual stream growth, UTF-8/path
+      validation and cancellation. These are byte budgets, not a certification
+      of every allocation or the entire process working set. Legacy v1 retains
+      its historical behavior; compressed binary DOM allocation remains open.
+
+PASS: incomplete internal Source/META strings reject before output. The same
+      32 CLI cases went from 32 accepted/16 published before the fix to 32 errors,
+      0 published after it. Same preview worker handles both errors then a valid
+      AHL. Empty/Unicode names and source bytes, including CRLF, remain exact.
+PASS: tiny files claiming 4,294,967,295 string bytes reject below 40 MiB sampled
+      peak across both binaries and actions. Actual 2 MiB Unicode source content
+      remains byte-exact; bounded before/after median inspections were about
+      27-28 ms on this machine, with conversion peak below 30 MiB. This measurement
+      is not an all-machine latency/memory guarantee. Counts and aggregate DOM
+      allocations are still open for further review.
+
+PASS: Content URI/object/external tables validate counts and required bytes. Four
+      controlled malformed inputs across both binaries/four extensions/inspect
+      and conversion: 64 actions previously caused 48 panic exits, 16 accepted
+      reads and eight published outputs; all 64 now return errors with no panic
+      or output. Seven malformed Content cases are in the direct-import gate,
+      including three false u32::MAX counts tested only after validation exists.
+      Preview continues on the same worker; valid None/Unicode URI/Object and
+      external data retain exact identities and script bytes. Source/memory
+      budgets still do not bound every semantic count or aggregate DOM allocation.
+      Studio revalidates earlier authorized native/AHL captures with 0.4.5;
+      these checks do not assert a fresh live-game export or current guard status.
+
+PASS: binary PRNT graph validation: ten controlled small invalid inputs across
+      both binaries/four extensions/inspect+conversion. Before: 160 actions,
+      80 panic exits, 80 accepted reads and 40 published outputs. After: all 160
+      errors, no panic/output. Twelve negative cases include huge declared count
+      and short arrays, tested only after guards. The same preview worker recovers
+      and reads valid AHL. Valid single/split tables, unusual entry order, duplicate
+      names, Unicode, nested scripts, root/sibling order and sources remain exact.
+PASS: generated valid 2,000/10,000-script binary graphs retain exact counts with
+      a linear graph check. Bounded before/after 10,000-script inspection medians
+      were 72.2/72.8 ms on this machine; this is not a general latency guarantee.
+      Tiny PRNT claims of u32::MAX reject before array allocation, below 40 MiB
+      sampled process memory, in both binaries/actions without output.
+PASS: actual Nightbound retained workspace -> real Rojo binary -> converter:
+      all 380 nodes, 169 sources and 139 remotes match exactly; original input
+      hash unchanged. This is a derived binary, not a fresh executor snapshot.
+PASS STUDIO 0.4.5: native/AHL each retain 990 target instances/956 scripts/
+      34 remotes with one/three archives; manifest Disabled/RunContext retains
+      two scripts. Controlled fixture verifies 17 targets/14 sources/3 remotes
+      and clean process exit. Earlier failed checks are retained and not counted
+      as passes; exact validator/runtime hashes bind the completed checks.
+      Nightbound Studio verification is part of the final gate. Gateway is
+      unavailable after restart; fresh executor and anti-AFK status remain
+      unverified. INST/META/interleaved counts and total DOM allocation still
+      need independent review.

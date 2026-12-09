@@ -588,6 +588,104 @@ return {}
         with self.assertRaises(ref.RefError): self.fixture.graph(watch=self.fixture.root / "_ref/watch.txt")
         self.assertEqual(before, tree_hashes(self.fixture.root / "_ref"))
 
+    def test_luau_function_attributes_and_interpolated_strings(self):
+        source = '''local t = {}
+@native local function helper(x: number): number
+    return x + 1
+end
+@native function t.Step(v: number)
+    local key = `Point{v}`
+    local nested = `table { {a = 1} } and \\{lit\\} and {require(script.Parent.GrappleReplicator)}`
+    return key, nested
+end
+t.Inline = @[native, deprecated] function(p)
+    return `plain`
+end
+return t
+'''
+        graph, analysis = self.analyze(source)
+        self.assertEqual(analysis["parseStatus"], "ok")
+        self.assertEqual([item["name"] for item in analysis["exports"]], ["Inline", "Step"])
+        self.assertEqual([edge["target"] for edge in analysis["requires"]], ["replicator"])
+        self.assertFalse(any(u["kind"] == "syntax" for u in graph["unresolved"]))
+
+    def test_protocol_extraction_commands_and_handler_params(self):
+        source = '''local Action = game:GetService("ReplicatedStorage").Remotes.Action
+Action:FireServer("Equip", { Slot = 2, Active = true })
+Action.OnClientEvent:Connect(function(status, payload)
+    return status, payload
+end)
+return {}
+'''
+        graph, analysis = self.analyze(source)
+        self.assertEqual(analysis["parseStatus"], "ok")
+        self.assertEqual(len(graph["protocol"]), 1)
+        proto = graph["protocol"][0]
+        self.assertIn("Equip", proto["commands"])
+        self.assertEqual(proto["sends"][0]["argCount"], 2)
+        self.assertEqual(proto["listeners"][0]["params"], ["status", "payload"])
+        proto_md = (self.fixture.root / "_ref/PROTOCOL.md").read_text(encoding="utf-8")
+        self.assertIn("Equip", proto_md)
+        proto_list = (self.fixture.root / "_ref/protocol/list.md").read_text(encoding="utf-8")
+        self.assertIn("function(status, payload)", proto_list)
+
+    def test_mechanics_and_game_brain_generation(self):
+        self.fixture.add("itemdata", "ItemData", "specials", 'return { Sword = { Damage = 10 }, Shield = { Defense = 5 }, Bow = { Damage = 8 } }')
+        source = '''local CS = game:GetService("CollectionService")
+local UIS = game:GetService("UserInputService")
+local CAS = game:GetService("ContextActionService")
+local RS = game:GetService("RunService")
+local MS = game:GetService("MarketplaceService")
+local _ = require(script.Parent.GrappleReplicator)
+local _items = require(script.Parent.ItemData)
+CS:GetTagged("Enemy")
+script:GetAttribute("Team")
+CAS:BindAction("Dash", function() end, false, Enum.KeyCode.Q)
+RS.Heartbeat:Connect(function(dt) end)
+MS:PromptGamePassPurchase(nil, 987654)
+return {}
+'''
+        graph, analysis = self.analyze(source)
+        self.assertEqual(analysis["parseStatus"], "ok")
+        mech = graph["mechanics"]
+        self.assertIn("Enemy", mech["tags"])
+        self.assertIn("Team", mech["attributes"])
+        self.assertIn("KeyCode.Q", mech["keybinds"])
+        self.assertIn("Action:Dash", mech["keybinds"])
+        self.assertTrue(any(l["api"] == "Heartbeat:Connect" for l in mech["loops"]))
+        self.assertIn("987654", mech["marketplaceIds"])
+        self.assertTrue(any(t["id"] == "itemdata" and t["entries"] == 3 for t in mech["dataTables"]))
+        self.assertTrue(any(h["id"] == "replicator" for h in graph["hubs"]))
+        for name in ("GAME-BRAIN.md", "PROTOCOL.md", "MECHANICS.md"):
+            p = self.fixture.root / "_ref" / name
+            self.assertTrue(p.is_file())
+            self.assertLess(p.stat().st_size, ref.PAGE_BYTES)
+        brain_md = (self.fixture.root / "_ref/GAME-BRAIN.md").read_text(encoding="utf-8")
+        self.assertIn("GrappleReplicator", brain_md)
+        self.assertIn("ItemData", brain_md)
+
+    def test_game_context_live_snapshot_renders(self):
+        self.fixture.write()
+        manifest_path = self.fixture.root / "studio-import-manifest.json"
+        m = json.loads(manifest_path.read_text(encoding="utf-8"))
+        m["placeId"] = 11380216916
+        m["gameContext"] = {
+            "placeVersion": 42,
+            "collectionTags": [{"tag": "BossNPC", "count": 7}],
+            "playerAttributes": {"Coins": {"type": "number", "preview": 500}},
+            "leaderstats": [{"name": "Wins", "className": "IntValue", "valueType": "number"}],
+            "services": {"ReplicatedStorage": {"childCount": 3, "topChildren": [{"name": "Modules", "className": "Folder"}], "attributes": {}}},
+        }
+        manifest_path.write_text(json.dumps(m), encoding="utf-8")
+        self.fixture.graph()
+        brain_md = (self.fixture.root / "_ref/GAME-BRAIN.md").read_text(encoding="utf-8")
+        mech_md = (self.fixture.root / "_ref/MECHANICS.md").read_text(encoding="utf-8")
+        self.assertIn("11380216916", brain_md)
+        self.assertIn("Modules", brain_md)
+        self.assertIn("BossNPC", mech_md)
+        self.assertIn("Wins", mech_md)
+        self.assertIn("Coins", mech_md)
+
 
 def benchmark(directory, count):
     fixture = Fixture(directory)
