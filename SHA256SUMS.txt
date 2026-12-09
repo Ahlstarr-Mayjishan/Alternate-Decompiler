@@ -1,0 +1,2 @@
+3bc4ec8eb16438ce416f9b6bae331345c91ff9a5195f2b17be71ffdfb4d25678  potassium-rojo-tui.exe
+44386aedcafcd0e1677d8ebf467b908d73b8861911a13b4a22c5eaa6036ff32f  manifest_to_rojo.exe

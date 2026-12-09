@@ -1,0 +1,422 @@
+//! Automatic, supervised reference analysis after workspace publication.
+//! The analyzer is trusted application code, embedded in the executable.
+use rbxl_script_extractor::{control::CancelToken, process};
+use serde::Deserialize;
+use std::{
+    collections::HashSet,
+    ffi::OsString,
+    fs::{self, OpenOptions},
+    io::{self, BufReader, Read, Write},
+    os::windows::fs::MetadataExt,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
+
+const ANALYZER: &[u8] = include_bytes!("../../../scripts/potassium_ref.py");
+const MAX_JSON: u64 = 512 * 1024 * 1024;
+const PROBE: &str = "import sys,json; print(json.dumps({'version':list(sys.version_info[:2]),'executable':sys.executable})); sys.exit(0 if sys.version_info >= (3,11) else 1)";
+
+#[derive(Clone, Default)]
+pub struct Options {
+    pub previous: Option<PathBuf>,
+    pub watch: Option<PathBuf>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Ratio {
+    pub resolved: usize,
+    pub total: usize,
+}
+impl Ratio {
+    pub fn display(&self) -> String {
+        if self.total == 0 {
+            "N/A".to_owned()
+        } else {
+            format!("{:.2}%", self.resolved as f64 * 100.0 / self.total as f64)
+        }
+    }
+}
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Stats {
+    pub files: usize,
+    pub missing_sources: usize,
+    pub partial_or_unsupported_files: usize,
+    pub require: Ratio,
+    pub remote: Ratio,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Summary {
+    format: String,
+    format_version: u64,
+    analyzer_version: String,
+    source_schema_version: u64,
+    stats: Stats,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Schema {
+    schema_version: u64,
+}
+#[derive(Deserialize)]
+struct PythonProbe {
+    version: [u32; 2],
+    executable: PathBuf,
+}
+
+pub enum Outcome {
+    Ready(Stats),
+    Legacy,
+}
+impl Outcome {
+    pub fn status(&self) -> String {
+        match self {
+            Self::Ready(stats) => format!(
+                "Created workspace; links ready (require {}, remote {}). I details / L log.",
+                stats.require.display(),
+                stats.remote.display()
+            ),
+            Self::Legacy => {
+                "Created legacy workspace; links require a hierarchy-v2 export. I details / L log."
+                    .to_owned()
+            }
+        }
+    }
+    pub fn details(&self, output: &Path) -> Vec<String> {
+        match self {
+            Self::Ready(stats) => vec![
+                format!("Source map: {}", output.join("_ref/INDEX.md").display()),
+                format!("Changes: {}", output.join("_ref/CHANGES.md").display()),
+                format!("Linked require: {}/{} ({})", stats.require.resolved, stats.require.total, stats.require.display()),
+                format!("Linked remote/signal sites: {}/{} ({})", stats.remote.resolved, stats.remote.total, stats.remote.display()),
+                format!("Readable files: {}; missing sources: {}; partial/unsupported files: {}", stats.files, stats.missing_sources, stats.partial_or_unsupported_files),
+                "Static source references; unseen server code and unresolved paths are not guessed.".to_owned(),
+            ],
+            Self::Legacy => vec!["Source links unavailable for legacy schema 1; the converted workspace is preserved.".to_owned()],
+        }
+    }
+}
+
+struct CheckedReader<R> {
+    input: R,
+    remaining: u64,
+    cancel: CancelToken,
+}
+impl<R: Read> Read for CheckedReader<R> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        if self.cancel.is_cancelled() {
+            return Err(io::Error::other("Link analysis cancelled"));
+        }
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining == 0 {
+            return if self.input.read(&mut [0_u8; 1])? == 0 {
+                Ok(0)
+            } else {
+                Err(io::Error::other("Reference metadata exceeds 512 MiB"))
+            };
+        }
+        let limit = (self.remaining as usize).min(bytes.len());
+        let count = self.input.read(&mut bytes[..limit])?;
+        self.remaining -= count as u64;
+        Ok(count)
+    }
+}
+
+fn json<T: serde::de::DeserializeOwned>(path: &Path, cancel: &CancelToken) -> Result<T, String> {
+    cancel.check().map_err(|error| error.to_string())?;
+    let metadata =
+        fs::symlink_metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    if !metadata.is_file() || metadata.file_attributes() & 0x400 != 0 || metadata.len() > MAX_JSON {
+        return Err(format!(
+            "Reference metadata must be a regular file within 512 MiB: {}",
+            path.display()
+        ));
+    }
+    let input = fs::File::open(path).map_err(|error| error.to_string())?;
+    let result = serde_json::from_reader(BufReader::new(CheckedReader {
+        input,
+        remaining: MAX_JSON,
+        cancel: cancel.clone(),
+    }))
+    .map_err(|error| format!("Invalid reference metadata: {error}"));
+    cancel.check().map_err(|error| error.to_string())?;
+    result
+}
+
+fn candidates(
+    application: &Path,
+    search: Option<OsString>,
+    windows: Option<OsString>,
+) -> Vec<PathBuf> {
+    let mut paths = vec![
+        application.join("runtime/python.exe"),
+        application.join("python/python.exe"),
+    ];
+    let directories: Vec<_> = search
+        .map(|path| std::env::split_paths(&path).collect())
+        .unwrap_or_default();
+    // Never ask cmd/PowerShell to interpret a path, or search the export's current directory.
+    for name in ["python.exe", "python3.exe", "py.exe"] {
+        paths.extend(
+            directories
+                .iter()
+                .filter(|path: &&PathBuf| path.is_absolute())
+                .map(|path| path.join(name)),
+        );
+    }
+    // Explorer can retain an old PATH even when the standard launcher is installed.
+    if let Some(windows) = windows.map(PathBuf::from).filter(|path| path.is_absolute()) {
+        paths.push(windows.join("py.exe"));
+    }
+    let mut seen = HashSet::new();
+    paths
+        .into_iter()
+        .filter_map(|path| {
+            // Uninstalled App Execution Aliases can open the Store. Do not invoke those.
+            if path
+                .to_string_lossy()
+                .to_lowercase()
+                .contains("\\microsoft\\windowsapps\\")
+            {
+                return None;
+            }
+            let path = path.canonicalize().ok()?;
+            let key = path.to_string_lossy().to_lowercase();
+            (path.is_file() && seen.insert(key)).then_some(path)
+        })
+        .collect()
+}
+
+fn interpreter(application: &Path, logs: &Path, cancel: &CancelToken) -> Result<PathBuf, String> {
+    for (index, path) in candidates(
+        application,
+        std::env::var_os("PATH"),
+        std::env::var_os("SystemRoot"),
+    )
+    .into_iter()
+    .enumerate()
+    {
+        cancel.check().map_err(|error| error.to_string())?;
+        let mut command = Command::new(&path);
+        if path
+            .file_stem()
+            .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("py"))
+        {
+            command.arg("-3");
+        }
+        command
+            .args(["-I", "-S", "-B", "-c", PROBE])
+            .current_dir(logs);
+        let output = match process::run(
+            &mut command,
+            cancel,
+            Duration::from_secs(5),
+            logs,
+            &format!("python-probe-{index}"),
+        ) {
+            Ok(output) => output,
+            Err(error) if cancel.is_cancelled() => return Err(error.to_string()),
+            Err(_) => continue,
+        };
+        if !output.status.success() {
+            continue;
+        }
+        let Ok(probe) = serde_json::from_slice::<PythonProbe>(&output.stdout) else {
+            continue;
+        };
+        if probe.version >= [3, 11] && probe.executable.is_absolute() && probe.executable.is_file()
+        {
+            return probe
+                .executable
+                .canonicalize()
+                .map_err(|error| error.to_string());
+        }
+    }
+    Err("Python 3.11+ was not found. The workspace is saved; install Python or place its portable runtime in this app's runtime folder, then retry.".to_owned())
+}
+
+pub fn analyze(
+    output: &Path,
+    application: &Path,
+    logs: &Path,
+    options: &Options,
+    cancel: &CancelToken,
+) -> Result<Outcome, String> {
+    let output = output.canonicalize().map_err(|error| error.to_string())?;
+    let schema: Schema = json(&output.join("studio-import-manifest.json"), cancel)?;
+    if schema.schema_version == 1 {
+        return Ok(Outcome::Legacy);
+    }
+    if schema.schema_version != 2 {
+        return Err("Unsupported workspace schema for source links".to_owned());
+    }
+    let python = interpreter(application, logs, cancel)?;
+    let script = logs.join("reference-analyzer.py");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&script)
+        .map_err(|error| format!("Cannot prepare built-in link analyzer: {error}"))?;
+    file.write_all(ANALYZER)
+        .map_err(|error| error.to_string())?;
+    file.flush().map_err(|error| error.to_string())?;
+    drop(file);
+    let mut command = Command::new(python);
+    command
+        .args(["-I", "-S", "-B"])
+        .arg(&script)
+        .arg(&output)
+        .current_dir(logs);
+    if let Some(previous) = &options.previous {
+        let previous = std::path::absolute(previous).map_err(|error| error.to_string())?;
+        command.arg("--previous").arg(previous);
+    }
+    if let Some(watch) = &options.watch {
+        let watch = std::path::absolute(watch).map_err(|error| error.to_string())?;
+        command.arg("--watch").arg(watch);
+    }
+    let result = process::run(
+        &mut command,
+        cancel,
+        Duration::from_secs(300),
+        logs,
+        "reference-analysis",
+    )
+    .map_err(|error| error.to_string())?;
+    if !result.status.success() {
+        let detail = String::from_utf8_lossy(&result.stderr);
+        let message = detail
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("Source link analysis did not finish; see the full log.");
+        return Err(message
+            .chars()
+            .filter(|char| !char.is_control())
+            .take(400)
+            .collect());
+    }
+    let summary: Summary = json(&output.join("_ref/graph.json"), cancel)?;
+    if summary.format != "potassium-reference"
+        || summary.format_version != 1
+        || summary.analyzer_version != "1.0.0"
+        || summary.source_schema_version != 2
+        || summary.stats.require.resolved > summary.stats.require.total
+        || summary.stats.remote.resolved > summary.stats.remote.total
+        || !output.join("_ref/INDEX.md").is_file()
+        || !output.join("_ref/CHANGES.md").is_file()
+        || !output.join("_ref/hashes.json").is_file()
+        || !output.join("_ref/.generation.json").is_file()
+    {
+        return Err(
+            "Source link analyzer did not publish a complete supported snapshot".to_owned(),
+        );
+    }
+    Ok(Outcome::Ready(summary.stats))
+}
+
+pub fn incomplete(cancelled: bool) -> String {
+    if cancelled {
+        "Created workspace; link analysis cancelled. Exported files are preserved. I details / L log.".to_owned()
+    } else {
+        "Created workspace; links incomplete. Exported files are preserved. I details / L log."
+            .to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_link_work_does_not_claim_export_was_removed() {
+        assert!(incomplete(true).contains("preserved"));
+        assert!(incomplete(false).contains("links incomplete"));
+        assert!(!incomplete(true).contains("not published"));
+    }
+
+    #[test]
+    fn ratio_has_no_false_hundred_percent_for_an_empty_set() {
+        assert_eq!(
+            Ratio {
+                resolved: 0,
+                total: 0
+            }
+            .display(),
+            "N/A"
+        );
+        assert_eq!(
+            Ratio {
+                resolved: 3,
+                total: 4
+            }
+            .display(),
+            "75.00%"
+        );
+    }
+
+    #[test]
+    fn metadata_reads_stop_when_cancelled_and_when_over_budget() {
+        let cancel = CancelToken::default();
+        let mut reader = CheckedReader {
+            input: &b"abcd"[..],
+            remaining: 3,
+            cancel: cancel.clone(),
+        };
+        let mut bytes = Vec::new();
+        assert!(reader.read_to_end(&mut bytes).is_err());
+        cancel.cancel();
+        let mut reader = CheckedReader {
+            input: &b"abc"[..],
+            remaining: 10,
+            cancel,
+        };
+        assert!(reader.read_to_end(&mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn embedded_analyzer_is_the_supported_program() {
+        let source = std::str::from_utf8(ANALYZER).unwrap();
+        assert!(source.contains("VERSION = \"1.0.0\""));
+        assert!(source.contains("sys.dont_write_bytecode = True"));
+    }
+
+    #[test]
+    fn discovery_never_searches_relative_current_directory() {
+        let directory =
+            std::env::temp_dir().join(format!("reference-discovery-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let runtime = directory.join("runtime");
+        fs::create_dir(&runtime).unwrap();
+        let file = runtime.join("python.exe");
+        fs::write(&file, b"fixture, never executed").unwrap();
+        let result = candidates(&directory, Some(OsString::from(".;relative;")), None);
+        assert_eq!(result, vec![file.canonicalize().unwrap()]);
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(runtime).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn installed_launcher_is_found_when_path_is_empty() {
+        let directory =
+            std::env::temp_dir().join(format!("reference-system-launcher-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let launcher = directory.join("py.exe");
+        fs::write(&launcher, b"fixture, never executed").unwrap();
+        assert_eq!(
+            candidates(
+                &directory,
+                Some(OsString::new()),
+                Some(directory.clone().into_os_string())
+            ),
+            vec![launcher.canonicalize().unwrap()]
+        );
+        fs::remove_file(launcher).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+}

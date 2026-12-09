@@ -1,0 +1,20 @@
+<roblox version="4">
+<Item class="ReplicatedStorage" referent="RBX0"><Properties><string name="Name">ReplicatedStorage</string></Properties>
+ <Item class="Folder" referent="RBX1"><Properties><string name="Name">CON/Who?</string></Properties>
+  <Item class="ModuleScript" referent="RBX2"><Properties><string name="Name">Mother</string><ProtectedString name="Source"><![CDATA[return "Xin chào"]]></ProtectedString></Properties>
+   <Item class="LocalScript" referent="RBX3"><Properties><string name="Name">Child</string><ProtectedString name="Source">print("child")</ProtectedString><bool name="Disabled">true</bool></Properties></Item>
+   <Item class="RemoteEvent" referent="RBX4"><Properties><string name="Name">Signal</string></Properties></Item>
+  </Item>
+  <Item class="ModuleScript" referent="RBX5"><Properties><string name="Name">Same</string><ProtectedString name="Source">return 1</ProtectedString></Properties></Item>
+  <Item class="ModuleScript" referent="RBX6"><Properties><string name="Name">Same</string><ProtectedString name="Source">return 2</ProtectedString></Properties></Item>
+ </Item>
+ <Item class="RemoteFunction" referent="RBX7"><Properties><string name="Name">Query</string></Properties></Item>
+ <Item class="UnreliableRemoteEvent" referent="RBX8"><Properties><string name="Name">Fast</string></Properties></Item>
+ <Item class="Part" referent="RBX9"><Properties><string name="Name">Scene only</string></Properties></Item>
+</Item>
+<Item class="ServerScriptService" referent="RBXa"><Properties><string name="Name">ServerScriptService</string></Properties>
+ <Item class="Script" referent="RBXb"><Properties><string name="Name">ClientRunner</string><ProtectedString name="Source">print("client context")</ProtectedString><token name="RunContext">2</token><bool name="Disabled">true</bool></Properties>
+  <Item class="ModuleScript" referent="RBXc"><Properties><string name="Name">Nested</string><ProtectedString name="Source">return 3</ProtectedString></Properties></Item>
+ </Item>
+</Item>
+</roblox>

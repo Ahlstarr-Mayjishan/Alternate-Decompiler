@@ -1,0 +1,34 @@
+# Build / caches
+**/target/
+.dev-cargo-target/
+.build/
+.build-*/
+*.pdb
+
+# Archived evidence tree (kept on disk; not versioned in Git)
+old version/
+
+# Portable binaries at install root (rebuild from dev/)
+*.exe
+
+# Runtime / local noise
+logs/
+*.log
+.DS_Store
+Thumbs.db
+
+# Local secrets / machine-only
+.env
+.env.*
+potassium-rojo-tui.json
+dev/config.json
+.tovek-cache/
+tools/tovek/
+.cursor/
+**/__pycache__/
+*.pyc
+
+# Keep portable binaries tracked only if intentionally released;
+# ignore accidental rebuild dumps at root
+*.ilk
+*.exp

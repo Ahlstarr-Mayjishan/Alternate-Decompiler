@@ -1,0 +1,15 @@
+{
+  "version": "0.4.6-native-tovek.1",
+  "previousVersion": "0.4.5-background-ref.1",
+  "layout": "portable-root",
+  "application": "potassium-rojo-tui.exe",
+  "developmentTree": "dev",
+  "backup": "old version\\workspace-20261027-210935",
+  "installedUtc": "2026-11-08T00:30:00Z",
+  "fullReleaseCertification": false,
+  "features": [
+    "native-export-jsonl-import",
+    "tovek-post-pass",
+    "background-reference"
+  ]
+}

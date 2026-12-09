@@ -1,0 +1,3 @@
+# Ví dụ từ module bạn yêu cầu kiểm chứng; không phải toàn bộ hook của NULLSCAPE.
+# Mỗi dòng là một đường dẫn tên Roblox gốc, có thể bỏ phần service ở đầu.
+Movement/Specials/Grapple

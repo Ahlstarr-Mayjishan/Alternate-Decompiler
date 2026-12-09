@@ -1,0 +1,9 @@
+[
+  {
+    "index": 1,
+    "name": "Ping",
+    "className": "RemoteEvent",
+    "robloxPath": "ReplicatedStorage.Ping",
+    "pathSegments": ["ReplicatedStorage", "Ping"]
+  }
+]

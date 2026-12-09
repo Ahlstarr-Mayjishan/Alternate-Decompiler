@@ -1,0 +1,32 @@
+﻿POTASSIUM ROJO — 0.4.6-native-tovek.1
+
+MỞ ỨNG DỤNG
+Chạy Start Potassium Rojo TUI.cmd hoặc potassium-rojo-tui.exe ngay trong thư mục này.
+Build/source sống nằm ở dev\ (xem dev\DEV.md). Bản portable ở thư mục này.
+Chọn AHL/RBXL/RBXLX/manifest/native-export, nhấn C và xác nhận. Khi chưa chọn nơi lưu, TUI
+tạo thư mục riêng cạnh file đầu vào; thêm số khi trùng. S chọn nơi lưu khác.
+Phím 1/2 hoặc nút [Ổ] chọn ổ cho từng cột nguồn/đích.
+
+SCRIPT EXPORTER (AHL)
+Dùng Potassium Decompiler.luau cho hierarchy portable (.ahl).
+
+NATIVE EXPORTER + TOVEK
+Dùng Potassium Native Exporter.luau trong executor Potassium (native decompile).
+Output: potassium_native_decompile_<PlaceId>\ với sources\, bytecode\, manifest.partial.jsonl.
+Trong TUI chọn manifest.partial.jsonl (hoặc thư mục export) rồi C; hoặc:
+  potassium-rojo-tui.exe --convert-native "<export-dir>" "<empty-out>"
+Tovek (không kèm theo ZIP): cấu hình tovekPath trong potassium-rojo-tui.json
+hoặc biến môi trường POTASSIUM_TOVEK. Xem NATIVE-EXPORTER.md / REFERENCE-TOOL.md.
+
+NỐI SOURCE Ở NỀN
+Sau convert schema 2, TUI tự chạy Mapping script links và tạo _ref/.
+Python 3.11+ có sẵn được tìm tự động; không cần chạy .py riêng.
+I xem chi tiết, L xem log, Esc hủy tác vụ. Lỗi/hủy nối giữ nguyên kết quả convert.
+
+MỞ FILE AHL
+Enable AHL files.cmd vẫn dùng được khi cần đăng ký lại.
+
+OLD VERSION
+Bằng chứng/archive: old version\workspace-20261027-210935
+Không sửa/xóa old version nếu còn cần nguồn và bằng chứng kiểm thử.
+Source phát triển hiện tại: dev\

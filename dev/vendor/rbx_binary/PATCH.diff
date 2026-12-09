@@ -1,0 +1,211 @@
+--- a/src/chunk.rs
++++ b/src/chunk.rs
+@@ -46,7 +46,15 @@
+             }
+         };
+ 
+-        assert_eq!(data.len(), header.len as usize);
++        if data.len() != header.len as usize {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidData,
++                format!(
++                    "Binary chunk {:?} decoded length mismatch: declared {}, got {}",
++                    header.name, header.len, data.len()
++                ),
++            ));
++        }
+ 
+         Ok(Chunk {
+             name: header.name,
+--- a/src/core.rs
++++ b/src/core.rs
+@@ -103,8 +103,28 @@
+     fn read_binary_string(&mut self) -> io::Result<Vec<u8>> {
+         let length = self.read_le_u32()?;
+ 
+-        let mut value = Vec::with_capacity(length as usize);
+-        self.take(length as u64).read_to_end(&mut value)?;
++        // Read in bounded blocks instead of reserving an unverified length.
++        let mut value = Vec::new();
++        let mut reader = self.take(u64::from(length));
++        let mut buffer = [0; 8192];
++        while reader.limit() != 0 {
++            let bytes_read = match reader.read(&mut buffer) {
++                Ok(0) => {
++                    return Err(io::Error::new(
++                        io::ErrorKind::UnexpectedEof,
++                        format!(
++                            "Binary string is truncated: declared {}, got {}",
++                            length, value.len()
++                        ),
++                    ));
++                }
++                Ok(bytes_read) => bytes_read,
++                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
++                Err(error) => return Err(error),
++            };
++            value.try_reserve(bytes_read).map_err(io::Error::other)?;
++            value.extend_from_slice(&buffer[..bytes_read]);
++        }
+ 
+         Ok(value)
+     }
+@@ -113,11 +133,8 @@
+     /// strings. This function isn't always appropriate because Roblox's formats
+     /// generally aren't dilligent about data being valid Unicode.
+     fn read_string(&mut self) -> io::Result<String> {
+-        let length = self.read_le_u32()?;
+-        let mut value = String::with_capacity(length as usize);
+-        self.take(length as u64).read_to_string(&mut value)?;
+-
+-        Ok(value)
++        let value = self.read_binary_string()?;
++        String::from_utf8(value).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+     }
+ 
+     fn read_bool(&mut self) -> io::Result<bool> {
+--- a/src/deserializer/state.rs
++++ b/src/deserializer/state.rs
+@@ -1421,29 +1421,52 @@
+                 VariantType::Content => {
+                     let values = chunk.read_interleaved_i32_array(instances.len())?;
+ 
++                    let require_entries = |count: usize, remaining: usize, trailing: usize, table: &str| {
++                        if remaining.checked_sub(trailing).is_none_or(|available| count > available / 4) {
++                            return Err(std::io::Error::new(
++                                std::io::ErrorKind::UnexpectedEof,
++                                format!("Content {table} table is truncated: {count} entries, {remaining} bytes"),
++                            ));
++                        }
++                        Ok(())
++                    };
++
+                     let uri_count = chunk.read_le_u32()? as usize;
+-                    let mut uris = VecDeque::with_capacity(uri_count);
++                    // Every URI has a length word; object/external counts must follow.
++                    require_entries(uri_count, chunk.len(), 8, "URI")?;
++                    let mut uris = VecDeque::new();
+                     for _ in 0..uri_count {
+                         uris.push_front(chunk.read_string()?);
+                     }
+ 
+                     let object_count = chunk.read_le_u32()? as usize;
++                    require_entries(object_count, chunk.len(), 4, "object")?;
+                     let mut objects: VecDeque<i32> =
+                         chunk.read_referent_array(object_count)?.collect();
+ 
+-                    let external_count = chunk.read_le_u32().unwrap() as usize;
++                    let external_count = chunk.read_le_u32()? as usize;
+                     // We are advised by Roblox to just ignore this, as it's
+                     // meant for internal use. If we want to use it in the
+                     // future, it's a referent array.
+-                    let mut bytes = vec![0; external_count * 4];
+-                    chunk.read_to_end(&mut bytes)?;
++                    // Validate ignored external referents without allocating from their count.
++                    require_entries(external_count, chunk.len(), 0, "external")?;
+ 
+                     for (ty, instance) in values.zip(instances) {
+                         let value = match ty {
+                             0 => Content::none(),
+-                            1 => Content::from_uri(uris.pop_back().unwrap()),
++                            1 => Content::from_uri(uris.pop_back().ok_or_else(|| {
++                                std::io::Error::new(
++                                    std::io::ErrorKind::InvalidData,
++                                    "Content URI table has fewer entries than its type array",
++                                )
++                            })?),
+                             2 => {
+-                                let read_value = objects.pop_back().unwrap();
++                                let read_value = objects.pop_back().ok_or_else(|| {
++                                    std::io::Error::new(
++                                        std::io::ErrorKind::InvalidData,
++                                        "Content object table has fewer entries than its type array",
++                                    )
++                                })?;
+                                 if let Some(key) = self.instance_key_by_ref.get(&read_value) {
+                                     Content::from_referent(key.referent)
+                                 } else {
+@@ -1480,18 +1503,42 @@
+             });
+         }
+ 
+-        let number_objects = chunk.read_le_u32()?;
++        let number_objects = chunk.read_le_u32()? as usize;
++        if number_objects > self.instances.len() {
++            return Err(std::io::Error::new(
++                std::io::ErrorKind::InvalidData,
++                "Binary parent table has more entries than declared instances",
++            ).into());
++        }
++        // Two complete interleaved i32 arrays are needed. Check bytes before
++        // the shared array reader can allocate from the count.
++        if number_objects > chunk.len() / 8 {
++            return Err(std::io::Error::new(
++                std::io::ErrorKind::UnexpectedEof,
++                "Binary parent table is truncated",
++            ).into());
++        }
+ 
+         log::trace!("PRNT chunk ({number_objects} instances)");
+ 
+-        let subjects = chunk.read_referent_array(number_objects as usize)?;
+-        let parents = chunk.read_referent_array(number_objects as usize)?;
++        let subjects = chunk.read_referent_array(number_objects)?;
++        let parents = chunk.read_referent_array(number_objects)?;
+ 
+         for (id, parent_ref) in subjects.zip(parents) {
++            if !self.instance_key_by_ref.contains_key(&id) {
++                return Err(std::io::Error::new(
++                    std::io::ErrorKind::InvalidData,
++                    format!("Binary parent table refers to unknown child {id}"),
++                ).into());
++            }
+             if parent_ref == -1 {
+                 self.root_instance_refs.push(id);
+             } else {
+-                let instance_key = self.instance_key_by_ref[&parent_ref].key;
++                let instance_key = self.instance_key_by_ref.get(&parent_ref)
++                    .ok_or_else(|| std::io::Error::new(
++                        std::io::ErrorKind::InvalidData,
++                        format!("Binary parent table refers to unknown parent {parent_ref}"),
++                    ))?.key;
+                 self.instances[instance_key].children.push(id);
+             }
+         }
+@@ -1503,9 +1550,33 @@
+     pub(super) fn decode_end_chunk(&mut self, _chunk: &[u8]) -> Result<(), InnerError> {
+         log::trace!("END chunk");
+ 
+-        // We don't do any validation on the END chunk. There's no useful
+-        // information for us here as it just signals that the file hasn't been
+-        // truncated.
++        // Validate the complete graph once before finish drains keys. This
++        // preserves PRNT root/sibling order and also covers multiple chunks.
++        let mut seen = vec![false; self.instances.len()];
++        let mut remaining = seen.len();
++        let mut pending: VecDeque<_> = self.root_instance_refs.iter().copied().collect();
++        while let Some(referent) = pending.pop_front() {
++            let key = self.instance_key_by_ref.get(&referent)
++                .ok_or_else(|| std::io::Error::new(
++                    std::io::ErrorKind::InvalidData,
++                    format!("Binary hierarchy refers to unknown child {referent}"),
++                ))?.key;
++            if seen[key] {
++                return Err(std::io::Error::new(
++                    std::io::ErrorKind::InvalidData,
++                    format!("Binary hierarchy assigns child {referent} more than one parent"),
++                ).into());
++            }
++            seen[key] = true;
++            remaining -= 1;
++            pending.extend(self.instances[key].children.iter().copied());
++        }
++        if remaining != 0 {
++            return Err(std::io::Error::new(
++                std::io::ErrorKind::InvalidData,
++                format!("Binary hierarchy has {remaining} instances with cyclic or missing parent links"),
++            ).into());
++        }
+ 
+         Ok(())
+     }

@@ -1,0 +1,94 @@
+Third-party dependency attribution for Potassium / AHL 0.4.3.
+Inventory includes Cargo.lock target/build dependencies, including optional platforms.
+MIT is selected where an MIT OR alternative is offered. Separate BSD/Unicode notices remain applicable.
+Supplied reference binary and upstream MPL source are not bundled.
+
+ahash-0.8.12 | MIT OR Apache-2.0 | https://github.com/tkaitchuck/ahash | licenses/ahash-0.8.12/
+arrayvec-0.7.8 | MIT OR Apache-2.0 | https://github.com/bluss/arrayvec | licenses/arrayvec-0.7.8/
+autocfg-1.5.1 | Apache-2.0 OR MIT | https://github.com/cuviper/autocfg | licenses/autocfg-1.5.1/
+base64-0.13.1 | MIT/Apache-2.0 | https://github.com/marshallpierce/rust-base64 | licenses/base64-0.13.1/
+bitflags-1.3.2 | MIT/Apache-2.0 | https://github.com/bitflags/bitflags | licenses/bitflags-1.3.2/
+bitflags-2.13.2 | MIT OR Apache-2.0 | https://github.com/bitflags/bitflags | licenses/bitflags-2.13.2/
+blake3-1.8.7 | CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception | https://github.com/BLAKE3-team/BLAKE3 | licenses/blake3-1.8.7/
+byteorder-1.5.0 | Unlicense OR MIT | https://github.com/BurntSushi/byteorder | licenses/byteorder-1.5.0/
+cc-1.4.7 | MIT OR Apache-2.0 | https://github.com/rust-lang/cc-rs | licenses/cc-1.4.7/
+cfg-if-1.0.5 | MIT OR Apache-2.0 | https://github.com/rust-lang/cfg-if | licenses/cfg-if-1.0.5/
+constant_time_eq-0.4.2 | CC0-1.0 OR MIT-0 OR Apache-2.0 | https://github.com/cesarb/constant_time_eq | licenses/constant_time_eq-0.4.2/
+cpufeatures-0.3.1 | MIT OR Apache-2.0 | https://github.com/RustCrypto/utils | licenses/cpufeatures-0.3.1/
+dirs-6.0.0 | MIT OR Apache-2.0 | https://github.com/soc/dirs-rs | licenses/dirs-6.0.0/
+dirs-sys-0.5.0 | MIT OR Apache-2.0 | https://github.com/dirs-dev/dirs-sys-rs | licenses/dirs-sys-0.5.0/
+find-msvc-tools-0.1.13 | MIT OR Apache-2.0 | https://github.com/rust-lang/cc-rs | licenses/find-msvc-tools-0.1.13/
+getrandom-0.2.17 | MIT OR Apache-2.0 | https://github.com/rust-random/getrandom | licenses/getrandom-0.2.17/
+getrandom-0.3.4 | MIT OR Apache-2.0 | https://github.com/rust-random/getrandom | licenses/getrandom-0.3.4/
+getrandom-0.4.3 | MIT OR Apache-2.0 | https://github.com/rust-random/getrandom | licenses/getrandom-0.4.3/
+itoa-1.0.18 | MIT OR Apache-2.0 | https://github.com/dtolnay/itoa | licenses/itoa-1.0.18/
+jobserver-0.1.35 | MIT OR Apache-2.0 | https://github.com/rust-lang/jobserver-rs | licenses/jobserver-0.1.35/
+lazy_static-1.5.0 | MIT OR Apache-2.0 | https://github.com/rust-lang-nursery/lazy-static.rs | licenses/lazy_static-1.5.0/
+libc-0.2.189 | MIT OR Apache-2.0 | https://github.com/rust-lang/libc | licenses/libc-0.2.189/
+libredox-0.1.24 | MIT | https://gitlab.redox-os.org/redox-os/libredox.git | licenses/libredox-0.1.24/
+lock_api-0.4.14 | MIT OR Apache-2.0 | https://github.com/Amanieu/parking_lot | licenses/lock_api-0.4.14/
+log-0.4.34 | MIT OR Apache-2.0 | https://github.com/rust-lang/log | licenses/log-0.4.34/
+lz4_flex-0.13.1 | MIT | https://github.com/pseitz/lz4_flex | licenses/lz4_flex-0.13.1/
+memchr-2.8.3 | Unlicense OR MIT | https://github.com/BurntSushi/memchr | licenses/memchr-2.8.3/
+num-traits-0.2.19 | MIT OR Apache-2.0 | https://github.com/rust-num/num-traits | licenses/num-traits-0.2.19/
+once_cell-1.21.4 | MIT OR Apache-2.0 | https://github.com/matklad/once_cell | licenses/once_cell-1.21.4/
+option-ext-0.2.0 | MPL-2.0 | https://github.com/soc/option-ext.git | licenses/option-ext-0.2.0/
+parking_lot-0.12.5 | MIT OR Apache-2.0 | https://github.com/Amanieu/parking_lot | licenses/parking_lot-0.12.5/
+parking_lot_core-0.9.12 | MIT OR Apache-2.0 | https://github.com/Amanieu/parking_lot | licenses/parking_lot_core-0.9.12/
+pkg-config-0.3.34 | MIT OR Apache-2.0 | https://github.com/rust-lang/pkg-config-rs | licenses/pkg-config-0.3.34/
+ppv-lite86-0.2.21 | MIT OR Apache-2.0 | https://github.com/cryptocorrosion/cryptocorrosion | licenses/ppv-lite86-0.2.21/
+proc-macro2-1.0.107 | MIT OR Apache-2.0 | https://github.com/dtolnay/proc-macro2 | licenses/proc-macro2-1.0.107/
+profiling-1.0.18 | MIT OR Apache-2.0 | https://github.com/aclysma/profiling | licenses/profiling-1.0.18/
+profiling-procmacros-1.0.18 | MIT OR Apache-2.0 | https://github.com/aclysma/profiling | licenses/profiling-procmacros-1.0.18/
+quick-xml-0.42.0 | MIT | https://github.com/tafia/quick-xml | licenses/quick-xml-0.42.0/
+quote-1.0.47 | MIT OR Apache-2.0 | https://github.com/dtolnay/quote | licenses/quote-1.0.47/
+r-efi-5.3.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | https://github.com/r-efi/r-efi | licenses/r-efi-5.3.0/
+r-efi-6.0.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | https://github.com/r-efi/r-efi | licenses/r-efi-6.0.0/
+rand-0.8.8 | MIT OR Apache-2.0 | https://github.com/rust-random/rand | licenses/rand-0.8.8/
+rand_chacha-0.3.1 | MIT OR Apache-2.0 | https://github.com/rust-random/rand | licenses/rand_chacha-0.3.1/
+rand_core-0.6.4 | MIT OR Apache-2.0 | https://github.com/rust-random/rand | licenses/rand_core-0.6.4/
+rbx_binary-3.0.0 | MIT | https://github.com/rojo-rbx/rbx-dom.git | licenses/rbx_binary-3.0.0/
+rbx_dom_weak-4.2.0 | MIT | https://github.com/rojo-rbx/rbx-dom.git | licenses/rbx_dom_weak-4.2.0/
+rbx_reflection-7.0.0 | MIT | https://github.com/rojo-rbx/rbx-dom.git | licenses/rbx_reflection-7.0.0/
+rbx_reflection_database-3.0.0+roblox-728 | MIT | https://github.com/rojo-rbx/rbx-dom.git | licenses/rbx_reflection_database-3.0.0+roblox-728/
+rbx_types-3.1.0 | MIT | https://crates.io/crates/rbx_types | licenses/rbx_types-3.1.0/
+rbx_xml-3.0.0 | MIT | https://github.com/rojo-rbx/rbx-dom.git | licenses/rbx_xml-3.0.0/
+redox_syscall-0.5.18 | MIT | https://gitlab.redox-os.org/redox-os/syscall | licenses/redox_syscall-0.5.18/
+redox_users-0.5.3 | MIT | https://gitlab.redox-os.org/redox-os/users | licenses/redox_users-0.5.3/
+rmp-0.8.15 | MIT | https://github.com/3Hren/msgpack-rust | licenses/rmp-0.8.15/
+rmp-serde-1.3.1 | MIT | https://github.com/3Hren/msgpack-rust | licenses/rmp-serde-1.3.1/
+scopeguard-1.2.0 | MIT OR Apache-2.0 | https://github.com/bluss/scopeguard | licenses/scopeguard-1.2.0/
+serde-1.0.229 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde | licenses/serde-1.0.229/
+serde_core-1.0.229 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde | licenses/serde_core-1.0.229/
+serde_derive-1.0.229 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde | licenses/serde_derive-1.0.229/
+serde_json-1.0.151 | MIT OR Apache-2.0 | https://github.com/serde-rs/json | licenses/serde_json-1.0.151/
+shlex-2.0.1 | MIT OR Apache-2.0 | https://github.com/comex/rust-shlex | licenses/shlex-2.0.1/
+smallvec-1.16.1 | MIT OR Apache-2.0 | https://github.com/servo/rust-smallvec | licenses/smallvec-1.16.1/
+syn-2.0.119 | MIT OR Apache-2.0 | https://github.com/dtolnay/syn | licenses/syn-2.0.119/
+syn-3.0.6 | MIT OR Apache-2.0 | https://github.com/dtolnay/syn | licenses/syn-3.0.6/
+thiserror-1.0.69 | MIT OR Apache-2.0 | https://github.com/dtolnay/thiserror | licenses/thiserror-1.0.69/
+thiserror-2.0.20 | MIT OR Apache-2.0 | https://github.com/dtolnay/thiserror | licenses/thiserror-2.0.20/
+thiserror-impl-1.0.69 | MIT OR Apache-2.0 | https://github.com/dtolnay/thiserror | licenses/thiserror-impl-1.0.69/
+thiserror-impl-2.0.20 | MIT OR Apache-2.0 | https://github.com/dtolnay/thiserror | licenses/thiserror-impl-2.0.20/
+twox-hash-2.1.4 | MIT | https://github.com/shepmaster/twox-hash | licenses/twox-hash-2.1.4/
+unicode-ident-1.0.26 | (MIT OR Apache-2.0) AND Unicode-3.0 | https://github.com/dtolnay/unicode-ident | licenses/unicode-ident-1.0.26/
+unicode-segmentation-1.13.3 | MIT OR Apache-2.0 | https://github.com/unicode-rs/unicode-segmentation | licenses/unicode-segmentation-1.13.3/
+unicode-width-0.2.2 | MIT OR Apache-2.0 | https://github.com/unicode-rs/unicode-width | licenses/unicode-width-0.2.2/
+ustr-1.1.0 | BSD-2-Clause-Patent | https://github.com/anderslanglands/ustr | licenses/ustr-1.1.0/
+version_check-0.9.5 | MIT/Apache-2.0 | https://github.com/SergioBenitez/version_check | licenses/version_check-0.9.5/
+wasi-0.11.1+wasi-snapshot-preview1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://github.com/bytecodealliance/wasi | licenses/wasi-0.11.1+wasi-snapshot-preview1/
+wasip2-1.0.4+wasi-0.2.12 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://github.com/bytecodealliance/wasi-rs | licenses/wasip2-1.0.4+wasi-0.2.12/
+windows-link-0.2.1 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs | licenses/windows-link-0.2.1/
+windows-sys-0.61.2 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs | licenses/windows-sys-0.61.2/
+wit-bindgen-0.57.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://github.com/bytecodealliance/wit-bindgen | licenses/wit-bindgen-0.57.1/
+xml-1.4.0 | MIT | https://github.com/kornelski/xml-rs | licenses/xml-1.4.0/
+xml-rs-1.0.0 | MIT | https://github.com/netvl/xml-rs | licenses/xml-rs-1.0.0/
+zerocopy-0.8.57 | BSD-2-Clause OR Apache-2.0 OR MIT | https://github.com/google/zerocopy | licenses/zerocopy-0.8.57/
+zerocopy-derive-0.8.57 | BSD-2-Clause OR Apache-2.0 OR MIT | https://github.com/google/zerocopy | licenses/zerocopy-derive-0.8.57/
+zmij-1.0.23 | MIT | https://github.com/dtolnay/zmij | licenses/zmij-1.0.23/
+zstd-0.13.3 | MIT | https://github.com/gyscos/zstd-rs | licenses/zstd-0.13.3/
+zstd-safe-7.3.0 | BSD-3-Clause | https://github.com/gyscos/zstd-rs | licenses/zstd-safe-7.3.0/
+zstd-sys-2.1.0+zstd.1.5.7 | BSD-3-Clause | https://github.com/gyscos/zstd-rs | licenses/zstd-sys-2.1.0+zstd.1.5.7/
+
+rbx_binary 3.0.0 runtime source is bundled in vendor/rbx_binary with reviewed decoded-length and exact incremental string reads.
+See vendor/rbx_binary/LOCAL-PATCH.md, PATCH.diff, PROVENANCE.json and LICENSE.txt.

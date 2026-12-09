@@ -1,0 +1,632 @@
+"""Adversarial, file-integrity and semantic tests for the standalone reference tool.
+
+Run with Python -B. Imported game code is always test data, never executed.
+"""
+import argparse
+import contextlib
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import subprocess
+import tempfile
+import time
+import tracemalloc
+import unittest
+from unittest import mock
+
+sys.dont_write_bytecode = True
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("potassium_ref", ROOT / "scripts/potassium_ref.py")
+ref = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = ref
+spec.loader.exec_module(ref)
+
+
+def tree_hashes(root, exclude_ref=False):
+    result = {}
+    for path in root.rglob("*"):
+        if path.is_file() and not (exclude_ref and path.relative_to(root).parts[0] == "_ref"):
+            result[path.relative_to(root).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return result
+
+
+class Fixture:
+    def __init__(self, directory):
+        self.root = directory
+        self.nodes = [
+            dict(id="root", name="ReplicatedStorage", className="ReplicatedStorage", parentId=None),
+            dict(id="movement", name="Movement", className="Folder", parentId="root"),
+            dict(id="specials", name="Specials", className="Folder", parentId="movement"),
+            dict(id="remotes", name="Remotes", className="Folder", parentId="root"),
+            dict(id="remote", name="Action", className="RemoteEvent", parentId="remotes"),
+            dict(id="rf", name="Query", className="RemoteFunction", parentId="remotes"),
+            dict(id="be", name="LocalEvent", className="BindableEvent", parentId="remotes"),
+            dict(id="bf", name="LocalQuery", className="BindableFunction", parentId="remotes"),
+        ]
+        self.sources = {}
+        self.add("replicator", "GrappleReplicator", "specials", "return {}")
+
+    def add(self, ident, name, parent, source, cls="ModuleScript", **extra):
+        path = f"src/{ident}/init{ref.SCRIPTS[cls]}"
+        self.nodes.append(dict(id=ident, name=name, parentId=parent, className=cls, rojoFile=path, **extra))
+        self.sources[path] = source.encode("utf-8") if isinstance(source, str) else source
+        return self.nodes[-1]
+
+    def write(self):
+        self.root.mkdir(parents=True, exist_ok=True)
+        (self.root / "src").mkdir(exist_ok=True)
+        (self.root / "default.project.json").write_bytes(ref.json_bytes(dict(name="Fixture", tree={"$path": "src"})))
+        (self.root / "studio-import-manifest.json").write_bytes(ref.json_bytes(dict(schemaVersion=2, nodes=self.nodes)))
+        for relative, source in self.sources.items():
+            path = self.root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(source)
+        return self
+
+    def graph(self, **kwargs):
+        ref.run(self.root, **kwargs)
+        return json.loads((self.root / "_ref/graph.json").read_text(encoding="utf-8"))
+
+
+class ReferenceTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="ref-", dir=QA)
+        self.base = Path(self.temp.name)
+        self.fixture = Fixture(self.base / "export")
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def analyze(self, source, cls="ModuleScript"):
+        self.fixture.add("grapple", "Grapple", "specials", source, cls).update()
+        self.fixture.write()
+        graph = self.fixture.graph()
+        return graph, graph["scripts"]["grapple"]
+
+    def test_reference_forms(self):
+        expressions = [
+            'game.ReplicatedStorage.Movement.Specials.GrappleReplicator',
+            'game:GetService("ReplicatedStorage").Movement.Specials.GrappleReplicator',
+            'game:GetService("ReplicatedStorage"):WaitForChild("Movement"):FindFirstChild("Specials")["GrappleReplicator"]',
+            'script.Parent.GrappleReplicator',
+            'script["Parent"]:WaitForChild("GrappleReplicator")',
+            'script.Parent:FindFirstChild("GrappleReplicator", false)',
+            'script.Parent[[GrappleReplicator]]',  # Lua string-call syntax: intentionally not a property.
+        ]
+        for index, expression in enumerate(expressions):
+            with self.subTest(expression=expression):
+                fixture = Fixture(self.base / f"case-{index}")
+                fixture.add("grapple", "Grapple", "specials", f"local x = require({expression})\nreturn {{}}")
+                fixture.write()
+                graph = fixture.graph()
+                if index < len(expressions) - 1:
+                    self.assertEqual([e["target"] for e in graph["scripts"]["grapple"]["requires"]], ["replicator"])
+                else:
+                    self.assertFalse(graph["scripts"]["grapple"]["requires"])
+
+    def test_aliases_and_exports_grapple_oracle(self):
+        source = '''local v = game:GetService("ReplicatedStorage").Movement
+local Replicator = require(v.Specials.GrappleReplicator)
+local t1 = {}
+function t1.new() return {} end
+function t1:Cast() end
+function t1.Start() end
+t1.Step = function() end
+function t1.End() end
+return t1
+'''
+        graph, analysis = self.analyze(source)
+        self.assertEqual(analysis["parseStatus"], "ok")
+        self.assertEqual([e["target"] for e in analysis["requires"]], ["replicator"])
+        self.assertEqual([e["name"] for e in analysis["exports"]], ["Cast", "End", "Start", "Step", "new"])
+        self.assertEqual(graph["scripts"]["replicator"]["requiredBy"], ["grapple"])
+        self.assertEqual(graph["stats"]["require"], dict(total=1, resolved=1, percent=100.0))
+
+    def test_require_string_roblox_semantics(self):
+        expressions = ['./GrappleReplicator', '../Specials/GrappleReplicator', '@self/Child', '@game/ReplicatedStorage/Movement/Specials/GrappleReplicator']
+        self.fixture.add("nested", "Child", "grapple", "return {}")
+        source = "\n".join(f'require({json.dumps(value)})' for value in expressions) + '\nreturn {}'
+        graph, analysis = self.analyze(source)
+        self.assertEqual([edge["target"] for edge in analysis["requires"]], ["replicator", "replicator", "nested", "replicator"])
+
+    def test_require_string_no_implicit_init_or_custom_alias(self):
+        self.fixture.nodes.append(dict(id="container", parentId="specials", name="Container", className="Folder"))
+        self.fixture.add("init", "Init", "container", "return {}")
+        graph, analysis = self.analyze('require("./Container"); require("@custom/Init"); return {}')
+        self.assertFalse(analysis["requires"])
+        self.assertEqual(graph["stats"]["require"]["total"], 2)
+
+    def test_reassignments_and_shadowing_are_not_guessed(self):
+        sources = [
+            'local v=script.Parent; v=unknown; require(v.GrappleReplicator); return {}',
+            'local v=script.Parent; local function f() require(v.GrappleReplicator) end; v=unknown; return {}',
+            'local v=script.Parent; if condition then v=unknown end; require(v.GrappleReplicator); return {}',
+            'local function f(script) return require(script.Parent.GrappleReplicator) end; return {}',
+            'local require=function(x) return x end; require(script.Parent.GrappleReplicator); return {}',
+            'local game=unknown; require(game.ReplicatedStorage.Movement.Specials.GrappleReplicator); return {}',
+            'require=function(x) return x end; require(script.Parent.GrappleReplicator); return {}',
+        ]
+        for index, source in enumerate(sources):
+            with self.subTest(index=index):
+                fixture = Fixture(self.base / f"case-{index}")
+                fixture.add("grapple", "Grapple", "specials", source)
+                fixture.write()
+                graph = fixture.graph()
+                self.assertFalse(graph["scripts"]["grapple"]["requires"])
+                self.assertEqual(graph["stats"]["require"]["total"], 1)
+                self.assertTrue(any(item["kind"] == "require" for item in graph["unresolved"]))
+
+    def test_comments_strings_and_scopes(self):
+        source = '''-- require(script.Parent.Missing)
+--[=[ require(script.Parent.AlsoMissing) ]=]
+local text = "require(script.Parent.Nope)"
+local text2 = [==[remote:FireServer()]==]
+local keyword = "function"
+local v = script.Parent
+do local v = unknown; local a = v end
+local actual = require(v.GrappleReplicator)
+return {}
+'''
+        graph, analysis = self.analyze(source)
+        self.assertEqual(analysis["parseStatus"], "ok")
+        self.assertEqual(graph["stats"]["require"]["total"], 1)
+        self.assertEqual(graph["stats"]["remote"]["total"], 0)
+        self.assertEqual(analysis["requires"][0]["line"], 8)
+
+    def test_escaped_child_and_long_string(self):
+        self.fixture.add("end", "end", "specials", "return {}")
+        graph, analysis = self.analyze('require(script.Parent:WaitForChild("end")); require(script.Parent[ [=[GrappleReplicator]=] ]); return {}')
+        self.assertEqual([e["target"] for e in analysis["requires"]], ["end", "replicator"])
+
+    def test_require_coverage_has_unresolved_denominator(self):
+        graph, analysis = self.analyze('require(script.Parent.GrappleReplicator)\nrequire(script.Parent[runtimeName])\nreturn {}')
+        self.assertEqual(graph["stats"]["require"], dict(total=2, resolved=1, percent=50.0))
+        issue = next(item for item in graph["unresolved"] if item["kind"] == "require")
+        self.assertEqual(issue["line"], 2)
+        self.assertEqual(issue["code"], 'require(script.Parent[runtimeName])')
+
+    def test_duplicate_roblox_children_remain_ambiguous(self):
+        self.fixture.add("replicator2", "GrappleReplicator", "specials", "return {}")
+        graph, analysis = self.analyze('require(script.Parent.GrappleReplicator); return {}')
+        self.assertFalse(analysis["requires"])
+        self.assertIn("ambiguous", next(item["reason"] for item in graph["unresolved"] if item["kind"] == "require"))
+        readable = [n["readableFile"] for n in graph["nodes"] if n["id"] in {"replicator", "replicator2"}]
+        self.assertEqual(len(set(readable)), 2)
+        self.assertTrue(any("~2" in path for path in readable))
+
+    def test_remote_directions_callbacks_and_bindables(self):
+        source = '''local r = game:GetService("ReplicatedStorage").Remotes
+r.Action:FireServer("hello")
+r.Action.OnClientEvent:Connect(function(x) end)
+r.Query:InvokeServer(1)
+r.Query.OnClientInvoke = function(x) return x end
+r.LocalEvent:Fire()
+r.LocalEvent.Event:Once(function() end)
+r.LocalQuery:Invoke()
+r.LocalQuery.OnInvoke = function() end
+return {}
+'''
+        graph, analysis = self.analyze(source, "LocalScript")
+        self.assertEqual(analysis["parseStatus"], "ok")
+        actual = {(item["target"], item["api"], item["mode"], item["direction"]) for item in analysis["remotes"]}
+        self.assertEqual(actual, {
+            ("remote", "FireServer", "send", "client->server"),
+            ("remote", "OnClientEvent:Connect", "listen", "server->client"),
+            ("rf", "InvokeServer", "send", "client->server"),
+            ("rf", "OnClientInvoke", "handler", "server->client"),
+            ("be", "Fire", "send", "local"), ("be", "Event:Once", "listen", "local"),
+            ("bf", "Invoke", "send", "local"), ("bf", "OnInvoke", "handler", "local"),
+        })
+        self.assertEqual(graph["stats"]["remote"], dict(total=8, resolved=8, percent=100.0))
+        remote = next(item for item in graph["remotes"] if item["id"] == "remote")
+        self.assertEqual(remote["senders"], ["grapple"])
+        self.assertEqual(remote["listeners"], ["grapple"])
+        self.assertIn("không có source", remote["server"])
+
+    def test_event_reference_is_not_a_listener(self):
+        graph, analysis = self.analyze('local event=game.ReplicatedStorage.Remotes.Action.OnClientEvent; return {}')
+        remote = next(item for item in graph["remotes"] if item["id"] == "remote")
+        self.assertEqual(remote["listeners"], [])
+        self.assertEqual(remote["references"], ["grapple"])
+
+    def test_remote_alias_and_handler_removal(self):
+        graph, analysis = self.analyze('local r=game.ReplicatedStorage.Remotes\nlocal ev=r.Action.OnClientEvent\nev:Connect(function() end)\nr.Query.OnClientInvoke=nil\nreturn {}')
+        self.assertEqual(analysis["parseStatus"], "ok")
+        self.assertEqual({item["mode"] for item in analysis["remotes"]}, {"reference", "listen", "clear-handler"})
+        remote = next(item for item in graph["remotes"] if item["id"] == "rf")
+        self.assertEqual(remote["listeners"], [])
+
+    def test_invalid_remote_class_and_dynamic_remote_are_unresolved(self):
+        graph, analysis = self.analyze('game.ReplicatedStorage.Remotes.Query:FireServer()\nunknown:InvokeServer()\nreturn {}')
+        self.assertEqual(analysis["remotes"], [])
+        self.assertEqual(graph["stats"]["remote"], dict(total=2, resolved=0, percent=0.0))
+
+    def test_exports_only_returned_table(self):
+        graph, analysis = self.analyze('local a={} local b={}\nfunction a.Nope() end\nfunction b.Yes() end\nlocal function inner() return a end\nreturn setmetatable(b, {})')
+        self.assertEqual([item["name"] for item in analysis["exports"]], ["Yes"])
+
+    def test_exports_table_constructor(self):
+        graph, analysis = self.analyze('return {new=function() end, ["Step"]=function() end}')
+        self.assertEqual([item["name"] for item in analysis["exports"]], ["Step", "new"])
+
+    def test_utf8_byte_escapes_resolve_exact_original_name(self):
+        self.fixture.add("unicode", "é", "specials", "return {}")
+        graph, analysis = self.analyze(r'require(script.Parent["\195\169"]); require(script.Parent["\xc3\xa9"]); require(script.Parent["\u{e9}"]); return {}')
+        self.assertEqual([edge["target"] for edge in analysis["requires"]], ["unicode"] * 3)
+
+    def test_export_named_on_client_event_is_not_a_remote(self):
+        graph, analysis = self.analyze('local t={} function t.OnClientEvent() end return t')
+        self.assertEqual([item["name"] for item in analysis["exports"]], ["OnClientEvent"])
+        self.assertEqual(graph["stats"]["remote"]["total"], 0)
+
+    def test_callback_method_name_is_not_an_engine_event(self):
+        graph, analysis = self.analyze('local t={} function t.Step(self) self:OnClientEvent({}) end return t')
+        self.assertEqual(graph["stats"]["remote"]["total"], 0)
+
+    def test_deleted_export_is_not_claimed_present(self):
+        graph, analysis = self.analyze('local t={} function t.Step() end t.Step=nil return t')
+        self.assertEqual(analysis["exports"], [])
+        self.assertEqual(analysis["exportsStatus"], "partial-table")
+        self.assertTrue(any(item["kind"] == "exports" for item in graph["unresolved"]))
+
+    def test_typed_for_binding_shadows_script(self):
+        graph, analysis = self.analyze('for i: number, script: any in pairs(unknown) do require(script.Parent.GrappleReplicator) end return {}')
+        self.assertEqual(analysis["parseStatus"], "ok")
+        self.assertEqual(analysis["requires"], [])
+        self.assertEqual(graph["stats"]["require"]["total"], 1)
+
+    def test_unsupported_syntax_does_not_publish_partial_edges(self):
+        graph, analysis = self.analyze('require(script.Parent.GrappleReplicator)\n@unsupported\nreturn {}')
+        self.assertEqual(analysis["parseStatus"], "unsupported-syntax")
+        self.assertEqual(analysis["requires"], [])
+        self.assertEqual(graph["stats"]["require"], dict(total=1, resolved=0, percent=0.0))
+        self.assertTrue(any(item["kind"] == "syntax" for item in graph["unresolved"]))
+
+    def test_typed_bindings_parameters_and_control_flow(self):
+        source = '''type Name = { value: string }
+local r: Folder = game.ReplicatedStorage.Remotes
+local function f(x: number): number
+    if x > 0 then r.Action:FireServer() else return 0 end
+    for i=1,3 do local ignored=i end
+    return 1
+end
+return {}
+'''
+        graph, analysis = self.analyze(source)
+        self.assertEqual(analysis["parseStatus"], "ok")
+        self.assertEqual(len(analysis["remotes"]), 1)
+
+    def test_placeholder_copied_but_not_claimed_available(self):
+        self.fixture.add("failed", "Missing", "specials", b"-- Source unavailable in export.\n", status="failed", error="No bytecode")
+        self.fixture.write()
+        graph = self.fixture.graph()
+        self.assertEqual(graph["stats"]["missingSources"], 1)
+        self.assertEqual(graph["scripts"]["failed"]["parseStatus"], "missing-source")
+        self.assertTrue(any(item["reason"] == "No bytecode" for item in graph["unresolved"]))
+
+    def test_fixed_header_utf8_bom_crlf_and_input_integrity(self):
+        source = b'\xef\xbb\xbf-- Ti\xe1\xba\xbfng Vi\xe1\xbb\x87t\r\nlocal t={}\r\nfunction t.Step() end\r\nreturn t\r\n'
+        self.fixture.add("grapple", "Grapple", "specials", source)
+        self.fixture.write()
+        before = tree_hashes(self.fixture.root)
+        graph = self.fixture.graph()
+        self.assertEqual(before, tree_hashes(self.fixture.root, exclude_ref=True))
+        node = next(item for item in graph["nodes"] if item["id"] == "grapple")
+        copied = (self.fixture.root / "_ref" / node["readableFile"]).read_bytes()
+        self.assertTrue(copied.startswith(b"\xef\xbb\xbf-- Potassium"))
+        reconstructed = b"\xef\xbb\xbf" + copied[3:].split(b"\n", ref.HEADER_LINES)[-1]
+        self.assertEqual(reconstructed, source)
+        self.assertEqual(graph["scripts"]["grapple"]["exports"][0]["line"], 3)
+        hashes = json.loads((self.fixture.root / "_ref/hashes.json").read_text(encoding="utf-8"))
+        self.assertEqual(next(item for item in hashes["scripts"] if item["id"] == "grapple")["sha256"], hashlib.sha256(source).hexdigest())
+
+    def test_deterministic_all_output_bytes(self):
+        self.fixture.add("grapple", "Grapple", "specials", 'require(script.Parent.GrappleReplicator); return {}')
+        self.fixture.write().graph()
+        first = tree_hashes(self.fixture.root / "_ref")
+        self.fixture.graph()
+        self.assertEqual(first, tree_hashes(self.fixture.root / "_ref"))
+
+    def test_small_file_read_has_small_memory_budget(self):
+        path = self.base / "small.txt"
+        path.write_bytes(b"a" * 8192)
+        tracemalloc.start()
+        try:
+            self.assertEqual(ref.read_bytes(path), b"a" * 8192)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 4 * 1024 * 1024, "Reading 8 KiB must not reserve the 512 MiB input cap")
+
+    def test_windows_names_collisions_and_script_children(self):
+        names = ['A', 'a', 'A~2', 'x:y', 'x?y', 'CON', 'NUL.txt', 'COM¹', 'trail. ', 'e\u0301', 'é', 'Grapple.luau', 'Grapple']
+        for index, name in enumerate(names):
+            self.fixture.add(f"s{index:03}", name, "specials", "return {}")
+        self.fixture.add("child", "Nested", "s012", "return {}", "LocalScript")
+        self.fixture.write()
+        graph = self.fixture.graph()
+        paths = [item["readableFile"] for item in graph["nodes"] if item["readableFile"]]
+        self.assertEqual(len(paths), len({p.casefold() for p in paths}))
+        self.assertTrue(all((self.fixture.root / "_ref" / path).is_file() for path in paths))
+        self.assertEqual(len(paths), graph["stats"]["files"])
+
+    def test_long_hierarchy_keeps_full_logical_identity(self):
+        parent = "specials"
+        for index in range(5):
+            ident = f"folder{index}"
+            self.fixture.nodes.append(dict(id=ident, parentId=parent, name="Long name " + "界" * 25, className="Folder"))
+            parent = ident
+        self.fixture.add("deep", "Deep", parent, "return {}")
+        self.fixture.write()
+        graph = self.fixture.graph()
+        node = next(item for item in graph["nodes"] if item["id"] == "deep")
+        self.assertTrue(node["readableFile"].startswith("readable/_p/"))
+        self.assertEqual(len(node["pathSegments"]), 9)
+
+    def test_invalid_inputs_stop_before_creating_ref(self):
+        for mode in ("version", "cycle", "parent", "duplicate", "missing-source", "utf8", "escape", "absolute", "ads"):
+            with self.subTest(mode=mode):
+                fixture = Fixture(self.base / mode).write()
+                manifest = fixture.root / "studio-import-manifest.json"
+                data = json.loads(manifest.read_text(encoding="utf-8"))
+                if mode == "version": data["schemaVersion"] = 1
+                elif mode == "cycle": data["nodes"][0]["parentId"] = "specials"
+                elif mode == "parent": data["nodes"][0]["parentId"] = "not-present"
+                elif mode == "duplicate": data["nodes"].append(data["nodes"][0])
+                elif mode == "missing-source": (fixture.root / data["nodes"][-1]["rojoFile"]).unlink()
+                elif mode == "utf8": (fixture.root / data["nodes"][-1]["rojoFile"]).write_bytes(b"\xff")
+                elif mode == "escape": data["nodes"][-1]["rojoFile"] = "src/../../outside.luau"
+                elif mode == "absolute": data["nodes"][-1]["rojoFile"] = "C:\\outside.luau"
+                elif mode == "ads": data["nodes"][-1]["rojoFile"] = "src/data:stream"
+                manifest.write_bytes(ref.json_bytes(data))
+                before = tree_hashes(fixture.root)
+                with self.assertRaises((ref.RefError, OSError)):
+                    ref.run(fixture.root)
+                self.assertFalse((fixture.root / "_ref").exists())
+                self.assertEqual(before, tree_hashes(fixture.root))
+
+    def test_unowned_ref_never_removed(self):
+        self.fixture.write()
+        directory = self.fixture.root / "_ref"
+        directory.mkdir()
+        (directory / "important.txt").write_text("keep", encoding="utf-8")
+        before = tree_hashes(directory)
+        with self.assertRaises(ref.RefError): self.fixture.graph()
+        self.assertEqual(before, tree_hashes(directory))
+
+    def test_no_script_export_and_missing_source_node(self):
+        fixture = self.fixture
+        fixture.nodes = [node for node in fixture.nodes if node["id"] != "replicator"]
+        fixture.sources = {}
+        fixture.nodes.append(dict(id="missing", name="Missing", parentId="root", className="ModuleScript"))
+        graph = fixture.write().graph()
+        self.assertEqual(graph["stats"]["files"], 0)
+        self.assertEqual(graph["stats"]["missingSources"], 1)
+        self.assertIsNone(graph["stats"]["require"]["percent"])
+        self.assertTrue(any(item["kind"] == "source" for item in graph["unresolved"]))
+
+    def test_header_names_and_markdown_budget(self):
+        for index in range(25):
+            self.fixture.add(f"long{index}", 'Tên<|' + '界' * 200 + '\n"', "specials", "return {}")
+        graph = self.fixture.write().graph()
+        for name in ("INDEX.md", "REMOTES.md", "CHANGES.md"):
+            self.assertLess((self.fixture.root / "_ref" / name).stat().st_size, ref.PAGE_BYTES)
+        for item in graph["nodes"]:
+            if item["readableFile"]:
+                header = (self.fixture.root / "_ref" / item["readableFile"]).read_bytes().split(b"\n", ref.HEADER_LINES)
+                self.assertEqual(len(header), ref.HEADER_LINES + 1)
+                self.assertTrue(all(line.startswith(b"-- ") for line in header[:-1]))
+
+    def test_all_generated_markdown_links_are_relative_to_their_page(self):
+        from urllib.parse import unquote
+        import re
+        self.fixture.write().graph()
+        directory = self.fixture.root / "_ref"
+        for page in directory.rglob("*.md"):
+            for target in re.findall(r"\]\(([^\n)]+)\)", page.read_text(encoding="utf-8")):
+                path = (page.parent / unquote(target.split("#", 1)[0])).resolve()
+                self.assertTrue(path.is_relative_to(directory))
+                self.assertTrue(path.is_file(), (page.name, target))
+
+    def test_junction_under_ref_is_rejected_without_touching_target(self):
+        if os.name != "nt":
+            self.skipTest("Windows junction check")
+        import subprocess
+        self.fixture.write().graph()
+        outside = self.base / "outside"
+        outside.mkdir()
+        (outside / "keep.txt").write_text("keep", encoding="utf-8")
+        link = self.fixture.root / "_ref/junction"
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(outside)], check=True, capture_output=True)
+        try:
+            with self.assertRaises(ref.RefError): self.fixture.graph()
+            self.assertEqual((outside / "keep.txt").read_text(encoding="utf-8"), "keep")
+        finally:
+            link.rmdir()  # Removes this junction itself, never its target.
+
+    def test_interrupted_publication_journal_restores_previous(self):
+        self.fixture.write().graph()
+        directory = self.fixture.root / "_ref"
+        before = tree_hashes(directory)
+        stage = directory / (".stage-" + "a" * 32)
+        backup = directory / (".backup-" + "b" * 32)
+        stage.mkdir(); backup.mkdir()
+        os.replace(directory / "INDEX.md", backup / "INDEX.md")
+        (directory / "INDEX.md").write_text("incomplete new index", encoding="utf-8")
+        (directory / "new.txt").write_text("partial", encoding="utf-8")
+        ref.atomic_json(directory / ".journal.json", dict(format=ref.FORMAT, state="publishing", stage=stage.name, backup=backup.name, old=["INDEX.md"], new=["INDEX.md", "new.txt"]))
+        ref.recover(directory)
+        self.assertEqual(before, tree_hashes(directory))
+
+    def test_interrupted_initial_journal_write_can_retry(self):
+        self.fixture.write().graph()
+        directory = self.fixture.root / "_ref"
+        before = tree_hashes(directory)
+        (directory / (".stage-" + "c" * 32)).mkdir()
+        (directory / (".backup-" + "d" * 32)).mkdir()
+        (directory / ".journal.json.tmp").write_bytes(b'{"format":')
+        self.fixture.graph()
+        self.assertEqual(before, tree_hashes(directory))
+
+    def test_same_folder_previous_recovers_before_reading_graph(self):
+        self.fixture.write().graph()
+        directory = self.fixture.root / "_ref"
+        stage = directory / (".stage-" + "e" * 32)
+        backup = directory / (".backup-" + "f" * 32)
+        stage.mkdir(); backup.mkdir()
+        os.replace(directory / "graph.json", backup / "graph.json")
+        ref.atomic_json(directory / ".journal.json", dict(format=ref.FORMAT, state="publishing", stage=stage.name, backup=backup.name, old=["graph.json"], new=["graph.json"]))
+        graph = self.fixture.graph(previous=directory)
+        self.assertTrue(graph["comparisonProvided"])
+        self.assertEqual(graph["changes"], [])
+
+    def test_runtime_writes_stay_inside_ref(self):
+        self.fixture.write()
+        ref_root = self.fixture.root / "_ref"
+        active = [True]
+        writes = []
+        def hook(event, args):
+            if not active[0]:
+                return
+            paths = []
+            if event == "open" and not isinstance(args[0], int):
+                flags = args[2]
+                if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND):
+                    paths = [args[0]]
+            elif event in {"os.mkdir", "os.remove", "os.rmdir"}:
+                paths = [args[0]]
+            elif event == "os.rename":
+                paths = list(args[:2])
+            for path in paths:
+                absolute = Path(os.path.abspath(path))
+                self.assertTrue(absolute == ref_root or absolute.is_relative_to(ref_root), (event, path))
+                writes.append(str(absolute))
+        sys.addaudithook(hook)
+        try:
+            self.fixture.graph()
+            self.fixture.graph()
+        finally:
+            active[0] = False
+        self.assertGreater(len(writes), 20)
+
+    def test_cli_concurrent_writer_is_rejected(self):
+        self.fixture.write().graph()
+        before = tree_hashes(self.fixture.root / "_ref")
+        with ref.reference_lock(self.fixture.root / "_ref"):
+            result = subprocess.run([sys.executable, "-B", str(ROOT / "scripts/potassium_ref.py"), str(self.fixture.root)], capture_output=True, text=True, encoding="utf-8", timeout=20)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("Another reference analysis", result.stderr)
+        self.assertEqual(before, tree_hashes(self.fixture.root / "_ref"))
+
+    def test_invalid_previous_snapshot_preserves_current(self):
+        self.fixture.write().graph()
+        before = tree_hashes(self.fixture.root / "_ref")
+        previous = self.base / "previous"
+        previous.mkdir()
+        (previous / "graph.json").write_bytes(ref.json_bytes(dict(format=ref.FORMAT, formatVersion=1, analyzerVersion=ref.VERSION)))
+        (previous / "hashes.json").write_bytes(ref.json_bytes(dict(format=ref.FORMAT + "-hashes", formatVersion=1, analyzerVersion=ref.VERSION, scripts=[dict(pathSegments=[], classPath=[], sha256="x", exports=[{}])], remotes=[])))
+        with self.assertRaises(ref.RefError): self.fixture.graph(previous=previous)
+        self.assertEqual(before, tree_hashes(self.fixture.root / "_ref"))
+
+    def test_ref_hardlink_is_rejected(self):
+        self.fixture.write().graph()
+        outside = self.base / "outside.txt"
+        outside.write_text("keep", encoding="utf-8")
+        os.link(outside, self.fixture.root / "_ref/linked.txt")
+        with self.assertRaises(ref.RefError): self.fixture.graph()
+        self.assertEqual(outside.read_text(encoding="utf-8"), "keep")
+
+    def test_failure_before_publication_preserves_previous(self):
+        self.fixture.write().graph()
+        before = tree_hashes(self.fixture.root / "_ref")
+        with mock.patch.object(ref, "render", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError): self.fixture.graph()
+        self.assertEqual(before, tree_hashes(self.fixture.root / "_ref"))
+
+    def test_publication_failure_rolls_back(self):
+        self.fixture.write().graph()
+        before = tree_hashes(self.fixture.root / "_ref")
+        real_replace = os.replace
+        failed = False
+        def replace(source, destination):
+            nonlocal failed
+            if not failed and Path(source).parent.name.startswith(".stage-") and Path(destination).parent == self.fixture.root / "_ref":
+                failed = True
+                raise OSError("simulated denied publication")
+            return real_replace(source, destination)
+        with mock.patch.object(ref.os, "replace", side_effect=replace):
+            with self.assertRaises(OSError): self.fixture.graph()
+        self.assertTrue(failed)
+        self.assertEqual(before, tree_hashes(self.fixture.root / "_ref"))
+
+    def test_snapshot_diff_watchlist_and_changed_ids(self):
+        old = Fixture(self.base / "old")
+        old.add("grapple-old", "Grapple", "specials", 'local t={} function t.Step() end return t')
+        old.write().graph()
+        self.fixture.add("grapple-new", "Grapple", "specials", 'local t={} function t.Start() end game.ReplicatedStorage.Remotes.Action:FireServer() return t')
+        watch = self.base / "watch.txt"
+        watch.write_text("Movement/Specials/Grapple\n", encoding="utf-8")
+        self.fixture.write()
+        old_hash = tree_hashes(old.root)
+        graph = self.fixture.graph(previous=old.root, watch=watch)
+        changes = [item for item in graph["changes"] if item["path"].endswith("/Grapple")]
+        self.assertEqual({item["kind"] for item in changes}, {"content", "exports"})
+        self.assertTrue(all(item["watch"] for item in changes))
+        exports = next(item for item in changes if item["kind"] == "exports")
+        self.assertEqual(exports["detail"], dict(added=["Start"], removed=["Step"]))
+        self.assertTrue(any(item["kind"] == "remote-users" for item in graph["changes"]))
+        self.assertEqual(old_hash, tree_hashes(old.root))
+        self.assertIn("CẢNH BÁO WATCH", (self.fixture.root / "_ref/CHANGES.md").read_text(encoding="utf-8"))
+
+    def test_watch_inside_generated_directory_rejected(self):
+        self.fixture.write().graph()
+        before = tree_hashes(self.fixture.root / "_ref")
+        with self.assertRaises(ref.RefError): self.fixture.graph(watch=self.fixture.root / "_ref/watch.txt")
+        self.assertEqual(before, tree_hashes(self.fixture.root / "_ref"))
+
+
+def benchmark(directory, count):
+    fixture = Fixture(directory)
+    for index in range(max(0, count - 1)):
+        source = ('local sibling = require(script.Parent.GrappleReplicator)\n'
+                  'local remote = game:GetService("ReplicatedStorage").Remotes.Action\n'
+                  'local t = {}\nfunction t.new() return {} end\nfunction t:Step() remote:FireServer() end\nreturn t\n')
+        fixture.add(f"module{index:06}", f"Module {index:04}", "specials", source)
+    fixture.write()
+    inputs = tree_hashes(directory, exclude_ref=True)
+    report = ref.run(directory)
+    first = tree_hashes(directory / "_ref")
+    again = ref.run(directory)
+    assert first == tree_hashes(directory / "_ref")
+    assert inputs == tree_hashes(directory, exclude_ref=True)
+    assert report["stats"]["require"]["resolved"] == count - 1
+    assert report["stats"]["remote"]["resolved"] == count - 1
+    return {"scriptCount": len(fixture.sources), "sourceBytes": sum(len(value) for value in fixture.sources.values()),
+            "firstSeconds": report["elapsedSeconds"], "secondSeconds": again["elapsedSeconds"],
+            "deterministic": True, "originalFilesUnchanged": True, "stats": report["stats"]}
+
+
+def main():
+    global QA
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument("--benchmark", type=int, default=2000)
+    args = parser.parse_args()
+    QA = args.report.parent.resolve()
+    QA.mkdir(parents=True, exist_ok=True)
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(ReferenceTests)
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    report = {"toolSha256": hashlib.sha256((ROOT / "scripts/potassium_ref.py").read_bytes()).hexdigest(),
+              "pythonVersion": sys.version.split()[0], "testsRun": result.testsRun, "failures": len(result.failures), "errors": len(result.errors), "success": result.wasSuccessful()}
+    if result.wasSuccessful() and args.benchmark:
+        report["benchmark"] = benchmark(QA / (args.report.stem + "-benchmark-export"), args.benchmark)
+    args.report.write_bytes(ref.json_bytes(report))
+    return 0 if result.wasSuccessful() else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
