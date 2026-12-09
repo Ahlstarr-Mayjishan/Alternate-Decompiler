@@ -599,6 +599,8 @@ class Binding:
     name: str
     value: Expr | None = None
     mutated: bool = False
+    func_depth: int = 0
+    refinements: list = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass(eq=False, slots=True)
@@ -763,9 +765,31 @@ class Parser:
 
     _RESERVED_GLOBALS = {"game", "script", "workspace", "require", "setmetatable", "table", "Enum"}
 
+    @staticmethod
+    def _is_self_child_refinement(binding, right):
+        """True when RHS is `binding:FindFirstChild(...)`, `binding:WaitForChild(...)`, or `binding.Child`."""
+        if right.kind == "call":
+            callee, args, method = right.data
+            if method and args and callee.kind == "member":
+                owner, name = callee.data
+                if name in {"FindFirstChild", "WaitForChild"} and owner.kind == "binding" and owner.data is binding:
+                    return True
+        elif right.kind == "member":
+            owner, name = right.data
+            if isinstance(name, str) and owner.kind == "binding" and owner.data is binding:
+                return True
+        return False
+
     def assigned(self, left, right, compound=False):
         if left.kind == "binding":
-            left.data.mutated = True
+            binding = left.data
+            if (not compound and not binding.mutated and binding.value is not None
+                    and self.function_depth == binding.func_depth
+                    and self._is_self_child_refinement(binding, right)):
+                binding.refinements.append((right.end, right))
+            else:
+                binding.mutated = True
+                binding.refinements.clear()
         elif left.kind == "global":
             gname = left.data
             if (not compound and self.depth == 1 and self.function_depth == 0
@@ -835,7 +859,11 @@ class Parser:
                     break
             values = self.exprlist() if self.accept("=") else []
             for index, name in enumerate(names):
-                self.scopes[-1][name.value] = Binding(name.value, values[index] if index < len(values) else None)
+                self.scopes[-1][name.value] = Binding(
+                    name.value,
+                    values[index] if index < len(values) else None,
+                    func_depth=self.function_depth,
+                )
             return
         if self.accept("function"):
             owner = self.variable(self.name())
@@ -1075,13 +1103,20 @@ class Resolver:
         self.cache = {}
 
     def child(self, owner, name):
+        if owner.kind == "missing_child":
+            parent_id, parts = owner.value
+            if len(parts) < 8:
+                return Resolved("missing_child", (parent_id, parts + (name,)), reason=f"Child {name!r}: not present in export")
+            return Resolved("unknown", reason=owner.reason)
         if owner.kind not in {"node", "game"}:
             return Resolved("unknown", reason=owner.reason or "Owner is not a known Instance")
         parent = owner.value if owner.kind == "node" else None
         candidates = self.export.by_name[parent, name]
-        if len(candidates) != 1:
-            return Resolved("unknown", reason=f"Child {name!r}: {'ambiguous duplicate names' if candidates else 'not present in export'}")
-        return Resolved("node", candidates[0])
+        if len(candidates) == 1:
+            return Resolved("node", candidates[0])
+        if candidates:
+            return Resolved("unknown", reason=f"Child {name!r}: ambiguous duplicate names")
+        return Resolved("missing_child", (parent, (name,)), reason=f"Child {name!r}: not present in export")
 
     def parent(self, owner):
         if owner.kind != "node":
@@ -1114,7 +1149,7 @@ class Resolver:
                 if not component:
                     return Resolved("unknown", reason="Empty component in require string path")
                 owner = self.parent(owner) if component == ".." else self.child(owner, component)
-                if owner.kind == "unknown":
+                if owner.kind not in {"node", "game"}:
                     break
         return owner
 
@@ -1135,6 +1170,15 @@ class Resolver:
         if kind == "binding":
             if data.mutated:
                 return Resolved("unknown", reason=f"Variable {data.name!r} is reassigned; runtime value is not proven")
+            if data.refinements:
+                chosen = None
+                for ref_end, ref_expr in data.refinements:
+                    if ref_end < expr.token.start:
+                        chosen = ref_expr
+                    else:
+                        break
+                if chosen is not None:
+                    return follow(chosen)
             if data.value is None:
                 return Resolved("unknown", reason=f"Variable/parameter {data.name!r} has no statically known value")
             return follow(data.value)
@@ -1176,6 +1220,16 @@ class Resolver:
                 if name in EVENT_APIS and node.cls in EVENT_APIS[name][0]:
                     return Resolved("event", (node.id, name))
                 return self.child(owner, name)
+            if owner.kind == "missing_child":
+                if name in {"Parent", "Name", "ClassName"}:
+                    return Resolved("unknown", reason=owner.reason)
+                if name in EVENT_APIS:
+                    return Resolved("inferred_event", (owner.value, name))
+                return self.child(owner, name)
+            if owner.kind == "local_bindable":
+                if name == "Event":
+                    return Resolved("local_bindable", owner.value)
+                return Resolved("unknown", reason="Local BindableEvent member")
             if owner.kind == "module":
                 return Resolved("module_member", (owner.value, name))
             if owner.kind == "game":
@@ -1197,6 +1251,11 @@ class Resolver:
                 return table if table.kind == "table" else Resolved("unknown", reason="Returned table shape is unknown")
             if callee.kind == "member":
                 owner_expr, name = callee.data
+                if (not method and name == "new" and owner_expr.kind == "global"
+                        and owner_expr.data == "Instance" and args):
+                    cls_arg = follow(args[0])
+                    if cls_arg.kind == "string" and cls_arg.value in {"BindableEvent", "BindableFunction"}:
+                        return Resolved("local_bindable", cls_arg.value)
                 owner = follow(owner_expr)
                 if name == "GetService" and owner.kind == "game" and method and len(args) == 1:
                     service = follow(args[0])
@@ -1339,6 +1398,43 @@ def _extract_func_params(expr, resolver):
     return None
 
 
+def _ensure_inferred_remote(export, parent_id, parts, accepted):
+    """Register or look up a deterministic virtual endpoint for a statically proven child path absent from snapshot."""
+    if parent_id is not None and parent_id in export.nodes:
+        parent_node = export.nodes[parent_id]
+        segments = tuple(parent_node.segments) + tuple(parts)
+        base_ancestry = tuple(parent_node.ancestry)
+    else:
+        segments = tuple(parts)
+        base_ancestry = ()
+    logical = "/".join(segments)
+    ident = "inf-" + digest(logical.encode("utf-8"))[:12]
+    cls = (
+        "RemoteEvent" if "RemoteEvent" in accepted else
+        "RemoteFunction" if "RemoteFunction" in accepted else
+        "BindableEvent" if "BindableEvent" in accepted else
+        "BindableFunction"
+    )
+    existing = export.nodes.get(ident)
+    if existing is None:
+        ancestry = base_ancestry + ("Folder",) * max(0, len(parts) - 1) + (cls,)
+        export.nodes[ident] = Node(
+            id=ident,
+            parent=parent_id if len(parts) == 1 else None,
+            name=parts[-1],
+            cls=cls,
+            rojo=None,
+            status="inferred-child",
+            error=None,
+            segments=segments,
+            ancestry=ancestry,
+        )
+    elif existing.status == "inferred-child" and existing.cls.startswith("Bindable") and cls.startswith("Remote"):
+        existing.cls = cls
+        existing.ancestry = existing.ancestry[:-1] + (cls,)
+    return ident
+
+
 def analyze_script(export, node, parse_cache=None):
     result = {"requires": [], "requiredBy": [], "remotes": [], "exports": [],
               "parseStatus": "missing-source" if node.missing else "ok", "exportsStatus": "not-module",
@@ -1403,16 +1499,26 @@ def analyze_script(export, node, parse_cache=None):
 
     def remote(owner_expr, api, line, mode, accepted, direction, proto_extra=None):
         owner = resolver.resolve(owner_expr)
-        if owner.kind in {"table", "module", "module_member", "literal", "string", "function", "builtin", "game"}:
+        if owner.kind in {"table", "module", "module_member", "literal", "string", "function", "builtin", "game", "local_bindable"}:
             return
         # Proven ordinary Instance methods called Fire/Invoke/Event are not remotes.
         if api in {"Fire", "Invoke", "Event", "OnInvoke"} and owner.kind == "node" and export.nodes[owner.value].cls not in accepted:
+            return
+        # Bare `.Event` field reads on unknown tables (e.g. `x = tbl.Event` without :Connect) are not proven BindableEvents.
+        if mode == "reference" and api == "Event" and owner.kind not in {"node", "missing_child"}:
             return
         result["remoteSites"] += 1
         if owner.kind == "node" and export.nodes[owner.value].cls in accepted:
             result["remotes"].append(edge("remote", owner.value, line, api=api, mode=mode, direction=direction))
             if proto_extra is not None:
                 proto_events.append({"remote": owner.value, "script": node.id, "line": line,
+                                     "api": api, "mode": mode, "direction": direction, **proto_extra})
+        elif owner.kind == "missing_child":
+            parent_id, parts = owner.value
+            ident = _ensure_inferred_remote(export, parent_id, parts, accepted)
+            result["remotes"].append(edge("remote", ident, line, api=api, mode=mode, direction=direction, evidence="static-inferred-child"))
+            if proto_extra is not None:
+                proto_events.append({"remote": ident, "script": node.id, "line": line,
                                      "api": api, "mode": mode, "direction": direction, **proto_extra})
         else:
             reason = owner.reason if owner.kind != "node" else f"Target class is {export.nodes[owner.value].cls}, incompatible with {api}"
@@ -1493,17 +1599,34 @@ def analyze_script(export, node, parse_cache=None):
                     cmd_lit = _extract_command_literal(send_args, api, resolver)
                     remote(owner, api, call.token.line, "send", accepted, direction,
                            {"argCount": len(send_args), "argShapes": shapes, "command": cmd_lit})
+                elif api in {"Fire", "Invoke"} and not (lhs.kind == "node" and export.nodes[lhs.value].cls in accepted):
+                    # Generic dot-calls like `Weapon.Fire(true)` on non-Bindable owners are ordinary Lua functions.
+                    pass
                 else:
                     result["remoteSites"] += 1
                     issue("remote", call.token.line, f"{api}: dot call has no proven matching receiver")
         elif api in {"Connect", "Once", "Wait"}:
             event = resolver.resolve(owner)
             fn_params = _extract_func_params(args[0], resolver) if args and api != "Wait" else None
-            if event.kind == "event" and method:
+            if event.kind == "local_bindable":
+                if owner.kind == "member":
+                    consumed_events.add(owner)
+            elif event.kind == "event" and method:
                 ident, event_api = event.value
                 _, direction = EVENT_APIS[event_api]
                 result["remoteSites"] += 1
                 result["remotes"].append(edge("remote", ident, call.token.line, api=f"{event_api}:{api}", mode="listen", direction=direction))
+                proto_events.append({"remote": ident, "script": node.id, "line": call.token.line,
+                                     "api": f"{event_api}:{api}", "mode": "listen", "direction": direction,
+                                     "params": fn_params})
+                if owner.kind == "member":
+                    consumed_events.add(owner)
+            elif event.kind == "inferred_event" and method:
+                (parent_id, parts), event_api = event.value
+                accepted, direction = EVENT_APIS[event_api]
+                ident = _ensure_inferred_remote(export, parent_id, parts, accepted)
+                result["remoteSites"] += 1
+                result["remotes"].append(edge("remote", ident, call.token.line, api=f"{event_api}:{api}", mode="listen", direction=direction, evidence="static-inferred-child"))
                 proto_events.append({"remote": ident, "script": node.id, "line": call.token.line,
                                      "api": f"{event_api}:{api}", "mode": "listen", "direction": direction,
                                      "params": fn_params})
@@ -1692,14 +1815,82 @@ def compare(hashes, previous, watch):
     return sorted(changes, key=lambda item: (not item["watch"], item["path"], item["collection"], item["kind"]))
 
 
-def compute_pagerank(export, scripts):
-    """Deterministic PageRank + fan-in centrality over the static require graph."""
-    module_ids = sorted(node.id for node in export.scripts if node.cls == "ModuleScript")
+_LIBRARY_SEGMENTS = {
+    "packages", "_index", "devpackages", "wallypackages",
+    "node_modules", "roblox_packages", "lune_packages",
+}
+_LIBRARY_PREFIXES = (
+    "jsdotlua_", "sleitnick_", "evaera_", "lukas_", "elttob_",
+    "luau-polyfill", "react-reconciler", "react-roblox", "es7-types",
+)
+
+
+def _is_library_node(node):
+    """True for third-party/vendor package modules (e.g. Wally Packages/, _Index/, React/LuauPolyfill)."""
+    for seg in node.segments:
+        low = seg.lower()
+        if low in _LIBRARY_SEGMENTS or low.startswith(_LIBRARY_PREFIXES):
+            return True
+    return False
+
+
+def _is_template_script_path(segments):
+    if not segments:
+        return False
+    return segments[0] in {"StarterGui", "StarterPlayer", "StarterPack", "ReplicatedStorage", "ReplicatedFirst"}
+
+
+def _is_runtime_clone_path(segments):
+    if len(segments) >= 3 and segments[0] == "Players" and segments[2] in {"PlayerGui", "PlayerScripts", "Backpack"}:
+        return True
+    if len(segments) >= 2 and segments[0] == "Workspace":
+        return True
+    return False
+
+
+def _classify_runtime_clones(export):
+    """Map runtime-cloned scripts (PlayerGui/Workspace/Backpack/PlayerScripts) to their canonical template node."""
+    by_sig = collections.defaultdict(list)
+    for node in export.scripts:
+        if node.missing or not node.sha:
+            continue
+        by_sig[(node.sha, node.cls, node.name)].append(node)
+    clone_to_canonical = {}
+    clone_counts = collections.Counter()
+    for group in by_sig.values():
+        if len(group) < 2:
+            continue
+        templates = sorted(
+            [n for n in group if _is_template_script_path(n.segments)],
+            key=lambda n: (n.logical, n.id),
+        )
+        runtime_copies = sorted(
+            [n for n in group if _is_runtime_clone_path(n.segments)],
+            key=lambda n: (n.logical, n.id),
+        )
+        if templates and runtime_copies:
+            canonical = templates[0]
+            for copy in runtime_copies:
+                if copy.id != canonical.id:
+                    clone_to_canonical[copy.id] = canonical.id
+                    clone_counts[canonical.id] += 1
+        elif len(runtime_copies) >= 2 and len(runtime_copies) == len(group):
+            canonical = runtime_copies[0]
+            for copy in runtime_copies[1:]:
+                clone_to_canonical[copy.id] = canonical.id
+                clone_counts[canonical.id] += 1
+    return clone_to_canonical, clone_counts
+
+
+def compute_pagerank(export, scripts, clone_to_canonical=None):
+    """Deterministic PageRank + fan-in centrality over the static require graph (separating gameplay vs library hubs)."""
+    clone_set = set(clone_to_canonical or {})
+    module_ids = sorted(node.id for node in export.scripts if node.cls == "ModuleScript" and node.id not in clone_set)
     if not module_ids:
         return []
     module_set = set(module_ids)
-    # Build outgoing unique require edges from ALL scripts -> modules, and module -> module.
-    all_ids = sorted(scripts.keys())
+    # Build outgoing unique require edges from non-clone scripts -> modules, and module -> module.
+    all_ids = sorted(sid for sid in scripts.keys() if sid not in clone_set)
     n = len(all_ids)
     if n == 0:
         return []
@@ -1720,22 +1911,29 @@ def compute_pagerank(export, scripts):
                 acc += d * ranks[src] / len(outgoing[src])
             next_ranks[sid] = acc
         ranks = next_ranks
-    hubs = []
+    gameplay_hubs = []
+    library_hubs = []
     for mid in module_ids:
         node = export.nodes[mid]
         item = scripts[mid]
-        hubs.append({
+        is_lib = _is_library_node(node)
+        unique_callers = [c for c in item["requiredBy"] if c not in clone_set]
+        entry = {
             "id": mid,
             "logicalPath": node.logical,
             "readableFile": node.readable,
             "pageRank": round(ranks[mid], 6),
-            "requiredByCount": len(item["requiredBy"]),
+            "requiredByCount": len(unique_callers),
             "requiresCount": len({e["target"] for e in item["requires"]}),
             "exports": [fn["name"] for fn in item["exports"][:12]],
             "exportCount": len(item["exports"]),
-        })
-    hubs.sort(key=lambda h: (-h["pageRank"], -h["requiredByCount"], h["logicalPath"], h["id"]))
-    return hubs[:25]
+            "isLibrary": is_lib,
+        }
+        (library_hubs if is_lib else gameplay_hubs).append(entry)
+    key_fn = lambda h: (-h["pageRank"], -h["requiredByCount"], h["logicalPath"], h["id"])
+    gameplay_hubs.sort(key=key_fn)
+    library_hubs.sort(key=key_fn)
+    return gameplay_hubs[:25] + library_hubs[:12]
 
 
 def _subsystem_name(node):
@@ -1849,8 +2047,10 @@ def build_graph(export, watch, previous, spy_events=None):
         for target_mod, sym, line in mech["moduleCalls"]:
             all_module_calls.append({"source": node.id, "target": target_mod, "symbol": sym, "line": line})
         if mech["dataTable"] is not None:
-            mech_tables.append({"id": node.id, "logicalPath": node.logical, "readableFile": node.readable, **mech["dataTable"]})
+            mech_tables.append({"id": node.id, "logicalPath": node.logical, "readableFile": node.readable, "isLibrary": _is_library_node(node), **mech["dataTable"]})
     parse_cache.clear()
+    clone_to_canonical, clone_counts = _classify_runtime_clones(export)
+    clone_set = set(clone_to_canonical)
     edges = []
     unresolved = []
     for ident, analysis in scripts.items():
@@ -1875,7 +2075,7 @@ def build_graph(export, watch, previous, spy_events=None):
             remote_users[edge["target"]].append(edge)
     have_server_scripts = any(node.cls == "Script" and not node.missing for node in export.scripts)
 
-    # Index remotes by logical path & unique short name for optional [observed-runtime] spy correlation.
+    # Index remotes by logical path & unique short name for optional [observed-runtime] spy / getconnections correlation.
     remote_by_path = {}
     remote_by_name = collections.defaultdict(list)
     for ident in sorted(export.nodes):
@@ -1884,8 +2084,8 @@ def build_graph(export, watch, previous, spy_events=None):
             remote_by_path[node.logical.lower()] = ident
             remote_by_name[node.name.lower()].append(ident)
     observed_by_remote = collections.defaultdict(list)
+    seen_obs = collections.defaultdict(set)
     if spy_events:
-        seen_obs = collections.defaultdict(set)
         for ev in spy_events:
             matched = remote_by_path.get(ev["path"].lower())
             if matched is None and ev["name"]:
@@ -1903,6 +2103,39 @@ def build_graph(export, watch, previous, spy_events=None):
                         "caller": ev["caller"],
                         "evidence": "observed-runtime",
                     })
+    # Also fuse live `getconnections` snapshots captured in `gameContext.runtimeConnections`.
+    live_ctx_raw = export.manifest.get("gameContext") if isinstance(export.manifest, dict) else None
+    if isinstance(live_ctx_raw, dict) and isinstance(live_ctx_raw.get("runtimeConnections"), list):
+        for conn in live_ctx_raw["runtimeConnections"]:
+            if not isinstance(conn, dict):
+                continue
+            rpath = str(conn.get("remotePath") or "").replace(".", "/").strip("/")
+            rname = rpath.split("/")[-1] if rpath else str(conn.get("remoteName") or "")
+            matched = remote_by_path.get(rpath.lower())
+            if matched is None and rname:
+                cands = remote_by_name.get(rname.lower(), [])
+                if len(cands) == 1:
+                    matched = cands[0]
+            if matched is not None:
+                api_s = str(conn.get("signal") or "OnClientEvent") + ":Connect"
+                caller_s = str(conn.get("script") or conn.get("source") or "")
+                fn_s = str(conn.get("funcName") or "")
+                line_s = conn.get("line")
+                detail = f"{fn_s}" + (f":{line_s}" if line_s else "")
+                if conn.get("constants"):
+                    consts = ", ".join(str(c)[:24] for c in conn["constants"][:4])
+                    detail = (detail + " " if detail else "") + f"consts=[{consts}]"
+                dir_s = "local" if export.nodes[matched].cls.startswith("Bindable") else "server->client"
+                sig = (api_s, dir_s, detail, caller_s)
+                if sig not in seen_obs[matched] and len(observed_by_remote[matched]) < 16:
+                    seen_obs[matched].add(sig)
+                    observed_by_remote[matched].append({
+                        "api": api_s,
+                        "direction": dir_s,
+                        "args": detail or "live connection",
+                        "caller": caller_s,
+                        "evidence": "observed-runtime",
+                    })
 
     remotes = []
     protocol = []
@@ -1911,15 +2144,22 @@ def build_graph(export, watch, previous, spy_events=None):
         if node.cls not in REMOTES:
             continue
         uses = remote_users[ident]
+        is_inferred = node.status == "inferred-child"
         server_handlers = [edge for edge in uses if edge["mode"] in {"listen", "handler"} and edge["api"].startswith(("OnServerEvent", "OnServerInvoke"))]
         server = "local bindable; no client/server boundary" if node.cls.startswith("Bindable") else (
             "server: có handler trong source đã phân tích" if server_handlers else
             "server: chưa nối được handler; không kết luận là không có" if have_server_scripts else
             "server: không có source phía server được xác nhận trong bản export")
-        remotes.append({"id": ident, "senders": sorted({edge["source"] for edge in uses if edge["mode"] == "send"}),
-                        "listeners": sorted({edge["source"] for edge in uses if edge["mode"] in {"listen", "handler"}}),
-                        "references": sorted({edge["source"] for edge in uses if edge["mode"] == "reference"}), "server": server})
-        pevs = sorted(all_proto.get(ident, []), key=lambda x: (x["script"], x["line"], x["api"]))
+        rem_rec = {"id": ident, "senders": sorted({edge["source"] for edge in uses if edge["mode"] == "send"}),
+                   "listeners": sorted({edge["source"] for edge in uses if edge["mode"] in {"listen", "handler"}}),
+                   "references": sorted({edge["source"] for edge in uses if edge["mode"] == "reference"}), "server": server}
+        if is_inferred:
+            rem_rec["inferred"] = True
+        remotes.append(rem_rec)
+        # Deduplicate runtime-cloned scripts in PROTOCOL/GAME-BRAIN so GUI/character clones don't 2x inflate call counts.
+        pevs = [ev for ev in sorted(all_proto.get(ident, []), key=lambda x: (x["script"], x["line"], x["api"])) if ev["script"] not in clone_set]
+        if not pevs and all_proto.get(ident):
+            pevs = sorted(all_proto.get(ident, []), key=lambda x: (x["script"], x["line"], x["api"]))
         obs = sorted(observed_by_remote.get(ident, []), key=lambda x: (x["api"], x["args"], x["caller"]))
         if pevs or obs:
             commands = sorted({ev["command"] for ev in pevs if ev.get("command")})
@@ -1931,24 +2171,28 @@ def build_graph(export, watch, previous, spy_events=None):
                          for ev in pevs if ev["mode"] in {"listen", "handler"}]
             entry_proto = {"id": ident, "logicalPath": node.logical, "className": node.cls,
                            "server": server, "commands": commands, "sends": sends, "listeners": listeners}
+            if is_inferred:
+                entry_proto["inferred"] = True
             if obs:
                 entry_proto["observedSamples"] = obs
             protocol.append(entry_proto)
     protocol.sort(key=lambda p: (-(len(p["sends"]) + len(p["listeners"]) + len(p.get("observedSamples", []))), p["logicalPath"], p["id"]))
 
-    # Synthesize per-script execution flows (Triggers/Inputs/Loops -> Remotes & Cross-Module Calls).
+    # Synthesize deduplicated per-script execution flows (Triggers/Inputs/Loops -> Remotes & Cross-Module Calls).
     flows = []
     for node in export.scripts:
+        if node.id in clone_set:
+            continue
         m = per_script_mech[node.id]
         an = scripts[node.id]
         triggers = sorted({t[0] for t in m["triggers"]} | {k[0] for k in m["keybinds"] if k[0].startswith(("KeyCode.", "Action:", "UIS."))} | {l[0] for l in m["loops"]})
         rem_sent = sorted({export.nodes[e["target"]].logical for e in an["remotes"] if e["mode"] == "send"})
         rem_list = sorted({export.nodes[e["target"]].logical for e in an["remotes"] if e["mode"] in {"listen", "handler"}})
-        mod_syms = sorted({f"{export.nodes[t].name}.{sym}" for t, sym, _ in m["moduleCalls"]})
+        mod_syms = sorted({f"{export.nodes[t].name}.{sym}" for t, sym, _ in m["moduleCalls"] if not _is_library_node(export.nodes[t])})
         attrs_t = sorted({a[0] for a in m["attributes"]})
         sigs_t = sorted({s[0] for s in m["gameplaySignals"]})
         if (triggers and (rem_sent or mod_syms or sigs_t)) or rem_sent:
-            flows.append({
+            fl_entry = {
                 "script": node.id,
                 "logicalPath": node.logical,
                 "readableFile": node.readable,
@@ -1958,7 +2202,10 @@ def build_graph(export, watch, previous, spy_events=None):
                 "moduleCalls": mod_syms[:12],
                 "attributes": attrs_t[:10],
                 "gameplaySignals": sigs_t[:10],
-            })
+            }
+            if clone_counts.get(node.id, 0) > 0:
+                fl_entry["runtimeClones"] = clone_counts[node.id]
+            flows.append(fl_entry)
     flows.sort(key=lambda f: (-(1 if (f["triggers"] and f["remotesSent"]) else 0), -(len(f["remotesSent"]) * 3 + len(f["triggers"]) + len(f["moduleCalls"])), f["logicalPath"]))
 
     def identity(node):
@@ -1977,17 +2224,39 @@ def build_graph(export, watch, previous, spy_events=None):
     stats = {"files": len(export.scripts), "availableSources": sum(not node.missing for node in export.scripts),
              "missingSources": sum(node.missing for node in export.nodes.values() if node.cls in SCRIPTS),
              "fullyParsedFiles": sum(item["parseStatus"] == "ok" for item in scripts.values()),
-             "partialOrUnsupportedFiles": sum(item["parseStatus"] not in {"ok", "missing-source"} for item in scripts.values())}
+             "partialOrUnsupportedFiles": sum(item["parseStatus"] not in {"ok", "missing-source"} for item in scripts.values()),
+             "runtimeClonesDeduped": len(clone_to_canonical)}
     for name, collection, field in (("require", "requires", "requireSites"), ("remote", "remotes", "remoteSites")):
         total = sum(item[field] for item in scripts.values())
         resolved = sum(len(item[collection]) for item in scripts.values())
         stats[name] = {"resolved": resolved, "total": total, "percent": round(100 * resolved / total, 2) if total else None}
-    nodes = [{**identity(node), "parentId": node.parent, "name": node.name, "logicalPath": node.logical,
-              "rojoFile": node.rojo.replace("\\", "/") if node.rojo else None, "readableFile": node.readable,
-              "sourceMissing": node.missing, "status": node.status, "error": node.error} for node in sorted(export.nodes.values(), key=lambda node: node.id)]
-    hubs = compute_pagerank(export, scripts)
+    # Transparent breakdown of exact vs inferred-child and network remotes vs local bindables.
+    net_apis = ("FireServer", "InvokeServer", "FireClient", "FireAllClients", "OnClientEvent", "OnServerEvent", "OnClientInvoke", "OnServerInvoke")
+    rem_exact = sum(1 for e in edges if e["kind"] == "remote" and e.get("evidence") == "static-source")
+    rem_inferred = sum(1 for e in edges if e["kind"] == "remote" and e.get("evidence") == "static-inferred-child")
+    net_res = sum(1 for e in edges if e["kind"] == "remote" and e.get("api", "").startswith(net_apis))
+    net_unres = sum(1 for u in unresolved if u["kind"] == "remote" and u.get("reason", "").startswith(net_apis))
+    bind_res = sum(1 for e in edges if e["kind"] == "remote" and not e.get("api", "").startswith(net_apis))
+    bind_unres = sum(1 for u in unresolved if u["kind"] == "remote" and not u.get("reason", "").startswith(net_apis))
+    stats["remoteBreakdown"] = {
+        "exact": rem_exact,
+        "inferred": rem_inferred,
+        "network": {"resolved": net_res, "total": net_res + net_unres, "percent": round(100 * net_res / (net_res + net_unres), 2) if (net_res + net_unres) else None},
+        "bindable": {"resolved": bind_res, "total": bind_res + bind_unres, "percent": round(100 * bind_res / (bind_res + bind_unres), 2) if (bind_res + bind_unres) else None},
+    }
+    nodes = []
+    for node in sorted(export.nodes.values(), key=lambda node: node.id):
+        nrec = {**identity(node), "parentId": node.parent, "name": node.name, "logicalPath": node.logical,
+                "rojoFile": node.rojo.replace("\\", "/") if node.rojo else None, "readableFile": node.readable,
+                "sourceMissing": node.missing, "status": node.status, "error": node.error}
+        if node.status == "inferred-child":
+            nrec["inferred"] = True
+        if node.id in clone_to_canonical:
+            nrec["runtimeCloneOf"] = clone_to_canonical[node.id]
+        nodes.append(nrec)
+    hubs = compute_pagerank(export, scripts, clone_to_canonical)
     mech_loops.sort(key=lambda x: (x["api"], export.nodes[x["script"]].logical, x["line"]))
-    mech_tables.sort(key=lambda x: (-x["entries"], x["logicalPath"], x["id"]))
+    mech_tables.sort(key=lambda x: (x["isLibrary"], -x["entries"], x["logicalPath"], x["id"]))
     mechanics = {
         "tags": {k: sorted(v, key=lambda x: (x["script"], x["line"], x["api"])) for k, v in sorted(mech_tags.items())},
         "attributes": {k: sorted(v, key=lambda x: (x["script"], x["line"], x["api"])) for k, v in sorted(mech_attrs.items())},
@@ -2003,6 +2272,7 @@ def build_graph(export, watch, previous, spy_events=None):
              "headerLines": HEADER_LINES, "nodes": nodes, "scripts": scripts, "edges": edges,
              "remotes": remotes, "protocol": protocol, "hubs": hubs, "mechanics": mechanics,
              "moduleCalls": all_module_calls, "flows": flows,
+             "dedup": {"runtimeClones": len(clone_to_canonical), "canonicalMap": clone_to_canonical},
              "unresolved": unresolved, "stats": stats, "watch": watch,
              "comparisonProvided": previous is not None,
              "limitations": ["Static source references are not runtime observations.",
@@ -2103,10 +2373,18 @@ def render(directory, export, graph, hashes):
         t_strict = tovek_meta.get("recoveredStrict", 0)
         t_disp = tovek_meta.get("recoveredDispatcher", 0)
         t_fb = tovek_meta.get("recoveredFallback", 0)
+        t_disasm = tovek_meta.get("recoveredDisasm", 0)
+        t_unpacked = tovek_meta.get("unpackedContainers", 0)
         t_fail = tovek_meta.get("failed", 0)
         t_hits = (tovek_meta.get("cache") or {}).get("hits", 0)
         t_ver = tovek_meta.get("toolVersion") or tovek_meta.get("mode") or "offline"
-        index += f"Offline decompiler ({md(str(t_ver))}): recovered {t_strict} strict, {t_disp} dispatcher, {t_fb} fallback; failed {t_fail}; cache hits {t_hits}.\n\n"
+        extra_bits = []
+        if t_disasm:
+            extra_bits.append(f"{t_disasm} bytecode-disasm")
+        if t_unpacked:
+            extra_bits.append(f"{t_unpacked} RSB1/Zstd unpacked")
+        extra_str = (", " + ", ".join(extra_bits)) if extra_bits else ""
+        index += f"Offline decompiler ({md(str(t_ver))}): recovered {t_strict} strict, {t_disp} dispatcher, {t_fb} fallback{extra_str}; failed {t_fail}; cache hits {t_hits}.\n\n"
     index += "AI Agent Start Here: [GAME-BRAIN.md](GAME-BRAIN.md) · [FLOWS.md](FLOWS.md) · [PROTOCOL.md](PROTOCOL.md) · [MECHANICS.md](MECHANICS.md) · [AGENT-QUICKSTART.md](AGENT-QUICKSTART.md).\n\n"
     index += "Đọc [CHANGES.md](CHANGES.md) trước, rồi [REMOTES.md](REMOTES.md), [UNRESOLVED.md](UNRESOLVED.md) hoặc header source.\n\n"
     index += f"[Toàn bộ nhóm thư mục]({quote(overview[0])}).\n\n"
@@ -2324,23 +2602,49 @@ def render(directory, export, graph, hashes):
     write_file(directory, "MECHANICS.md", bounded_preview(mech_doc, mech_preview))
 
     # --- AI-Agent Suite: GAME-BRAIN.md (llms.txt-style Executive Onboarding) ---
+    clone_set = set((graph.get("dedup") or {}).get("canonicalMap") or {})
     place_id = export.manifest.get("placeId") if isinstance(export.manifest, dict) else None
     place_line = f"PlaceId `{place_id}` · " if isinstance(place_id, int) and place_id > 0 else ""
     module_count = sum(n.cls == "ModuleScript" for n in export.scripts)
     local_count = sum(n.cls == "LocalScript" for n in export.scripts)
     server_count = sum(n.cls == "Script" for n in export.scripts)
+    rb = graph["stats"].get("remoteBreakdown") or {}
+    net_m = rb.get("network")
+    bind_m = rb.get("bindable")
+    remote_detail = ""
+    if isinstance(net_m, dict) and net_m.get("total"):
+        remote_detail += f" (network **{rate(net_m)}**"
+        if isinstance(bind_m, dict) and bind_m.get("total"):
+            remote_detail += f", bindables **{rate(bind_m)}**"
+        if rb.get("inferred"):
+            remote_detail += f", {rb['inferred']} inferred-child"
+        remote_detail += ")"
+    dedup_note = f", {len(clone_set)} runtime clones collapsed" if clone_set else ""
     brain = (
         "# Game Brain — AI Architecture Overview\n\n"
-        f"{place_line}{len(export.scripts)} scripts ({module_count} ModuleScript, {local_count} LocalScript, {server_count} Script) · "
+        f"{place_line}{len(export.scripts)} scripts ({module_count} ModuleScript, {local_count} LocalScript, {server_count} Script{dedup_note}) · "
         f"{len(graph['remotes'])} remotes/bindables.\n\n"
-        f"- **Static link coverage**: requires **{rate(graph['stats']['require'])}**, remotes **{rate(graph['stats']['remote'])}**.\n"
+        f"- **Static link coverage**: requires **{rate(graph['stats']['require'])}**, remotes **{rate(graph['stats']['remote'])}**{remote_detail}.\n"
         f"- **Parse health**: {graph['stats']['fullyParsedFiles']} fully parsed, {graph['stats']['partialOrUnsupportedFiles']} partial/unsupported, {graph['stats']['missingSources']} missing source.\n"
     )
     if isinstance(tovek_meta, dict) and tovek_meta.get("uniqueBytecodes", 0) > 0:
-        t_rec = tovek_meta.get("recoveredStrict", 0) + tovek_meta.get("recoveredDispatcher", 0) + tovek_meta.get("recoveredFallback", 0)
+        t_rec = (
+            tovek_meta.get("recoveredStrict", 0)
+            + tovek_meta.get("recoveredDispatcher", 0)
+            + tovek_meta.get("recoveredFallback", 0)
+            + tovek_meta.get("recoveredDisasm", 0)
+        )
+        t_dis = tovek_meta.get("recoveredDisasm", 0)
+        t_unp = tovek_meta.get("unpackedContainers", 0)
+        extra_t = []
+        if t_dis:
+            extra_t.append(f"{t_dis} disasm")
+        if t_unp:
+            extra_t.append(f"{t_unp} unpacked")
+        extra_t_s = (", " + ", ".join(extra_t)) if extra_t else ""
         brain += (
             f"- **Offline decompiler**: {md(str(tovek_meta.get('toolVersion') or tovek_meta.get('mode') or 'Tovek'))} "
-            f"recovered {t_rec}/{tovek_meta.get('uniqueBytecodes', 0)} unique bytecodes (failed {tovek_meta.get('failed', 0)}).\n"
+            f"recovered {t_rec}/{tovek_meta.get('uniqueBytecodes', 0)} unique bytecodes (failed {tovek_meta.get('failed', 0)}{extra_t_s}).\n"
         )
     brain += (
         "\n## Start Here (Recommended Agent Reading Order)\n\n"
@@ -2352,9 +2656,11 @@ def render(directory, export, graph, hashes):
         "6. [REMOTES.md](REMOTES.md) · [INDEX.md](INDEX.md) · [CHANGES.md](CHANGES.md) · [UNRESOLVED.md](UNRESOLVED.md).\n\n"
     )
     brain_lines = []
-    # Subsystem Mermaid Flowchart (top 14 edges by traffic)
+    # Subsystem Mermaid Flowchart (top 14 deduplicated edges by traffic)
     sub_edges = collections.Counter()
     for e in graph["edges"]:
+        if e["source"] in clone_set:
+            continue
         src_n = export.nodes.get(e["source"])
         tgt_n = export.nodes.get(e["target"])
         if src_n is None or tgt_n is None:
@@ -2377,9 +2683,12 @@ def render(directory, export, graph, hashes):
             arrow = f"-->|{cnt} req|" if kind == "require" else f"-.->|{cnt} rem|"
             brain_lines.append(f"    {sub_ids[s_sub]} {arrow} {sub_ids[t_sub]}")
         brain_lines.append("```\n")
-    if graph["hubs"]:
-        brain_lines.append("## Core Hub Modules (Ranked by PageRank & Fan-In)\n")
-        for hub in graph["hubs"][:15]:
+    gameplay_hubs = [h for h in graph["hubs"] if not h.get("isLibrary")]
+    library_hubs = [h for h in graph["hubs"] if h.get("isLibrary")]
+    if gameplay_hubs or library_hubs:
+        brain_lines.append("## Core Hub Modules (Gameplay — Ranked by PageRank & Fan-In)\n")
+        shown_hubs = gameplay_hubs[:15] if gameplay_hubs else library_hubs[:15]
+        for hub in shown_hubs:
             exps = ", ".join(_clean_inline(fn, 24) for fn in hub["exports"][:5])
             more_e = f" +{hub['exportCount'] - 5}" if hub["exportCount"] > 5 else ""
             exp_txt = f" — exports: `{md(exps)}{more_e}`" if exps else ""
@@ -2387,6 +2696,12 @@ def render(directory, export, graph, hashes):
                 f"- [{md(shorten(hub['logicalPath'], 85))}]({quote(hub['readableFile'])}) "
                 f"(used by **{hub['requiredByCount']}**, req {hub['requiresCount']}){exp_txt}"
             )
+        if gameplay_hubs and library_hubs:
+            lib_brief = ", ".join(
+                f"`{md(shorten(h['logicalPath'].split('/')[-1], 24))}` ({h['requiredByCount']})"
+                for h in sorted(library_hubs, key=lambda x: (-x["requiredByCount"], x["logicalPath"]))[:6]
+            )
+            brain_lines.append(f"\n> Library/Package hubs separated from gameplay list ({len(library_hubs)}): {lib_brief}")
         brain_lines.append("")
     if graph["protocol"]:
         brain_lines.append("## Top Active Remotes\n")
@@ -2395,14 +2710,16 @@ def render(directory, export, graph, hashes):
             if pitem["commands"]:
                 cmds = ", ".join(_clean_inline(c, 22) for c in pitem["commands"][:4])
                 cmd_txt = f" — cmds: `{md(cmds)}`"
+            inf_tag = " [inferred]" if pitem.get("inferred") else ""
             brain_lines.append(
-                f"- **{md(shorten(pitem['logicalPath'], 85))}** ({md(pitem['className'])}, "
+                f"- **{md(shorten(pitem['logicalPath'], 85))}** ({md(pitem['className'])}{inf_tag}, "
                 f"{len(pitem['sends'])} send / {len(pitem['listeners'])} listen){cmd_txt}"
             )
         brain_lines.append("")
-    if mech["dataTables"]:
+    gameplay_tables = [t for t in mech["dataTables"] if not t.get("isLibrary")]
+    if gameplay_tables:
         brain_lines.append("## Key Data / Config Modules\n")
-        for tbl in mech["dataTables"][:8]:
+        for tbl in gameplay_tables[:8]:
             keys_s = ", ".join(_clean_inline(k, 20) for k in tbl["sampleKeys"][:5])
             brain_lines.append(
                 f"- [{md(shorten(tbl['logicalPath'], 85))}]({quote(tbl['readableFile'])}) "
@@ -2423,18 +2740,33 @@ def render(directory, export, graph, hashes):
     write_file(directory, "GAME-BRAIN.md", bounded_preview(brain, brain_lines))
 
     # --- AI-Agent Suite: FLOWS.md + flows/list*.md ---
-    call_counts = collections.Counter()
-    call_callers = collections.defaultdict(set)
+    gameplay_call_counts = collections.Counter()
+    gameplay_call_callers = collections.defaultdict(set)
+    lib_call_counts = collections.Counter()
+    lib_call_callers = collections.defaultdict(set)
     for mc in graph["moduleCalls"]:
-        tgt_name = export.nodes[mc["target"]].logical
-        key = (tgt_name, mc["symbol"])
-        call_counts[key] += 1
-        call_callers[key].add(mc["source"])
-    top_calls = sorted(call_counts.items(), key=lambda kv: (-len(call_callers[kv[0]]), -kv[1], kv[0]))
+        if mc["source"] in clone_set:
+            continue
+        tgt_node = export.nodes[mc["target"]]
+        key = (tgt_node.logical, mc["symbol"])
+        if _is_library_node(tgt_node):
+            lib_call_counts[key] += 1
+            lib_call_callers[key].add(mc["source"])
+        else:
+            gameplay_call_counts[key] += 1
+            gameplay_call_callers[key].add(mc["source"])
+    top_gameplay_calls = sorted(gameplay_call_counts.items(), key=lambda kv: (-len(gameplay_call_callers[kv[0]]), -kv[1], kv[0]))
+    top_lib_calls = sorted(lib_call_counts.items(), key=lambda kv: (-len(lib_call_callers[kv[0]]), -kv[1], kv[0]))
+
+    dedup_signals = {}
+    for sig, uses in mech["gameplaySignals"].items():
+        filtered = [u for u in uses if u["script"] not in clone_set]
+        dedup_signals[sig] = filtered if filtered else uses
 
     flow_entries = []
     for fl in graph["flows"][:120]:
-        parts = [f"## [{md(fl['logicalPath'])}](../{quote(fl['readableFile'])})\n"]
+        clone_badge = f" *(+{fl['runtimeClones']} runtime clone)*" if fl.get("runtimeClones") else ""
+        parts = [f"## [{md(fl['logicalPath'])}](../{quote(fl['readableFile'])}){clone_badge}\n"]
         if fl["triggers"]:
             parts.append("- **Triggers**: " + ", ".join(f"`{md(_clean_inline(t, 40))}`" for t in fl["triggers"]))
         if fl["remotesSent"]:
@@ -2448,14 +2780,19 @@ def render(directory, export, graph, hashes):
         if fl["attributes"]:
             parts.append("- **Attributes Touched**: " + ", ".join(f"`{md(_clean_inline(a, 32))}`" for a in fl["attributes"]))
         flow_entries.append("\n".join(parts))
-    if top_calls:
-        call_block = ["## Cross-Module Function Call Hotspots\n"]
-        for (mod_path, sym), total_c in top_calls[:60]:
-            call_block.append(f"- `{md(shorten(mod_path, 70))}.{md(_clean_inline(sym, 40))}` — {total_c} call(s) across {len(call_callers[(mod_path, sym)])} script(s)")
+    if top_gameplay_calls:
+        call_block = ["## Cross-Module Function Call Hotspots (Gameplay)\n"]
+        for (mod_path, sym), total_c in top_gameplay_calls[:60]:
+            call_block.append(f"- `{md(shorten(mod_path, 70))}.{md(_clean_inline(sym, 40))}` — {total_c} call(s) across {len(gameplay_call_callers[(mod_path, sym)])} script(s)")
         flow_entries.append("\n".join(call_block))
-    if mech["gameplaySignals"]:
+    if top_lib_calls:
+        lib_block = ["## Library / Package Symbol Calls\n"]
+        for (mod_path, sym), total_c in top_lib_calls[:25]:
+            lib_block.append(f"- `{md(shorten(mod_path, 70))}.{md(_clean_inline(sym, 40))}` — {total_c} call(s) across {len(lib_call_callers[(mod_path, sym)])} script(s)")
+        flow_entries.append("\n".join(lib_block))
+    if dedup_signals:
         sig_block = ["## Gameplay, Combat & Physics Signals\n"]
-        for sig, uses in sorted(mech["gameplaySignals"].items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        for sig, uses in sorted(dedup_signals.items(), key=lambda kv: (-len(kv[1]), kv[0])):
             sample = ", ".join(f"{md(shorten(export.nodes[u['script']].logical, 60))}:{u['line']}" for u in uses[:6])
             extra = f" +{len(uses) - 6} more" if len(uses) > 6 else ""
             sig_block.append(f"- `{md(sig)}` ({len(uses)}): {sample}{extra}")
@@ -2465,14 +2802,16 @@ def render(directory, export, graph, hashes):
         "flows/list",
         "Execution Flows & Cross-Module Call Graph",
         flow_entries,
-        "Static correlation of UI/input/loop triggers, outbound remotes, cross-module function calls, and character/combat signals.",
+        "Static correlation of UI/input/loop triggers, outbound remotes, cross-module function calls, and character/combat signals (runtime GUI/character clones deduplicated).",
     )
     trigger_remote_count = sum(1 for f in graph["flows"] if f["triggers"] and f["remotesSent"])
+    total_gameplay_calls = sum(gameplay_call_counts.values())
+    clone_flow_note = f" ({len(clone_set)} runtime clones collapsed)" if clone_set else ""
     flows_doc = (
         "# Execution Flows & Cross-Module Call Graph\n\n"
-        f"**{len(graph['flows'])}** active flow scripts (**{trigger_remote_count}** directly link Input/UI/Loop triggers to outbound Remotes); "
-        f"**{len(graph['moduleCalls'])}** static cross-module function calls (**{len(call_counts)}** distinct module symbols); "
-        f"**{len(mech['gameplaySignals'])}** gameplay/physics signal types.\n\n"
+        f"**{len(graph['flows'])}** unique flow scripts{clone_flow_note} (**{trigger_remote_count}** directly link Input/UI/Loop triggers to outbound Remotes); "
+        f"**{total_gameplay_calls}** gameplay cross-module calls (**{len(gameplay_call_counts)}** symbols, plus {sum(lib_call_counts.values())} library calls); "
+        f"**{len(dedup_signals)}** gameplay/physics signal types.\n\n"
         f"[Full execution flows & call graph]({quote(flow_pages[0])}) ({len(flow_pages)} page(s)) · "
         "[Game Brain](GAME-BRAIN.md) · [Protocol](PROTOCOL.md) · [Mechanics](MECHANICS.md).\n\n"
     )
@@ -2482,22 +2821,31 @@ def render(directory, export, graph, hashes):
         for fl in graph["flows"][:14]:
             trig_s = ", ".join(_clean_inline(t, 24) for t in fl["triggers"][:3]) or "direct"
             rem_s = ", ".join(_clean_inline(r.split("/")[-1], 24) for r in fl["remotesSent"][:3]) or "none"
+            c_tag = f" (+{fl['runtimeClones']}c)" if fl.get("runtimeClones") else ""
             flows_preview.append(
-                f"- [{md(shorten(fl['logicalPath'], 68))}]({quote(fl['readableFile'])}) — "
+                f"- [{md(shorten(fl['logicalPath'], 64))}]({quote(fl['readableFile'])}){c_tag} — "
                 f"`{md(trig_s)}` -> `{md(rem_s)}`"
             )
         flows_preview.append("")
-    if top_calls:
-        flows_preview.append("## Most-Called Cross-Module Symbols\n")
-        for (mod_path, sym), total_c in top_calls[:14]:
+    if top_gameplay_calls or top_lib_calls:
+        flows_preview.append("## Most-Called Cross-Module Symbols (Gameplay)\n")
+        shown_calls = top_gameplay_calls[:14] if top_gameplay_calls else top_lib_calls[:14]
+        shown_callers = gameplay_call_callers if top_gameplay_calls else lib_call_callers
+        for (mod_path, sym), total_c in shown_calls:
             flows_preview.append(
                 f"- `{md(shorten(mod_path.split('/')[-1], 32))}.{md(_clean_inline(sym, 32))}` "
-                f"— **{total_c}** call(s) from {len(call_callers[(mod_path, sym)])} script(s)"
+                f"— **{total_c}** call(s) from {len(shown_callers[(mod_path, sym)])} script(s)"
             )
+        if top_gameplay_calls and top_lib_calls:
+            lib_s = ", ".join(
+                f"`{md(shorten(mp.split('/')[-1], 20))}.{md(_clean_inline(s, 20))}` ({c})"
+                for (mp, s), c in top_lib_calls[:5]
+            )
+            flows_preview.append(f"\n> Library/Package symbols separated ({len(top_lib_calls)}): {lib_s}")
         flows_preview.append("")
-    if mech["gameplaySignals"]:
+    if dedup_signals:
         flows_preview.append("## Gameplay / Combat / Physics Signals\n")
-        for sig, uses in sorted(mech["gameplaySignals"].items(), key=lambda kv: (-len(kv[1]), kv[0]))[:10]:
+        for sig, uses in sorted(dedup_signals.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:10]:
             flows_preview.append(f"- `{md(sig)}` — {len(uses)} reference(s)")
     write_file(directory, "FLOWS.md", bounded_preview(flows_doc, flows_preview))
 

@@ -232,6 +232,8 @@ local function runExport()
 		RemoteEvent = true,
 		RemoteFunction = true,
 		UnreliableRemoteEvent = true,
+		BindableEvent = true,
+		BindableFunction = true,
 	}
 
 	local remoteRecords = {}
@@ -278,30 +280,38 @@ local function runExport()
 		for _, root in ipairs(remoteScanRoots()) do
 			print(("[Potassium Native Exporter] remote-scan root=%s"):format(root.Name))
 			writeCheckpoint("remote_root=" .. root.Name)
-			walkDescendants(root, function(instance)
-				if remoteClasses[instance.ClassName] then
-					remoteCount += 1
-					local record = {
-						index = remoteCount,
-						name = instance.Name,
-						className = instance.ClassName,
-						robloxPath = safeFullName(instance),
-						pathSegments = pathSegments(instance),
-					}
-					remoteRecords[#remoteRecords + 1] = record
-					appendFile(CONFIG.OutputRoot .. "/remotes.partial.jsonl", HttpService:JSONEncode(record) .. "\n")
-				end
-			end, CONFIG.RemoteScanYieldEvery, function(visited, depth)
-				print(
-					("[Potassium Native Exporter] remote-scan root=%s visited=%d remotes=%d depth=%d"):format(
-						root.Name,
-						visited,
-						remoteCount,
-						depth
+			walkDescendants(
+				root,
+				function(instance)
+					if remoteClasses[instance.ClassName] then
+						remoteCount += 1
+						local record = {
+							index = remoteCount,
+							name = instance.Name,
+							className = instance.ClassName,
+							robloxPath = safeFullName(instance),
+							pathSegments = pathSegments(instance),
+						}
+						remoteRecords[#remoteRecords + 1] = record
+						appendFile(
+							CONFIG.OutputRoot .. "/remotes.partial.jsonl",
+							HttpService:JSONEncode(record) .. "\n"
+						)
+					end
+				end,
+				CONFIG.RemoteScanYieldEvery,
+				function(visited, depth)
+					print(
+						("[Potassium Native Exporter] remote-scan root=%s visited=%d remotes=%d depth=%d"):format(
+							root.Name,
+							visited,
+							remoteCount,
+							depth
+						)
 					)
-				)
-				maybeCollectGarbage(1, visited)
-			end)
+					maybeCollectGarbage(1, visited)
+				end
+			)
 		end
 		table.sort(remoteRecords, function(left, right)
 			return left.robloxPath < right.robloxPath
@@ -455,13 +465,16 @@ local function runExport()
 						record.status = "failed"
 						record.error = reason
 						record.decompiler = "none"
-						writeFile(errorPath, table.concat({
-							"Roblox path: " .. fullName,
-							"Class: " .. className,
-							"Hash: " .. tostring(hash),
-							"Error:",
-							reason,
-						}, "\n"))
+						writeFile(
+							errorPath,
+							table.concat({
+								"Roblox path: " .. fullName,
+								"Class: " .. className,
+								"Hash: " .. tostring(hash),
+								"Error:",
+								reason,
+							}, "\n")
+						)
 						stats.failed += 1
 						consecutiveFailures += 1
 
@@ -475,7 +488,11 @@ local function runExport()
 							end
 						end
 
-						if ok and type(result) == "string" and string.find(string.lower(result), "https://lua.expert/", 1, true) then
+						if
+							ok
+							and type(result) == "string"
+							and string.find(string.lower(result), "https://lua.expert/", 1, true)
+						then
 							stats.stoppedReason = "decompile was replaced by or routed to lua.expert"
 						elseif
 							CONFIG.MaxConsecutiveFailures
@@ -631,7 +648,10 @@ When background reference linking finishes, open `_ref/INDEX.md` and `_ref/REMOT
 
 	print(
 		("[Potassium Native Exporter] %s: %s | discovered=%d processed=%d ok=%d cached=%d dup=%d failed=%d remotes=%d bytecode=%d"):format(
-			if stats.stoppedReason then "Stopped early" elseif stats.failed > 0 then "Finished with errors" else "Complete",
+			if stats.stoppedReason
+				then "Stopped early"
+				elseif stats.failed > 0 then "Finished with errors"
+				else "Complete",
 			CONFIG.OutputRoot,
 			stats.discovered,
 			stats.processed,

@@ -19,6 +19,9 @@ Run `Potassium Decompiler.luau` inside your Roblox executor.
 OFFLINE TOVEK DECOMPILER, CACHE, FALLBACK CHAIN & AUTO-UPDATE
 - Input folders are never modified. Decoded bytecode is cached in an external app cache
   (`%LOCALAPPDATA%\PotassiumRojoTUI\tovek-cache`) keyed by Tovek binary + flags + bytecode hash.
+- Automatically unpacks `RSB1` (plain & XXH32-scrambled) / `Zstd` bytecode containers, auto-detects
+  decode key (`203` vs `1`) with opposite-key retry, runs Pass 2/2b dispatcher retries, optional
+  Pass 3 `fallbackDecompilers`, and Pass 4 pure-Rust bytecode intelligence/disassembly fallback.
 - Configure optional paths or fallback decompilers (e.g. LunaUX, PumbaaDev) in
   `potassium-rojo-tui.json` (see `potassium-rojo-tui.example.json`) or via `POTASSIUM_TOVEK`.
 - Toggle Tovek on/off in TUI with `T` (or `--no-tovek` in CLI).

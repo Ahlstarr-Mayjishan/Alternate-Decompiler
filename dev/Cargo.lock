@@ -465,6 +465,7 @@ dependencies = [
  "serde_json",
  "unicode-segmentation",
  "unicode-width",
+ "zstd",
 ]
 
 [[package]]

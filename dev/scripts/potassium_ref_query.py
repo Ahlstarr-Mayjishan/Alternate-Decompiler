@@ -100,10 +100,18 @@ class GameRefIndex:
         return matches[:limit]
 
     def get_game_brain(self) -> dict:
+        clone_set = set((self.graph.get("dedup") or {}).get("canonicalMap") or {})
+        lib_segs = {"packages", "_index", "devpackages", "wallypackages", "node_modules"}
         call_counts = collections.Counter()
         call_callers = collections.defaultdict(set)
         for mc in self.module_calls:
-            tgt = self.nodes.get(mc["target"], {}).get("logicalPath", mc["target"])
+            if mc["source"] in clone_set:
+                continue
+            tgt_node = self.nodes.get(mc["target"], {})
+            segs = [s.lower() for s in tgt_node.get("pathSegments", [])]
+            if any(s in lib_segs for s in segs):
+                continue
+            tgt = tgt_node.get("logicalPath", mc["target"])
             key = f"{tgt}.{mc['symbol']}"
             call_counts[key] += 1
             call_callers[key].add(mc["source"])
@@ -111,6 +119,7 @@ class GameRefIndex:
             {"symbol": sym, "calls": cnt, "callers": len(call_callers[sym])}
             for sym, cnt in sorted(call_counts.items(), key=lambda kv: (-len(call_callers[kv[0]]), -kv[1], kv[0]))[:15]
         ]
+        gameplay_hubs = [h for h in self.hubs if not h.get("isLibrary")]
         mech_counts = {
             "tags": len(self.mechanics.get("tags", {})),
             "attributes": len(self.mechanics.get("attributes", {})),
@@ -118,17 +127,18 @@ class GameRefIndex:
             "loops": len(self.mechanics.get("loops", [])),
             "marketplaceIds": len(self.mechanics.get("marketplaceIds", {})),
             "gameplaySignals": len(self.mechanics.get("gameplaySignals", {})),
-            "dataTables": len(self.mechanics.get("dataTables", [])),
+            "dataTables": len([t for t in self.mechanics.get("dataTables", []) if not t.get("isLibrary")]),
             "services": sorted(self.mechanics.get("services", {}).keys()),
         }
         return {
             "workspace": str(self.workspace),
             "stats": self.graph.get("stats", {}),
-            "topHubs": self.hubs[:12],
+            "topHubs": (gameplay_hubs or self.hubs)[:12],
             "topRemotes": [
                 {
                     "logicalPath": p["logicalPath"],
                     "className": p["className"],
+                    "inferred": bool(p.get("inferred")),
                     "sends": len(p.get("sends", [])),
                     "listeners": len(p.get("listeners", [])),
                     "commands": p.get("commands", [])[:12],

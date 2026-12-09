@@ -4,6 +4,11 @@
   "tovekAutoUpdate": true,
   "tovekStyle": "default",
   "tovekAssumeStandardLibraries": false,
+  "tovekAssumeNoNan": false,
+  "tovekSynthesizeArithmeticLoops": false,
+  "tovekDontReuseVar": false,
+  "tovekEmitUpvalueAnalysis": false,
+  "tovekDisasmFallback": true,
   "tovekCacheDir": "",
   "fallbackDecompilers": []
 }

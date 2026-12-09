@@ -795,6 +795,96 @@ return {}
         self.assertIn(b"Content-Length:", proc2.stdout)
         self.assertIn(b'"id":9', proc2.stdout)
 
+    def test_guarded_narrowing_local_bindable_non_remote_dot_and_inferred_child(self):
+        source = '''local RS = game:GetService("ReplicatedStorage")
+local Ev = RS:FindFirstChild("Remotes")
+if Ev then
+    Ev = Ev:FindFirstChild("Action")
+end
+if Ev then
+    Ev:FireServer("ok")
+end
+local sig = Instance.new("BindableEvent")
+sig:Fire("internal")
+sig.Event:Connect(function() end)
+local gun = unknownGun
+gun.Fire(true)
+local cfg = { Event = unknownEv.Event }
+RS:WaitForChild("Notify"):Fire("hello")
+RS:WaitForChild("Notify").Event:Connect(function(msg) end)
+return {}
+'''
+        graph, analysis = self.analyze(source, "LocalScript")
+        self.assertEqual(analysis["parseStatus"], "ok")
+        # Ev:FireServer("ok") resolves exact; RS:WaitForChild("Notify") resolves inferred-child;
+        # Instance.new("BindableEvent"), gun.Fire(true), and bare cfg.Event are NOT unresolved remotes!
+        targets = [(e["target"], e["evidence"], e["mode"]) for e in analysis["remotes"]]
+        self.assertIn(("remote", "static-source", "send"), targets)
+        inferred_edges = [t for t in targets if t[1] == "static-inferred-child"]
+        self.assertEqual(len(inferred_edges), 2)
+        self.assertEqual(graph["stats"]["remote"], dict(total=3, resolved=3, percent=100.0))
+        self.assertEqual(graph["stats"]["remoteBreakdown"]["exact"], 1)
+        self.assertEqual(graph["stats"]["remoteBreakdown"]["inferred"], 2)
+
+    def test_library_package_filtering_and_runtime_clone_deduplication(self):
+        self.fixture.nodes.extend([
+            dict(id="pkgs", name="Packages", className="Folder", parentId="root"),
+            dict(id="sgui", name="StarterGui", className="StarterGui", parentId=None),
+            dict(id="plrs", name="Players", className="Players", parentId=None),
+            dict(id="plr1", name="Hero", className="Player", parentId="plrs"),
+            dict(id="pgui", name="PlayerGui", className="PlayerGui", parentId="plr1"),
+        ])
+        self.fixture.add("react", "react", "pkgs", "local R = {}\nfunction R.createElement() end\nreturn R\n")
+        self.fixture.add("sound", "SoundManager", "movement", "local S = {}\nfunction S.Play() end\nreturn S\n")
+        gui_src = (
+            'local React = require(game.ReplicatedStorage.Packages.react)\n'
+            'local Sound = require(game.ReplicatedStorage.Movement.SoundManager)\n'
+            'local UIS = game:GetService("UserInputService")\n'
+            'UIS.InputBegan:Connect(function()\n'
+            '    React.createElement("Frame")\n'
+            '    Sound.Play("Click")\n'
+            '    game.ReplicatedStorage.Remotes.Action:FireServer("GuiClick")\n'
+            'end)\n'
+        )
+        self.fixture.add("gui_tpl", "MainGuiCore", "sgui", gui_src, cls="LocalScript")
+        self.fixture.add("gui_clone", "MainGuiCore", "pgui", gui_src, cls="LocalScript")
+        self.fixture.write()
+        # Attach live gameContext.runtimeConnections to manifest and verify [observed-runtime] fusion.
+        manifest_path = self.fixture.root / "studio-import-manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["gameContext"] = {
+            "runtimeConnections": [{
+                "remotePath": "ReplicatedStorage.Remotes.Action",
+                "remoteName": "Action",
+                "signal": "OnClientEvent",
+                "script": "StarterGui.MainGuiCore",
+                "funcName": "HandleAction",
+                "line": 42,
+                "constants": ["GuiClick"],
+            }]
+        }
+        manifest_path.write_bytes(ref.json_bytes(manifest))
+        graph = self.fixture.graph()
+        self.assertEqual(graph["dedup"]["runtimeClones"], 1)
+        self.assertEqual(graph["dedup"]["canonicalMap"].get("gui_clone"), "gui_tpl")
+        # Flows must collapse the runtime clone so MainGuiCore appears only once with runtimeClones=1.
+        gui_flows = [f for f in graph["flows"] if f["logicalPath"].endswith("MainGuiCore")]
+        self.assertEqual(len(gui_flows), 1)
+        self.assertEqual(gui_flows[0]["script"], "gui_tpl")
+        self.assertEqual(gui_flows[0].get("runtimeClones"), 1)
+        # Gameplay hubs must rank SoundManager ahead of React library hub in GAME-BRAIN.md.
+        brain_md = (self.fixture.root / "_ref/GAME-BRAIN.md").read_text(encoding="utf-8")
+        self.assertIn("SoundManager", brain_md)
+        self.assertIn("Library/Package hubs separated", brain_md)
+        flows_md = (self.fixture.root / "_ref/FLOWS.md").read_text(encoding="utf-8")
+        self.assertIn("SoundManager.Play", flows_md)
+        self.assertIn("Library/Package symbols separated", flows_md)
+        # PROTOCOL.md must fuse gameContext.runtimeConnections as [observed-runtime] and dedup clone sends (1 send, not 2).
+        action_proto = next(p for p in graph["protocol"] if p["id"] == "remote")
+        self.assertEqual(len(action_proto["sends"]), 1)
+        self.assertTrue(action_proto.get("observedSamples"))
+        self.assertIn("HandleAction:42", action_proto["observedSamples"][0]["args"])
+
 
 def benchmark(directory, count):
     fixture = Fixture(directory)

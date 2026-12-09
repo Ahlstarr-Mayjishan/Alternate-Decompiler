@@ -1,19 +1,6 @@
-{
-  "version": "0.5.0",
-  "previousVersion": "0.4.6-native-tovek.1",
-  "layout": "portable-root",
-  "application": "potassium-rojo-tui.exe",
-  "developmentTree": "dev",
-  "backup": "old version\\workspace-20261027-210935",
-  "installedUtc": "2026-12-09T12:45:00Z",
-  "fullReleaseCertification": true,
-  "features": [
-    "unified-ahl-hybrid-bytecode-exporter",
-    "tovek-parallel-decompile-folder-and-cache",
-    "tovek-sha256-auto-update",
-    "multi-decompiler-fallback-chain",
-    "native-export-jsonl-import",
-    "background-reference-remote-linking",
-    "standardized-english-ui"
-  ]
+﻿{
+    "binarySha256":  "c6330635ba3a841cb33b5fadcd5ed8503ea51045fd8c824ea8f0771a657fe212",
+    "version":  "0.5.0",
+    "archiveSha256":  "56ca63d44ef7b44aa3b526d6bdc384fc8a78c53d4fceba871506c566acf2c78f",
+    "builtAt":  "2026-12-10T06:09:25.7010381+07:00"
 }

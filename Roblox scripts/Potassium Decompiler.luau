@@ -49,6 +49,11 @@ local api = {
 	iscclosure = iscclosure,
 	identifyexecutor = identifyexecutor,
 	gethui = gethui,
+	getconnections = getconnections,
+	getcallbackvalue = getcallbackvalue,
+	getloadedmodules = getloadedmodules,
+	getrunningscripts = getrunningscripts,
+	getscriptclosure = getscriptclosure,
 	saveinstance = options.SaveInstance or saveinstance,
 }
 local function available(value)
@@ -102,7 +107,13 @@ for _, name in ipairs({
 	capability.optional[name] = available(api[name])
 end
 local scriptClasses = { Script = true, LocalScript = true, ModuleScript = true }
-local remoteClasses = { RemoteEvent = true, RemoteFunction = true, UnreliableRemoteEvent = true }
+local remoteClasses = {
+	RemoteEvent = true,
+	RemoteFunction = true,
+	UnreliableRemoteEvent = true,
+	BindableEvent = true,
+	BindableFunction = true,
+}
 local function property(instance, name)
 	local ok, value = pcall(function()
 		return instance[name]
@@ -515,6 +526,40 @@ local function collect(outputDirectory)
 				end
 			end
 		end
+		if
+			not source
+			and not attachedBytecodePath
+			and available(api.getscriptclosure)
+			and type(debug) == "table"
+			and type(debug.getconstants) == "function"
+		then
+			local okCl, cl = pcall(api.getscriptclosure, instance)
+			if okCl and type(cl) == "function" then
+				local okConsts, consts = pcall(debug.getconstants, cl)
+				if okConsts and type(consts) == "table" and #consts > 0 then
+					local clean = {}
+					local seenC = {}
+					for _, c in ipairs(consts) do
+						if type(c) == "string" and #c > 0 and #c <= 96 and not seenC[c] and not c:find("[\r\n%z]") then
+							seenC[c] = true
+							table.insert(clean, c)
+							if #clean >= 80 then
+								break
+							end
+						end
+					end
+					if #clean > 0 then
+						source = "--!nocheck\n-- [Potassium Closure Intelligence Fallback]\n-- Decompiler & bytecode unavailable; extracted runtime closure string constants ("
+							.. tostring(#clean)
+							.. "):\n-- "
+							.. table.concat(clean, ", ")
+							.. "\nreturn nil\n"
+						method = "closure-fallback"
+						reason = nil
+					end
+				end
+			end
+		end
 		if source then
 			local sourceId = sourceByText[source]
 			if sourceId then
@@ -590,7 +635,155 @@ local function collect(outputDirectory)
 			playerAttributes = {},
 			leaderstats = {},
 			services = {},
+			runtimeConnections = {},
+			loadedModules = {},
+			runningScripts = {},
 		}
+		local function inspectHandler(remoteInst, signalName, fn)
+			if type(fn) ~= "function" or #ctx.runtimeConnections >= 400 then
+				return
+			end
+			local src, lineNum, funcName = "", 0, ""
+			if type(debug) == "table" and type(debug.info) == "function" then
+				local okI, s, l, n = pcall(debug.info, fn, "sln")
+				if okI then
+					src = type(s) == "string" and s or ""
+					lineNum = type(l) == "number" and l or 0
+					funcName = type(n) == "string" and n or ""
+				end
+			end
+			if src == "[C]" then
+				return
+			end
+			local scriptPath = ""
+			if type(getfenv) == "function" then
+				local okE, fe = pcall(getfenv, fn)
+				if okE and type(fe) == "table" and typeof(fe.script) == "Instance" then
+					if systemInstance(fe.script) then
+						return
+					end
+					scriptPath = fullName(fe.script)
+				end
+			end
+			local consts = {}
+			if type(debug) == "table" and type(debug.getconstants) == "function" then
+				local okC, rawConsts = pcall(debug.getconstants, fn)
+				if okC and type(rawConsts) == "table" then
+					local seenC = {}
+					for _, c in ipairs(rawConsts) do
+						if type(c) == "string" and #c >= 2 and #c <= 48 and not seenC[c] and not c:find("[\r\n%z]") then
+							seenC[c] = true
+							table.insert(consts, c)
+							if #consts >= 6 then
+								break
+							end
+						end
+					end
+				end
+			end
+			table.insert(ctx.runtimeConnections, {
+				remotePath = fullName(remoteInst),
+				remoteName = tostring(property(remoteInst, "Name") or ""),
+				signal = signalName,
+				script = scriptPath,
+				source = src,
+				funcName = funcName,
+				line = lineNum,
+				constants = if #consts > 0 then consts else nil,
+			})
+		end
+		if available(api.getconnections) or available(api.getcallbackvalue) then
+			for idx, rem in ipairs(remotes) do
+				if #ctx.runtimeConnections >= 400 then
+					break
+				end
+				local rCls = property(rem, "ClassName")
+				if available(api.getconnections) and (rCls == "RemoteEvent" or rCls == "UnreliableRemoteEvent") then
+					local okConns, conns = pcall(api.getconnections, rem.OnClientEvent)
+					if okConns and type(conns) == "table" then
+						for _, conn in ipairs(conns) do
+							local fn = type(conn) == "table" and conn.Function or nil
+							if fn == nil then
+								local okF, v = pcall(function()
+									return conn.Function
+								end)
+								if okF then
+									fn = v
+								end
+							end
+							inspectHandler(rem, "OnClientEvent", fn)
+						end
+					end
+				elseif available(api.getconnections) and rCls == "BindableEvent" then
+					local okConns, conns = pcall(api.getconnections, rem.Event)
+					if okConns and type(conns) == "table" then
+						for _, conn in ipairs(conns) do
+							local okF, fn = pcall(function()
+								return conn.Function
+							end)
+							if okF then
+								inspectHandler(rem, "Event", fn)
+							end
+						end
+					end
+				elseif available(api.getcallbackvalue) and (rCls == "RemoteFunction" or rCls == "BindableFunction") then
+					local propName = if rCls == "RemoteFunction" then "OnClientInvoke" else "OnInvoke"
+					local okCb, cb = pcall(api.getcallbackvalue, rem, propName)
+					if okCb and type(cb) == "function" then
+						inspectHandler(rem, propName, cb)
+					end
+				end
+				if idx % 100 == 0 then
+					task.wait()
+				end
+			end
+		end
+		if available(api.getloadedmodules) then
+			local okMod, mods = pcall(api.getloadedmodules)
+			if okMod and type(mods) == "table" then
+				local seenMod = {}
+				for _, m in ipairs(mods) do
+					if typeof(m) == "Instance" and not systemInstance(m) then
+						local p = fullName(m)
+						if not seenMod[p] then
+							seenMod[p] = true
+							table.insert(ctx.loadedModules, p)
+						end
+					end
+				end
+				table.sort(ctx.loadedModules)
+				if #ctx.loadedModules > 300 then
+					local trimmed = {}
+					for i = 1, 300 do
+						trimmed[i] = ctx.loadedModules[i]
+					end
+					ctx.loadedModules = trimmed
+				end
+			end
+		end
+		if available(api.getrunningscripts) then
+			local okRun, runs = pcall(api.getrunningscripts)
+			if okRun and type(runs) == "table" then
+				local seenRun = {}
+				for _, s in ipairs(runs) do
+					if typeof(s) == "Instance" and not systemInstance(s) then
+						local p = fullName(s)
+						if not seenRun[p] then
+							seenRun[p] = true
+							table.insert(ctx.runningScripts, p)
+						end
+					end
+				end
+				table.sort(ctx.runningScripts)
+				if #ctx.runningScripts > 200 then
+					local trimmed = {}
+					for i = 1, 200 do
+						trimmed[i] = ctx.runningScripts[i]
+					end
+					ctx.runningScripts = trimmed
+				end
+			end
+		end
 		local okPv, pv = pcall(function()
 			return game.PlaceVersion
 		end)
