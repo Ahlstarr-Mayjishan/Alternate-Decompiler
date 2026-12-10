@@ -1,0 +1,24 @@
+option ClientOutput = "out/Client.luau"
+option ServerOutput = "out/Server.luau"
+option TypesOutput = "out/Types.luau"
+
+event Attack {
+	from: Client,
+	type: Reliable,
+	call: SingleSync,
+	data: struct {
+		Combo: u16,
+		Power: f32,
+		Target: Instance,
+	},
+}
+
+event Damage {
+	from: Server,
+	type: Reliable,
+	call: SingleSync,
+	data: struct {
+		Amount: u8,
+		Crit: boolean,
+	},
+}

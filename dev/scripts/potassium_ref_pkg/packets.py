@@ -28,7 +28,7 @@ _DISPATCH_RE = re.compile(r"^(\s*)local\s+(\w+)\s*=\s*buffer\.read(u8|u16|u32)\s
 _BRANCH_RE = re.compile(r"^(\s*)(?:if|elseif)\s+(\w+)\s*==\s*(\d+)\s+then\b")
 _DEFINE_PACKET_RE = re.compile(r"([A-Za-z_]\w*)\s*=\s*[\w.]*definePacket\s*\(")
 _NAMESPACE_RE = re.compile(r"defineNamespace\s*\(\s*[\"']([^\"']+)[\"']")
-_CALL_RE = re.compile(r"([A-Za-z_][\w.]*)\s*[:(]")
+_CALL_RE = re.compile(r"([A-Za-z_][\w.]*)\s*\(")
 _SKIP_CALLS = {"buffer", "if", "local", "return", "print", "warn", "table", "math", "string", "ipairs", "pairs", "elseif", "task", "typeof"}
 
 _CLIENT_ROOTS = {"StarterPlayer", "StarterPlayerScripts", "StarterGui", "StarterPack", "ReplicatedFirst", "StarterCharacterScripts"}
@@ -150,6 +150,32 @@ def _func_blocks(lines: list[str]):
         i += 1
 
 
+_CODEC_FN_RE = re.compile(r"^(?:Write|Read)(?:EVENT|FUNCTION|REQUEST|RESPONSE)_(.+)$")
+_READ_ASSIGN_RE = re.compile(r"(?:\w+)\.(\w+)\s*=\s*\(?\s*buffer\.read(u8|u16|u32|i8|i16|i32|f32|f64|string)")
+
+
+def _clean_name(name):
+    if not name:
+        return name
+    m = _CODEC_FN_RE.match(name)
+    return m.group(1) if m else name
+
+
+def _read_fields_from(lines, blocks, fn_name):
+    """Typed fields of a generated reader function (`Value.Field = buffer.readX(...)`)."""
+    for name, start, end in blocks:
+        if name != fn_name:
+            continue
+        fields = []
+        for line in lines[start + 1:end]:
+            m = _READ_ASSIGN_RE.search(line)
+            if m:
+                fields.append({"name": m.group(1), "type": m.group(2)})
+        if fields:
+            return fields
+    return []
+
+
 def _write_fields(body: list[str], skip_id: bool) -> list[dict]:
     fields = []
     seen_id = not skip_id
@@ -175,13 +201,14 @@ def _generic_packets(node) -> list[dict]:
     side = script_side(node)
     lines = text.split("\n")
     found = []
-    for name, start, end in _func_blocks(lines):
+    blocks = list(_func_blocks(lines))
+    for name, start, end in blocks:
         body = lines[start + 1:end]
         first = next((_ID_WRITE_RE.search(b) for b in body if "buffer.write" in b), None)
         if not first:
             continue
         found.append({
-            "id": int(first.group(2)), "name": name or None, "framework": "buffer-codec",
+            "id": int(first.group(2)), "name": _clean_name(name) or None, "framework": "buffer-codec",
             "fields": _write_fields(body, True), "script": node.id, "evidence": "write-site",
             "side": side, "role": "send", "idSource": "constant",
         })
@@ -206,15 +233,19 @@ def _generic_packets(node) -> list[dict]:
             body = lines[at + 1:stop]
             fields = [{"name": f"f{idx + 1}", "type": rm.group(1)} for idx, rm in enumerate(r for b in body for r in _READ_RE.finditer(b))]
             pname = None
+            called = None
             for b in body:
                 for cm in _CALL_RE.finditer(b):
                     cand = cm.group(1)
                     if cand.split(".")[0] in _SKIP_CALLS or cand.startswith("buffer"):
                         continue
-                    pname = cand.split(".")[-1]
+                    called = cand.split(".")[-1]
+                    pname = _clean_name(called)
                     break
                 if pname:
                     break
+            if called:
+                fields = _read_fields_from(lines, blocks, called) or fields
             found.append({
                 "id": pid, "name": pname, "framework": "buffer-codec", "fields": fields, "script": node.id,
                 "evidence": "read-site", "side": side, "role": "recv", "idSource": "constant",
@@ -281,7 +312,10 @@ def extract_packets(export) -> dict:
     for pid in sorted(generic):
         group = generic[pid]
         names = sorted({g["name"] for g in group if g["name"]})
-        fields = max((g["fields"] for g in group), key=len)
+        fields = max(
+            (g["fields"] for g in group),
+            key=lambda fl: (len(fl), sum(1 for f in fl if not re.fullmatch(r"f\d+", f["name"]))),
+        )
         packets.append({
             "id": pid, "name": names[0] if names else f"Packet_{pid}", "namespace": None,
             "framework": "buffer-codec", "direction": _direction([(g["side"], g["role"]) for g in group]),

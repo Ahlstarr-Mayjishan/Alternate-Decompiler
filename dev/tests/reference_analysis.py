@@ -1934,6 +1934,22 @@ return {}
             idx._db.close()
 
 
+    def test_family6_real_blink_compiler_output(self):
+        # Fixtures are produced by the official Blink compiler (1Axen/blink, MIT) from tests/fixtures/blink/Net.blink.
+        fixtures = ROOT / "tests/fixtures/blink"
+        self.fixture.add("blink_client", "NetClient", "specials", (fixtures / "Client.luau").read_text(encoding="utf-8"), "LocalScript")
+        self.fixture.add("blink_server", "NetServer", "specials", (fixtures / "Server.luau").read_text(encoding="utf-8"), "Script")
+        self.fixture.write()
+        graph = self.fixture.graph()
+        by_name = {p["name"]: p for p in graph["packets"] if p["framework"] == "buffer-codec"}
+        self.assertEqual(sorted(by_name), ["Attack", "Damage"])
+        attack, damage = by_name["Attack"], by_name["Damage"]
+        self.assertEqual((attack["id"], attack["direction"]), (0, "C->S"))
+        self.assertEqual([(f["name"], f["type"]) for f in attack["fields"]][:2], [("Combo", "u16"), ("Power", "f32")])
+        self.assertEqual((damage["id"], damage["direction"]), (1, "S->C"))
+        self.assertEqual([(f["name"], f["type"]) for f in damage["fields"]], [("Amount", "u8"), ("Crit", "u8")])
+
+
 def benchmark(directory, count):
     fixture = Fixture(directory)
     for index in range(max(0, count - 1)):
