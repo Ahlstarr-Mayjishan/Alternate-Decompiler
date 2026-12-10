@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 from .analyzer import _clean_inline, _extract_module_static_exports, analyze_script
 from .model import FORMAT, HEADER_LINES, REMOTES, SCRIPTS, VERSION, RefError, no_links, read_bytes, read_json, regular
+from .semantics import aggregate_semantics
 
 def logical_key(node):
     return json.dumps([list(node.segments), list(node.ancestry)], ensure_ascii=False, separators=(",", ":"))
@@ -565,6 +566,17 @@ def build_graph(export, watch, previous, spy_events=None):
             nrec["runtimeCloneOf"] = clone_to_canonical[node.id]
         nodes.append(nrec)
     hubs = compute_pagerank(export, scripts, clone_to_canonical)
+    # Forward exports across single-hop barrel re-exports (`return require(target)`).
+    for sid, sdata in scripts.items():
+        if sdata.get("exportsStatus") == "re-export" and sdata.get("reexportOf") in scripts:
+            seen_chain = {sid}
+            cur = sdata["reexportOf"]
+            while cur in scripts and scripts[cur].get("exportsStatus") == "re-export" and scripts[cur].get("reexportOf") not in seen_chain:
+                seen_chain.add(cur)
+                cur = scripts[cur]["reexportOf"]
+            if cur in scripts and scripts[cur].get("exports"):
+                sdata["exports"] = list(scripts[cur]["exports"])
+    sem_bundle = aggregate_semantics(export, scripts, hubs, clone_to_canonical, _is_library_node)
     mech_loops.sort(key=lambda x: (x["api"], export.nodes[x["script"]].logical, x["line"]))
     mech_tables.sort(key=lambda x: (x["isLibrary"], -x["entries"], x["logicalPath"], x["id"]))
     mechanics = {
@@ -581,6 +593,8 @@ def build_graph(export, watch, previous, spy_events=None):
     graph = {"format": FORMAT, "formatVersion": 1, "analyzerVersion": VERSION, "sourceSchemaVersion": 2,
              "headerLines": HEADER_LINES, "nodes": nodes, "scripts": scripts, "edges": edges,
              "remotes": remotes, "protocol": protocol, "hubs": hubs, "mechanics": mechanics,
+             "stateBus": sem_bundle["stateBus"], "classes": sem_bundle["classes"],
+             "assetXrefs": sem_bundle["assetXrefs"], "decompileHealth": sem_bundle["decompileHealth"],
              "moduleCalls": all_module_calls, "flows": flows,
              "dedup": {"runtimeClones": len(clone_to_canonical), "canonicalMap": clone_to_canonical},
              "unresolved": unresolved, "stats": stats, "watch": watch,

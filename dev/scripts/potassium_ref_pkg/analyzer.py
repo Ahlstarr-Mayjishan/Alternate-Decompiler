@@ -390,6 +390,9 @@ def analyze_script(export, node, parse_cache=None):
                     mech["dataTable"] = {"entries": t_total, "sampleKeys": data_keys[:12]}
         elif all(value.kind in {"literal", "string", "function"} for value in returned):
             result["exportsStatus"] = "non-table"
+        elif all(value.kind == "module" and value.value == returned[0].value for value in returned):
+            result["exportsStatus"] = "re-export"
+            result["reexportOf"] = returned[0].value
         else:
             result["exportsStatus"] = "unknown"
             issue("exports", parser.returns[0][0].token.line if parser.returns[0] else 1, "Returned value/table is dynamic or re-exported; exports are not guessed")

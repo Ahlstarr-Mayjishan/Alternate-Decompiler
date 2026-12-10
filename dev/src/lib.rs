@@ -1,5 +1,6 @@
 pub mod bytecode;
 pub mod control;
+pub mod decompile_polish;
 pub mod diagnostics;
 pub mod import;
 pub mod native_export;

@@ -1,14 +1,23 @@
 //! Pure-Rust Luau bytecode engine (versions 3..=14):
 //! - `container`: `RSB1` (XXH32-scrambled & plain) + bare `Zstd` unpacking.
 //! - `parser`: binary chunk & prototype parser.
-//! - `opcodes`: opcode decoding, auto key detection (`203` vs `1`), and symbolic call recovery.
-//! - `disasm`: Pass 4 Bytecode Intelligence & Disassembler Luau fallback.
+//! - `opcodes`: opcode decoding, auto key detection (`203` vs `1`), and cross-proto symbolic call recovery.
+//! - `cfg`: Binary Ninja / Ghidra-inspired Basic-Block Control-Flow Graph & MLIL lifter.
+//! - `disasm`: Pass 4 Bytecode Intelligence, CFG MLIL & Disassembler Luau fallback.
+//! - `analysis`: structured Bytecode Intelligence inspector (`--inspect-bytecode`).
 
+pub mod analysis;
+pub mod cfg;
 pub mod container;
 pub mod disasm;
 pub mod opcodes;
 pub mod parser;
 
+pub use analysis::{
+    BytecodeReport, ObfuscationSignals, ProtoSummary, analyze_chunk, format_report_text,
+    inspect_bytecode_bytes,
+};
+pub use cfg::{BasicBlock, ProtoCfg, build_proto_cfg, format_cfg_comments};
 pub use container::{BytecodeContainer, is_valid_luau_version, normalize_bytecode, xxh32};
 pub use disasm::render_disasm_fallback;
 pub use opcodes::{detect_decode_key, reconstruct_static_links};
@@ -86,7 +95,12 @@ mod tests {
         assert!(disasm.contains("Pass 4 Disassembler"));
         assert!(disasm.contains("ipairs"));
         assert!(disasm.contains("proto#0"));
+        assert!(disasm.contains("Lifted Control-Flow Graph (MLIL Basic Blocks)"));
         assert!(disasm.ends_with("return nil\n"));
+
+        let main_cfg = build_proto_cfg(&chunk.protos[chunk.main_proto as usize], key, 64);
+        assert!(main_cfg.block_count >= 1);
+        assert!(main_cfg.blocks.iter().any(|b| !b.lifted_ops.is_empty()));
     }
 
     #[test]
@@ -192,5 +206,110 @@ mod tests {
         let rendered = render_disasm_fallback(&chunk, BytecodeContainer::Raw, 1, "test");
         assert!(rendered.contains("if false then"));
         assert!(rendered.contains("FireServer(\"Sword\")"));
+    }
+
+    #[test]
+    fn cross_proto_upvalue_capture_and_bytecode_inspector_report() {
+        let enc_abc = |op: u8, a: u8, b: u8, c: u8| -> u32 {
+            (op as u32) | ((a as u32) << 8) | ((b as u32) << 16) | ((c as u32) << 24)
+        };
+        let enc_ad = |op: u8, a: u8, d: i16| -> u32 {
+            (op as u32) | ((a as u32) << 8) | (((d as u16) as u32) << 16)
+        };
+        // Parent proto#0 creates local remote = game:GetService("ReplicatedStorage")["NetFunc"],
+        // assigns remote.OnClientInvoke = fn, and captures remote as upvalue 0 of child proto#1.
+        let parent_constants = vec![
+            LuauConst::Import(vec!["game".to_owned()]),        // 0
+            LuauConst::String("GetService".to_owned()),        // 1
+            LuauConst::String("ReplicatedStorage".to_owned()), // 2
+            LuauConst::String("NetFunc".to_owned()),           // 3
+            LuauConst::String("OnClientInvoke".to_owned()),    // 4
+        ];
+        let parent_insns = vec![
+            enc_ad(12, 0, 0),     // R0 = game
+            0,                    // aux
+            enc_abc(20, 1, 0, 0), // NAMECALL R1, R0, "GetService"
+            1,                    // aux
+            enc_ad(5, 3, 2),      // R3 = "ReplicatedStorage"
+            enc_abc(21, 1, 3, 2), // R1 = game:GetService("ReplicatedStorage")
+            enc_abc(15, 2, 1, 0), // GETTABLEKS R2, R1, "NetFunc"
+            3,                    // aux
+            enc_ad(19, 3, 0),     // NEWCLOSURE R3, child_protos[0] (= proto#1)
+            enc_abc(70, 1, 2, 0), // CAPTURE REF R2 -> child upval[0]
+            enc_abc(16, 3, 2, 0), // SETTABLEKS R3, R2, "OnClientInvoke"
+            4,                    // aux
+            enc_abc(22, 0, 1, 0), // RETURN
+        ];
+        // Child proto#1 loads upval[0] (remote) and calls :InvokeServer("Ping")
+        let child_constants = vec![
+            LuauConst::String("InvokeServer".to_owned()), // 0
+            LuauConst::String("Ping".to_owned()),         // 1
+        ];
+        let child_insns = vec![
+            enc_abc(9, 0, 0, 0),  // GETUPVAL R0, upval[0]
+            enc_abc(20, 1, 0, 0), // NAMECALL R1, R0, "InvokeServer"
+            0,                    // aux
+            enc_ad(5, 3, 1),      // R3 = "Ping"
+            enc_abc(21, 1, 3, 1), // CALL
+            enc_abc(22, 0, 1, 0), // RETURN
+        ];
+        let chunk = LuauChunk {
+            version: 14,
+            types_version: 3,
+            strings: vec![
+                "ReplicatedStorage".to_owned(),
+                "OnClientInvoke".to_owned(),
+                "InvokeServer".to_owned(),
+            ],
+            protos: vec![
+                LuauProto {
+                    index: 0,
+                    max_stack: 8,
+                    num_params: 0,
+                    nups: 0,
+                    is_vararg: 0,
+                    flags: 0,
+                    line_defined: 1,
+                    debug_name: Some("main".to_owned()),
+                    instructions: parent_insns,
+                    constants: parent_constants,
+                    child_protos: vec![1],
+                    local_names: vec![],
+                    upvalue_names: vec![],
+                },
+                LuauProto {
+                    index: 1,
+                    max_stack: 8,
+                    num_params: 0,
+                    nups: 1,
+                    is_vararg: 0,
+                    flags: 0,
+                    line_defined: 10,
+                    debug_name: Some("callback".to_owned()),
+                    instructions: child_insns,
+                    constants: child_constants,
+                    child_protos: vec![],
+                    local_names: vec![],
+                    upvalue_names: vec![],
+                },
+            ],
+            main_proto: 0,
+        };
+        let report = analyze_chunk(&chunk, BytecodeContainer::Raw, 1);
+        assert!(
+            report.reconstructed_links.iter().any(|s| s
+                == "game:GetService(\"ReplicatedStorage\")[\"NetFunc\"].OnClientInvoke = function() end"),
+            "missing OnClientInvoke callback: {:?}",
+            report.reconstructed_links
+        );
+        assert!(
+            report.reconstructed_links.iter().any(|s| s
+                == "game:GetService(\"ReplicatedStorage\")[\"NetFunc\"]:InvokeServer(\"Ping\")"),
+            "missing upvalue-captured InvokeServer call: {:?}",
+            report.reconstructed_links
+        );
+        let text = format_report_text(&report);
+        assert!(text.contains("Reconstructed Static Links"));
+        assert!(text.contains("proto#1 'callback'"));
     }
 }

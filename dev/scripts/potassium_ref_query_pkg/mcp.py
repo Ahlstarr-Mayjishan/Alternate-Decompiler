@@ -134,6 +134,50 @@ MCP_TOOLS = [
             "required": ["script"],
         },
     },
+    {
+        "name": "get_state_bus",
+        "description": "Query the reactive State Bus XREF matrix linking Writers (SetAttribute/AddTag) -> Readers (GetAttribute/HasTag) and Listeners (GetAttributeChangedSignal/GetInstanceAddedSignal) across scripts.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Optional attribute/tag key or script path substring filter.", "default": ""},
+                "limit": {"type": "integer", "description": "Max entries per category (default 30, max 80).", "default": 30},
+            },
+        },
+    },
+    {
+        "name": "get_classes",
+        "description": "Query the OOP Metatable Class Catalog (constructors, methods, fields, inheritance, and instantiating scripts) recovered from .__index / setmetatable patterns.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Optional class name, __type, method, field, or script substring filter.", "default": ""},
+                "limit": {"type": "integer", "description": "Max classes to return (default 30, max 80).", "default": 30},
+            },
+        },
+    },
+    {
+        "name": "get_script_dossier",
+        "description": "Return a one-shot complete dossier for any script: context (client/server/shared), decompiler provenance & readability score, dependencies, remotes sent/listened, attributes/tags touched, OOP classes, and function outline.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "script": {"type": "string", "description": "Script name or logicalPath substring."},
+            },
+            "required": ["script"],
+        },
+    },
+    {
+        "name": "get_decompile_health",
+        "description": "Audit decompilation coverage, provenance breakdown (native/Tovek/Pass-4/missing), anonymous variable density, and critical high-centrality scripts with low readability or fallback disassembly.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Optional path or provenance filter.", "default": ""},
+                "limit": {"type": "integer", "description": "Max items per list (default 30, max 80).", "default": 30},
+            },
+        },
+    },
 ]
 
 
@@ -160,6 +204,14 @@ def _dispatch_tool(index: GameRefIndex, name: str, args: dict) -> dict:
         return index.find_remote_callers_deep(str(args.get("query", "")), int(args.get("depth", 3)))
     if name == "inspect_data_table":
         return index.inspect_data_table(str(args.get("script", "")), str(args.get("key_filter", "")), int(args.get("limit", 30)))
+    if name == "get_state_bus":
+        return index.get_state_bus(str(args.get("query", "")), int(args.get("limit", 30)))
+    if name == "get_classes":
+        return index.get_classes(str(args.get("query", "")), int(args.get("limit", 30)))
+    if name == "get_script_dossier":
+        return index.get_script_dossier(str(args.get("script", "")))
+    if name == "get_decompile_health":
+        return index.get_decompile_health(str(args.get("query", "")), int(args.get("limit", 30)))
     raise QueryError(f"Unknown tool: {name}")
 
 
@@ -204,7 +256,7 @@ def serve_mcp(workspace: str | Path) -> int:
     index = GameRefIndex(workspace)
     stdin = sys.stdin.buffer
     stdout = sys.stdout.buffer
-    doc_names = ("GAME-BRAIN.md", "FLOWS.md", "PROTOCOL.md", "MECHANICS.md", "REMOTES.md", "INDEX.md", "AGENT-QUICKSTART.md")
+    doc_names = ("GAME-BRAIN.md", "FLOWS.md", "PROTOCOL.md", "STATE-BUS.md", "CLASSES.md", "MECHANICS.md", "REMOTES.md", "INDEX.md", "AGENT-QUICKSTART.md")
 
     while True:
         try:

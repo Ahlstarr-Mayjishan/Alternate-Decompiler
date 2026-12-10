@@ -1,7 +1,7 @@
 //! Luau opcode table, automatic decode-key detection (203 vs 1), and Pass 4 symbolic call recovery.
 
 use super::parser::{LuauChunk, LuauConst};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 
 pub(crate) const OPCODE_NAMES: &[&str] = &[
@@ -205,17 +205,41 @@ enum SymVal {
     EventSignal { receiver: String, event: String },
 }
 
-/// Lightweight per-proto symbolic register pass that reconstructs static `require(...)`,
-/// `GetService`/`WaitForChild`/`FindFirstChild`, and Remote/Bindable send/listen calls
-/// directly from Luau bytecode instructions when all external decompilers refuse a script.
+/// Cross-proto symbolic register & upvalue pass that reconstructs static `require(...)`,
+/// `GetService`/`WaitForChild`/`FindFirstChild`, Remote/Bindable sends & callbacks
+/// (including `.OnClientInvoke`/`.OnServerInvoke` assignments and captured upvalues inside
+/// `:Connect(function() ... end)` closures), and Attribute/Tag State Bus operations directly
+/// from Luau bytecode instructions when external decompilers refuse a script.
 pub fn reconstruct_static_links(chunk: &LuauChunk, decode_key: u16) -> Vec<String> {
     let mut statements = BTreeSet::new();
-    for proto in &chunk.protos {
+    let mut inherited_upvals: BTreeMap<usize, Vec<SymVal>> = BTreeMap::new();
+    let mut queue = VecDeque::new();
+    let mut visited = vec![false; chunk.protos.len()];
+
+    if (chunk.main_proto as usize) < chunk.protos.len() {
+        queue.push_back(chunk.main_proto as usize);
+    }
+    for idx in 0..chunk.protos.len() {
+        if idx != chunk.main_proto as usize {
+            queue.push_back(idx);
+        }
+    }
+
+    while let Some(proto_idx) = queue.pop_front() {
+        if proto_idx >= chunk.protos.len() || visited[proto_idx] {
+            continue;
+        }
+        visited[proto_idx] = true;
+        let proto = &chunk.protos[proto_idx];
         let slots = (proto.max_stack as usize).clamp(32, 256);
         let mut regs = vec![SymVal::Unknown; slots];
+        let upvals = inherited_upvals
+            .get(&proto_idx)
+            .cloned()
+            .unwrap_or_default();
         let code = &proto.instructions;
         let mut pc = 0usize;
-        while pc < code.len() && statements.len() < 128 {
+        while pc < code.len() && statements.len() < 160 {
             let word = code[pc];
             let op = decode_opcode(word, decode_key);
             let a = ((word >> 8) & 0xff) as usize;
@@ -268,6 +292,12 @@ pub fn reconstruct_static_links(chunk: &LuauChunk, decode_key: u16) -> Vec<Strin
                         };
                     }
                 }
+                9 => {
+                    // GETUPVAL A, B
+                    if a < regs.len() {
+                        regs[a] = upvals.get(b).cloned().unwrap_or(SymVal::Unknown);
+                    }
+                }
                 12 => {
                     // GETIMPORT
                     if a < regs.len() {
@@ -316,6 +346,74 @@ pub fn reconstruct_static_links(chunk: &LuauChunk, decode_key: u16) -> Vec<Strin
                         };
                         regs[a] = next;
                     }
+                }
+                16 => {
+                    // SETTABLEKS A, B, aux: R[B][K[aux]] = R[A]
+                    if b < regs.len() && has_aux {
+                        let key = match proto.constants.get(aux as usize) {
+                            Some(LuauConst::String(s)) => Some(s.as_str()),
+                            _ => None,
+                        };
+                        if let (SymVal::Path(p), Some(k)) = (&regs[b], key)
+                            && matches!(k, "OnClientInvoke" | "OnServerInvoke" | "OnInvoke")
+                        {
+                            statements.insert(format!("{p}.{k} = function() end"));
+                        }
+                    }
+                }
+                19 | 64 => {
+                    // NEWCLOSURE (19: D = child_protos idx) / DUPCLOSURE (64: D = constants Closure idx)
+                    let target_proto = if op == 19 {
+                        proto.child_protos.get(d as usize).map(|&id| id as usize)
+                    } else {
+                        match proto.constants.get(d as usize) {
+                            Some(LuauConst::Closure(id)) => Some(*id as usize),
+                            _ => None,
+                        }
+                    };
+                    if a < regs.len() {
+                        regs[a] = SymVal::Unknown;
+                    }
+                    // Consume immediately following CAPTURE (70) instructions and propagate
+                    // symbolic values into the child closure's upvalue table.
+                    let mut cap_pc = pc + 1;
+                    let mut captured = Vec::new();
+                    while cap_pc < code.len() {
+                        let cword = code[cap_pc];
+                        if decode_opcode(cword, decode_key) != 70 {
+                            break;
+                        }
+                        let cap_type = ((cword >> 8) & 0xff) as usize;
+                        let cap_src = ((cword >> 16) & 0xff) as usize;
+                        let val = match cap_type {
+                            0 | 1 => regs.get(cap_src).cloned().unwrap_or(SymVal::Unknown),
+                            2 => upvals.get(cap_src).cloned().unwrap_or(SymVal::Unknown),
+                            _ => SymVal::Unknown,
+                        };
+                        captured.push(val);
+                        cap_pc += 1;
+                    }
+                    if let Some(child_idx) = target_proto
+                        && child_idx < chunk.protos.len()
+                        && !captured.is_empty()
+                    {
+                        let entry = inherited_upvals
+                            .entry(child_idx)
+                            .or_insert_with(|| vec![SymVal::Unknown; captured.len()]);
+                        if entry.len() < captured.len() {
+                            entry.resize(captured.len(), SymVal::Unknown);
+                        }
+                        for (slot, val) in captured.into_iter().enumerate() {
+                            if !matches!(val, SymVal::Unknown) {
+                                entry[slot] = val;
+                            }
+                        }
+                        if !visited[child_idx] {
+                            queue.push_front(child_idx);
+                        }
+                    }
+                    pc = cap_pc;
+                    continue;
                 }
                 20 => {
                     // NAMECALL A, B, aux: R[A+1] = R[B], R[A] = method
@@ -375,7 +473,10 @@ pub fn reconstruct_static_links(chunk: &LuauChunk, decode_key: u16) -> Vec<Strin
                                         ));
                                     }
                                 }
-                                "WaitForChild" | "FindFirstChild" => {
+                                "WaitForChild"
+                                | "FindFirstChild"
+                                | "FindFirstChildOfClass"
+                                | "FindFirstChildWhichIsA" => {
                                     if let SymVal::Str(ch) = arg2
                                         && receiver.len() <= 240
                                     {
@@ -394,6 +495,25 @@ pub fn reconstruct_static_links(chunk: &LuauChunk, decode_key: u16) -> Vec<Strin
                                         _ => String::new(),
                                     };
                                     statements.insert(format!("{receiver}:{method}({lit})"));
+                                }
+                                "SetAttribute"
+                                | "GetAttribute"
+                                | "GetAttributeChangedSignal"
+                                | "AddTag"
+                                | "RemoveTag"
+                                | "HasTag"
+                                | "GetTagged"
+                                | "GetInstanceAddedSignal"
+                                | "GetInstanceRemovedSignal" => {
+                                    if let SymVal::Str(key) = arg2
+                                        && !key.is_empty()
+                                        && key.len() <= 64
+                                    {
+                                        statements.insert(format!(
+                                            "local _ = {receiver}:{method}({})",
+                                            luau_quote(&key)
+                                        ));
+                                    }
                                 }
                                 "Connect" | "Once" | "Wait"
                                     if receiver.ends_with(".OnClientEvent")
@@ -416,8 +536,10 @@ pub fn reconstruct_static_links(chunk: &LuauChunk, decode_key: u16) -> Vec<Strin
                 }
                 _ => {
                     // Conservative invalidation for writes to register A on other opcodes.
-                    if !matches!(op, 0 | 1 | 8 | 10 | 11 | 14 | 16 | 18 | 22..=32 | 55 | 65 | 67 | 69 | 70 | 77..=80)
-                        && a < regs.len()
+                    if !matches!(
+                        op,
+                        0 | 1 | 8 | 10 | 11 | 14 | 16 | 18 | 22..=32 | 55 | 65 | 67 | 69 | 70 | 77..=80
+                    ) && a < regs.len()
                     {
                         regs[a] = SymVal::Unknown;
                     }

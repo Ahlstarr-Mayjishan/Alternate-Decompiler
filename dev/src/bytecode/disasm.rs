@@ -1,5 +1,6 @@
 //! Pass 4 Bytecode Intelligence & Disassembler Luau renderer.
 
+use super::cfg::{build_proto_cfg, format_cfg_comments};
 use super::container::BytecodeContainer;
 use super::opcodes::{
     OPCODE_NAMES, decode_opcode, op_has_aux, reconstruct_static_links, sanitize_comment_line,
@@ -287,6 +288,26 @@ pub fn render_disasm_fallback(
             pc += if has_aux { 2 } else { 1 };
             emitted += 1;
         }
+    }
+
+    // Lifted CFG & MLIL blocks for main + key protos (Binary Ninja / Ghidra-inspired).
+    let _ = writeln!(out, "--");
+    let _ = writeln!(out, "-- Lifted Control-Flow Graph (MLIL Basic Blocks):");
+    let mut cfg_targets: Vec<usize> = Vec::new();
+    if (chunk.main_proto as usize) < chunk.protos.len() {
+        cfg_targets.push(chunk.main_proto as usize);
+    }
+    for proto in &chunk.protos {
+        if cfg_targets.len() >= 6 {
+            break;
+        }
+        if !cfg_targets.contains(&proto.index) && proto.instructions.len() >= 4 {
+            cfg_targets.push(proto.index);
+        }
+    }
+    for idx in cfg_targets {
+        let cfg = build_proto_cfg(&chunk.protos[idx], decode_key, 24);
+        out.push_str(&format_cfg_comments(&cfg, 16));
     }
 
     let reconstructed = reconstruct_static_links(chunk, decode_key);

@@ -8,12 +8,20 @@
 ```text
 dev/
 ├── src/
-│   ├── bytecode/                 # Luau container + bytecode intelligence
+│   ├── bytecode/                 # Luau container + bytecode intelligence + CFG/MLIL
 │   │   ├── container.rs          # XXH32, RSB1 (plain/scrambled) & Zstd unpacking
 │   │   ├── parser.rs             # Luau v3-v14 binary chunk & proto parser
-│   │   ├── opcodes.rs            # Opcode table, decode-key detection, symbolic call recovery
-│   │   ├── disasm.rs             # Pass 4 Luau disassembly & `if false` link stubs
+│   │   ├── opcodes.rs            # Opcode table, decode-key, cross-proto upvalue symbolic recovery
+│   │   ├── cfg.rs                # Binary Ninja/Ghidra-style Basic-Block CFG & MLIL lifter
+│   │   ├── analysis.rs           # Structured BytecodeReport & obfuscation diagnostics
+│   │   ├── disasm.rs             # Pass 4 Luau disassembly, CFG MLIL & `if false` link stubs
 │   │   └── mod.rs                # Public facade & unit tests
+│   ├── decompile_polish/         # Scope-safe offline decompiler post-processor (--polish)
+│   │   ├── lexer.rs              # Lossless Luau token scanner
+│   │   ├── renamer.rs            # Collision-proof, shadow-proof semantic local renamer
+│   │   ├── types.rs              # Hex-Rays-style backward usage parameter type/shape inference
+│   │   ├── cleanup.rs            # Non-destructive string.char annotations & quality metrics
+│   │   └── mod.rs                # Single-file & workspace polisher + unit tests
 │   ├── tovek/                    # Offline decompiler orchestration
 │   │   ├── config.rs             # TovekConfig, discovery, cache keys, fallback entries
 │   │   ├── updater.rs            # GitHub release check + SHA-256 verified auto-update
@@ -21,7 +29,7 @@ dev/
 │   │   ├── fallback.rs           # Pass 3 external decompilers & Pass 4 bytecode recovery
 │   │   └── mod.rs                # Unified decompile entrypoint & cache hydration
 │   └── bin/
-│       ├── potassium_rojo_tui.rs # CLI (--mcp, --query, --reindex, --update-tovek) + TUI main
+│       ├── potassium_rojo_tui.rs # CLI (--mcp, --query, --reindex, --polish, --inspect-bytecode) + TUI
 │       └── tui/                  # Modular TUI (layout.rs, state.rs, reference.rs, view.rs, ...)
 └── scripts/
     ├── potassium_ref.py          # Thin entrypoint (embedded into single-binary TUI)
@@ -29,14 +37,15 @@ dev/
     │   ├── model.py              # Dataclasses, normalization, clone dedup, package filter
     │   ├── luau_parser.py        # Stripper, balanced args, require/call/mechanic extractors
     │   ├── resolver.py           # Cross-module constant/table-field export & path resolution
-    │   ├── analyzer.py           # File/workspace analysis, spy-log merge, gameContext ingest
+    │   ├── analyzer.py           # File analysis, barrel re-exports, spy-log merge, gameContext
+    │   ├── semantics.py          # State Bus XREFs, OOP Class Catalog, Asset XREFs, Decompile Health
     │   ├── graph.py              # Call graph, PageRank hubs, execution flows, diffs
-    │   ├── render.py             # GAME-BRAIN, FLOWS, PROTOCOL, MECHANICS, AGENT-QUICKSTART
+    │   ├── render.py             # GAME-BRAIN, FLOWS, PROTOCOL, STATE-BUS, CLASSES, MECHANICS
     │   └── storage.py            # Atomic JSON/Markdown writers, watch mode, CLI orchestration
     ├── potassium_ref_query.py    # Thin entrypoint for --query and --mcp
-    └── potassium_ref_query_pkg/  # 11-tool AI query engine + stdio MCP server
-        ├── index.py              # WorkspaceIndex + clusters / deep callers / data table inspector
-        ├── mcp.py                # JSON-RPC 2.0 stdio MCP server (11 tools)
+    └── potassium_ref_query_pkg/  # 15-tool AI query engine + stdio MCP server
+        ├── index.py              # WorkspaceIndex (clusters, callers, table, statebus, classes, dossier, health)
+        ├── mcp.py                # JSON-RPC 2.0 stdio MCP server (15 tools + 9 resources)
         └── cli.py                # CLI dispatch (`--query <ws> <subcommand>`)
 ```
 

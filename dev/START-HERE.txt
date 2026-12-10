@@ -24,9 +24,12 @@ OFFLINE TOVEK DECOMPILER, CACHE, FALLBACK CHAIN & AUTO-UPDATE
   (`%LOCALAPPDATA%\PotassiumRojoTUI\tovek-cache`) keyed by Tovek binary + flags + bytecode hash.
 - Automatically unpacks `RSB1` (plain & XXH32-scrambled) / `Zstd` bytecode containers, auto-detects
   decode key (`203` vs `1`) with opposite-key retry, runs Pass 2/2b dispatcher retries, optional
-  Pass 3 `fallbackDecompilers`, and Pass 4 pure-Rust bytecode disassembly + symbolic register
-  call reconstruction (`if false then ... end` require/remote stubs so `_ref/` still links failed
-  scripts).
+  Pass 3 `fallbackDecompilers`, and Pass 4 pure-Rust bytecode disassembly + Binary Ninja/Ghidra-style
+  Basic-Block CFG/MLIL lifting + cross-proto upvalue symbolic call reconstruction (`if false then ... end`
+  require/remote/state-bus stubs so `_ref/` still links failed scripts).
+- Inspect any raw/RSB1/Zstd bytecode file directly with `potassium-rojo-tui.exe --inspect-bytecode <file> [--cfg] [--json]`.
+- Clean & audit anonymous decompiler locals (`v#`/`u#`) + `string.char(...)` literals safely offline via
+  `potassium-rojo-tui.exe --polish <file-or-workspace> [--in-place | --out <dir>] [--json]`.
 - Configure optional paths or fallback decompilers (e.g. LunaUX, PumbaaDev) in
   `potassium-rojo-tui.json` (see `potassium-rojo-tui.example.json`) or via `POTASSIUM_TOVEK`.
 - Toggle Tovek on/off in TUI with `T` (or `--no-tovek` in CLI).
@@ -45,15 +48,19 @@ payload schemas, handler signatures, and game mechanics into `_ref/`:
   argument shapes, handler parameter names, plus optional `[observed-runtime]` spy samples via
   `potassium-rojo-tui.exe --reindex <workspace> --spy-log <spy.jsonl>` +
   `scripts/Potassium Remote Spy.luau`).
+- `_ref/STATE-BUS.md` & `_ref/CLASSES.md`: Reactive Attribute & CollectionService Tag
+  Writer -> Reader/Listener XREFs (IDA/dnSpy-style) and OOP Metatable Class Catalog
+  (Il2CppDumper-style constructors, methods, fields, inheritance, and callers).
 - `_ref/MECHANICS.md`: Game mechanics surface index (CollectionService tags, runtime attributes,
   controls/keybinds, RunService loops, Marketplace IDs, core services, config modules, and live
   world intelligence snapshot).
 - `_ref/AGENT-QUICKSTART.md`: Ready-to-copy MCP JSON config and CLI query cheat sheet:
   - `potassium-rojo-tui.exe --mcp <converted-workspace>` (zero-dependency stdio MCP server exposing
-    11 tools: `get_game_brain`, `get_remote_protocol`, `trace_dependencies`, `get_mechanics`,
-    `get_execution_flows`, `find_symbol`, `search_scripts`, `read_script_lines`,
-    `get_feature_clusters`, `find_remote_callers_deep`, `inspect_data_table`)
-  - `potassium-rojo-tui.exe --query <converted-workspace> <overview|remote|trace|symbol|mechanic|flows|search|slice|clusters|callers|table>`
+    15 tools: `get_game_brain`, `get_feature_clusters`, `get_remote_protocol`, `find_remote_callers_deep`,
+    `trace_dependencies`, `get_mechanics`, `get_execution_flows`, `get_state_bus`, `get_classes`,
+    `get_script_dossier`, `get_decompile_health`, `find_symbol`, `inspect_data_table`,
+    `search_scripts`, `read_script_lines`)
+  - `potassium-rojo-tui.exe --query <converted-workspace> <overview|clusters|remote|callers|trace|symbol|table|mechanic|flows|statebus|classes|dossier|health|search|slice>`
   - `potassium-rojo-tui.exe --reindex <converted-workspace> [--spy-log <spy.jsonl>] [--previous <old-ws>]`
 - `_ref/INDEX.md`, `_ref/REMOTES.md`, `_ref/CHANGES.md`, `_ref/UNRESOLVED.md`, `_ref/graph.json`.
 Press `I` for full details, `L` for logs, `Esc` to cancel safely.

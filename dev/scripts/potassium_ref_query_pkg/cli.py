@@ -11,6 +11,7 @@ def run_cli_query(workspace: str | Path, subargs: list[str]) -> int:
         print(
             "Commands: overview | clusters [limit] | remote [filter] | callers <remote> [depth] | "
             "trace <script> [depth] | symbol <name> | mechanic [category] [filter] | flows [filter] | "
+            "statebus [filter] [limit] | classes [filter] [limit] | dossier <script> | health [filter] | "
             "table <module> [key-filter] [limit] | search <regex> [limit] | slice <script> [start] [end]"
         )
         return 0
@@ -41,6 +42,16 @@ def run_cli_query(workspace: str | Path, subargs: list[str]) -> int:
         out = index.get_mechanics(cat, flt)
     elif cmd in {"flow", "flows"}:
         out = index.get_execution_flows(rest[0] if rest else "", int(rest[1]) if len(rest) > 1 else 25)
+    elif cmd in {"statebus", "bus", "state"}:
+        out = index.get_state_bus(rest[0] if rest else "", int(rest[1]) if len(rest) > 1 else 30)
+    elif cmd in {"class", "classes", "oop"}:
+        out = index.get_classes(rest[0] if rest else "", int(rest[1]) if len(rest) > 1 else 30)
+    elif cmd in {"dossier", "info", "script"}:
+        if not rest:
+            raise QueryError("dossier requires a script name or path substring")
+        out = index.get_script_dossier(rest[0])
+    elif cmd in {"health", "audit", "quality"}:
+        out = index.get_decompile_health(rest[0] if rest else "", int(rest[1]) if len(rest) > 1 else 30)
     elif cmd in {"table", "data", "db"}:
         if not rest:
             raise QueryError("table requires a ModuleScript name or path substring")

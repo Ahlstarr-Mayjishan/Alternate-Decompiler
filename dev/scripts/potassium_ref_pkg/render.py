@@ -399,14 +399,24 @@ def render(directory, export, graph, hashes):
             f"- **Offline decompiler**: {md(str(tovek_meta.get('toolVersion') or tovek_meta.get('mode') or 'Tovek'))} "
             f"recovered {t_rec}/{tovek_meta.get('uniqueBytecodes', 0)} unique bytecodes (failed {tovek_meta.get('failed', 0)}{extra_t_s}).\n"
         )
+    health = graph.get("decompileHealth") or {}
+    if health:
+        prov_s = ", ".join(f"{k}={v}" for k, v in (health.get("provenanceCounts") or {}).items())
+        brain += (
+            f"- **Decompile health**: avg readability **{health.get('averageReadability', 0)}/100** "
+            f"({health.get('totalAnonLocals', 0)} anonymous locals, {health.get('missingOrFallbackCount', 0)} missing/Pass-4 fallback"
+            + (f"; {md(prov_s)}" if prov_s else "")
+            + ").\n"
+        )
     brain += (
         "\n## Start Here (Recommended Agent Reading Order)\n\n"
         "1. [GAME-BRAIN.md](GAME-BRAIN.md) — Core hub modules, subsystem map, top remotes, and data tables (this file).\n"
         "2. [FLOWS.md](FLOWS.md) — End-to-end Input/UI/Loop -> Remote chains, cross-module call graph hotspots, and combat/physics signals.\n"
         "3. [PROTOCOL.md](PROTOCOL.md) — Client/server remote contracts, literal command strings, payload shapes, and handler signatures.\n"
-        "4. [MECHANICS.md](MECHANICS.md) — CollectionService tags, runtime attributes, controls/keybinds, RunService loops, and config tables.\n"
-        "5. [AGENT-QUICKSTART.md](AGENT-QUICKSTART.md) — Instant CLI `--query` & MCP server (`--mcp`) setup for AI coding agents.\n"
-        "6. [REMOTES.md](REMOTES.md) · [INDEX.md](INDEX.md) · [CHANGES.md](CHANGES.md) · [UNRESOLVED.md](UNRESOLVED.md).\n\n"
+        "4. [STATE-BUS.md](STATE-BUS.md) · [CLASSES.md](CLASSES.md) — Reactive Attribute/Tag Writer->Reader XREFs & OOP metatable class catalog.\n"
+        "5. [MECHANICS.md](MECHANICS.md) — CollectionService tags, runtime attributes, controls/keybinds, RunService loops, and config tables.\n"
+        "6. [AGENT-QUICKSTART.md](AGENT-QUICKSTART.md) — 15-tool MCP server (`--mcp`) & sub-second CLI (`--query`, `--polish`, `--inspect-bytecode`).\n"
+        "7. [REMOTES.md](REMOTES.md) · [INDEX.md](INDEX.md) · [CHANGES.md](CHANGES.md) · [UNRESOLVED.md](UNRESOLVED.md).\n\n"
     )
     brain_lines = []
     # Subsystem Mermaid Flowchart (top 14 deduplicated edges by traffic)
@@ -602,15 +612,84 @@ def render(directory, export, graph, hashes):
             flows_preview.append(f"- `{md(sig)}` — {len(uses)} reference(s)")
     write_file(directory, "FLOWS.md", bounded_preview(flows_doc, flows_preview))
 
+    # --- AI-Agent Suite: STATE-BUS.md (Writer -> Reader/Listener XREFs for Attributes & Tags) ---
+    sbus = graph.get("stateBus") or {"attributes": [], "tags": []}
+    attr_bus = sbus.get("attributes") or []
+    tag_bus = sbus.get("tags") or []
+    cross_attrs = sum(1 for a in attr_bus if a.get("crossScriptBus"))
+    cross_tags = sum(1 for t in tag_bus if t.get("crossScriptBus"))
+    bus_doc = (
+        "# Reactive State Bus XREFs (Attributes & CollectionService Tags)\n\n"
+        f"**{len(attr_bus)}** attributes (**{cross_attrs}** cross-script buses with writers + readers/listeners) · "
+        f"**{len(tag_bus)}** CollectionService tags (**{cross_tags}** cross-script buses).\n\n"
+        "[Game Brain](GAME-BRAIN.md) · [Classes](CLASSES.md) · [Protocol](PROTOCOL.md) · [Mechanics](MECHANICS.md).\n\n"
+    )
+    bus_preview = []
+    if attr_bus:
+        bus_preview.append("## Attribute State Bus (Writers -> Readers / Listeners)\n")
+        for item in attr_bus[:22]:
+            badge = " `[BUS]`" if item.get("crossScriptBus") else ""
+            w_s = ", ".join(shorten(x["logicalPath"].split("/")[-1], 24) + f":{x['line']}" for x in item["writers"][:3]) or "none"
+            r_s = ", ".join(shorten(x["logicalPath"].split("/")[-1], 24) + f":{x['line']}" for x in (item["listeners"] + item["readers"])[:3]) or "none"
+            bus_preview.append(
+                f"- `{md(_clean_inline(item['key'], 42))}`{badge} ({item['writerCount']}W / {item['readerCount']}R / {item['listenerCount']}L) "
+                f"— writes: `{md(w_s)}` -> reads/listens: `{md(r_s)}`"
+            )
+        bus_preview.append("")
+    if tag_bus:
+        bus_preview.append("## CollectionService Tag Bus (Add/Remove -> HasTag / AddedSignal)\n")
+        for item in tag_bus[:18]:
+            badge = " `[BUS]`" if item.get("crossScriptBus") else ""
+            w_s = ", ".join(shorten(x["logicalPath"].split("/")[-1], 24) + f":{x['line']}" for x in item["writers"][:3]) or "none"
+            r_s = ", ".join(shorten(x["logicalPath"].split("/")[-1], 24) + f":{x['line']}" for x in (item["listeners"] + item["readers"])[:3]) or "none"
+            bus_preview.append(
+                f"- `{md(_clean_inline(item['key'], 42))}`{badge} ({item['writerCount']}W / {item['readerCount']}R / {item['listenerCount']}L) "
+                f"— writes: `{md(w_s)}` -> reads/listens: `{md(r_s)}`"
+            )
+    if not bus_preview:
+        bus_preview.append("- No Attribute or CollectionService Tag state buses detected.")
+    write_file(directory, "STATE-BUS.md", bounded_preview(bus_doc, bus_preview))
+
+    # --- AI-Agent Suite: CLASSES.md (Il2CppDumper-style OOP Metatable Catalog) ---
+    all_classes = graph.get("classes") or []
+    gameplay_classes = [c for c in all_classes if not c.get("isLibrary")]
+    lib_classes = [c for c in all_classes if c.get("isLibrary")]
+    cls_doc = (
+        "# OOP Class & Metatable Catalog\n\n"
+        f"**{len(gameplay_classes)}** gameplay classes (plus {len(lib_classes)} library classes) recovered from `.__index` / `setmetatable` patterns.\n\n"
+        "[Game Brain](GAME-BRAIN.md) · [State Bus](STATE-BUS.md) · [Flows](FLOWS.md) · [Protocol](PROTOCOL.md).\n\n"
+    )
+    cls_preview = []
+    shown_cls = gameplay_classes[:28] if gameplay_classes else all_classes[:28]
+    for c in shown_cls:
+        ctor_s = ", ".join(f"{m['name']}({m['params'][:32]})" for m in c.get("constructors", [])[:2])
+        meth_s = ", ".join(m["name"] for m in c.get("methods", [])[:6])
+        more_m = f" +{len(c.get('methods', [])) - 6}" if len(c.get("methods", [])) > 6 else ""
+        fld_s = ", ".join(c.get("fields", [])[:5])
+        inh_s = f" extends `{md(c['inherits'])}`" if c.get("inherits") else ""
+        parts = [f"- **{md(_clean_inline(c['name'], 36))}**{inh_s} in [{md(shorten(c['logicalPath'], 64))}]({quote(c['readableFile'])}) (used by {c.get('requiredByCount', 0)})"]
+        if ctor_s:
+            parts.append(f"ctor: `{md(_clean_inline(ctor_s, 60))}`")
+        if meth_s:
+            parts.append(f"methods: `{md(_clean_inline(meth_s, 80))}{more_m}`")
+        if fld_s:
+            parts.append(f"fields: `{md(_clean_inline(fld_s, 60))}`")
+        cls_preview.append(" — ".join(parts))
+    if not cls_preview:
+        cls_preview.append("- No `.__index` OOP metatable classes detected in this export.")
+    write_file(directory, "CLASSES.md", bounded_preview(cls_doc, cls_preview))
+
     # --- AI-Agent Suite: AGENT-QUICKSTART.md ---
     quickstart = (
-        "# AI Agent Quickstart (MCP & CLI Query)\n\n"
+        "# AI Agent Quickstart (15-Tool MCP, CLI Query & Bytecode Intel)\n\n"
         "This workspace includes an indexed static knowledge graph (`graph.json`) and line-mapped readable scripts (`readable/`).\n\n"
         "## 1. Fast Reading Order (Zero Tooling Needed)\n\n"
-        "- [GAME-BRAIN.md](GAME-BRAIN.md) — Architecture map, PageRank core hub modules, top remotes, data tables.\n"
+        "- [GAME-BRAIN.md](GAME-BRAIN.md) — Architecture map, PageRank core hub modules, decompile health, top remotes, data tables.\n"
         "- [FLOWS.md](FLOWS.md) — Input/UI/Loop -> Remote chains and cross-module call graph hotspots.\n"
         "- [PROTOCOL.md](PROTOCOL.md) — Remote payload shapes, literal command strings, and handler parameter names.\n"
-        "- [MECHANICS.md](MECHANICS.md) — CollectionService tags, attributes, keybinds, RunService loops, services.\n\n"
+        "- [STATE-BUS.md](STATE-BUS.md) — Reactive Attribute & CollectionService Tag Writer -> Reader/Listener XREFs.\n"
+        "- [CLASSES.md](CLASSES.md) — OOP metatable classes, constructors, methods, fields, and instantiators.\n"
+        "- [MECHANICS.md](MECHANICS.md) — Tags, attributes, keybinds, RunService loops, services, live world snapshot.\n\n"
         "## 2. Native MCP Server (Claude Code / Cursor / Antigravity / Windsurf)\n\n"
         "Add a stdio MCP server pointing `potassium-rojo-tui.exe` at this converted workspace folder:\n\n"
         "```json\n"
@@ -623,21 +702,21 @@ def render(directory, export, graph, hashes):
         "  }\n"
         "}\n"
         "```\n\n"
-        "Exposed MCP tools (11): `get_game_brain`, `get_feature_clusters`, `get_remote_protocol`, `find_remote_callers_deep`, "
-        "`trace_dependencies`, `get_mechanics`, `get_execution_flows`, `find_symbol`, `inspect_data_table`, `search_scripts`, `read_script_lines`.\n\n"
-        "## 3. Instant CLI Queries (Sub-Second, No Full-Repo Grep)\n\n"
+        "Exposed MCP tools (15): `get_game_brain`, `get_feature_clusters`, `get_remote_protocol`, `find_remote_callers_deep`, "
+        "`trace_dependencies`, `get_mechanics`, `get_execution_flows`, `get_state_bus`, `get_classes`, `get_script_dossier`, "
+        "`get_decompile_health`, `find_symbol`, `inspect_data_table`, `search_scripts`, `read_script_lines`.\n\n"
+        "## 3. Instant CLI Queries, Polishing & Bytecode CFG Inspection\n\n"
         "```powershell\n"
         "potassium-rojo-tui.exe --query <workspace> overview\n"
+        "potassium-rojo-tui.exe --query <workspace> dossier <script-substring>\n"
+        "potassium-rojo-tui.exe --query <workspace> statebus [attribute-or-tag]\n"
+        "potassium-rojo-tui.exe --query <workspace> classes [class-filter]\n"
+        "potassium-rojo-tui.exe --query <workspace> health\n"
         "potassium-rojo-tui.exe --query <workspace> clusters\n"
-        "potassium-rojo-tui.exe --query <workspace> remote <name-substring>\n"
         "potassium-rojo-tui.exe --query <workspace> callers <remote-substring> 3\n"
-        "potassium-rojo-tui.exe --query <workspace> trace <script-substring> 2\n"
-        "potassium-rojo-tui.exe --query <workspace> symbol <ExportedFunction>\n"
         "potassium-rojo-tui.exe --query <workspace> table <DataModule> <key-filter>\n"
-        "potassium-rojo-tui.exe --query <workspace> flows <filter>\n"
-        "potassium-rojo-tui.exe --query <workspace> mechanic attributes <filter>\n"
-        "potassium-rojo-tui.exe --query <workspace> search \"FireServer\\(\"\n"
-        "potassium-rojo-tui.exe --query <workspace> slice <script-substring> 1 80\n"
+        "potassium-rojo-tui.exe --polish <workspace> [--in-place | --out <clean-dir>]\n"
+        "potassium-rojo-tui.exe --inspect-bytecode <file.bin> [--cfg] [--json]\n"
         "```\n\n"
         "## 4. Re-Indexing & Correlating Runtime Remote Spy Logs\n\n"
         "Run `potassium-rojo-tui.exe --reindex <workspace> --spy-log <remote_spy_log.jsonl>` to refresh `_ref/` "
@@ -671,7 +750,7 @@ def render(directory, export, graph, hashes):
         write_file(directory, node.readable, body)
     write_file(directory, "graph.json", json_bytes(graph))
     write_file(directory, "hashes.json", json_bytes(hashes))
-    for name in ("INDEX.md", "REMOTES.md", "CHANGES.md", "GAME-BRAIN.md", "PROTOCOL.md", "MECHANICS.md", "FLOWS.md", "AGENT-QUICKSTART.md"):
+    for name in ("INDEX.md", "REMOTES.md", "CHANGES.md", "GAME-BRAIN.md", "PROTOCOL.md", "MECHANICS.md", "FLOWS.md", "STATE-BUS.md", "CLASSES.md", "AGENT-QUICKSTART.md"):
         if (directory / name).stat().st_size > PAGE_BYTES:
             raise RefError(f"Summary {name} exceeds the 10000-byte document budget")
     actual = sum(1 for path in (directory / "readable").rglob("*.luau") if path.is_file()) if export.scripts else 0

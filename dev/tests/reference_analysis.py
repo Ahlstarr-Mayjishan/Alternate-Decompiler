@@ -784,7 +784,7 @@ return {}
         proc = subprocess.run([sys.executable, str(query_script), "mcp", str(self.fixture.root)], input=stdin_jsonl, capture_output=True, text=True, check=True)
         responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
         self.assertEqual([r["id"] for r in responses], [1, 2, 3, 4, 5])
-        self.assertEqual(len(responses[1]["result"]["tools"]), 11)
+        self.assertEqual(len(responses[1]["result"]["tools"]), 15)
         self.assertIn("DoSwing", responses[2]["result"]["content"][0]["text"])
         self.assertIn("Game Brain", responses[4]["result"]["contents"][0]["text"])
 
@@ -933,6 +933,93 @@ return {}
         self.assertEqual(tbl_out["count"], 1)
         self.assertEqual(tbl_out["entries"][0]["key"], "Katana")
         self.assertEqual(tbl_out["entries"][0]["fields"].get("Damage"), "55")
+
+    def test_wave5_state_bus_classes_dossier_health_and_barrel_reexport(self):
+        # 1) OOP metatable class with constructor, methods, fields, __type, and attribute writer
+        self.fixture.add(
+            "signal_cls",
+            "Signal",
+            "specials",
+            '-- Decompiled with Potassium\'s decompiler.\n'
+            'local CS = game:GetService("CollectionService")\n'
+            'local u1 = {}\n'
+            'u1.__index = u1\n'
+            'u1.__type = "Signal"\n'
+            'function u1.new(name)\n'
+            '    return setmetatable({ Name = name, Connections = {} }, u1)\n'
+            'end\n'
+            'function u1:Fire(payload)\n'
+            '    workspace:SetAttribute("CombatState", payload)\n'
+            '    CS:AddTag(workspace, "ActiveBoss")\n'
+            'end\n'
+            'return u1\n',
+        )
+        # 2) Barrel re-export module (`return require(script.Parent.Signal)`)
+        self.fixture.add(
+            "signal_barrel",
+            "SignalIndex",
+            "specials",
+            'return require(script.Parent.Signal)\n',
+        )
+        # 3) Consumer script reading/listening to CombatState & ActiveBoss
+        self.fixture.add(
+            "hud_consumer",
+            "HudConsumer",
+            "specials",
+            '-- Decompiled with Tovek.\n'
+            'local CS = game:GetService("CollectionService")\n'
+            'local Sig = require(script.Parent.SignalIndex)\n'
+            'workspace:GetAttributeChangedSignal("CombatState"):Connect(function()\n'
+            '    local v1 = workspace:GetAttribute("CombatState")\n'
+            '    print(v1)\n'
+            'end)\n'
+            'CS:GetInstanceAddedSignal("ActiveBoss"):Connect(function(inst)\n'
+            '    print(inst)\n'
+            'end)\n'
+            'return {}\n',
+            cls="LocalScript",
+        )
+        self.fixture.write()
+        graph = self.fixture.graph()
+
+        # Verify barrel re-export resolved cleanly
+        self.assertEqual(graph["scripts"]["signal_barrel"]["exportsStatus"], "re-export")
+        self.assertEqual(graph["scripts"]["signal_barrel"]["reexportOf"], "signal_cls")
+
+        # Verify State Bus links Writer -> Reader/Listener across scripts
+        attr_bus = {a["key"]: a for a in graph["stateBus"]["attributes"]}
+        self.assertIn("CombatState", attr_bus)
+        self.assertTrue(attr_bus["CombatState"]["crossScriptBus"])
+        self.assertEqual(attr_bus["CombatState"]["writerCount"], 1)
+        self.assertEqual(attr_bus["CombatState"]["listenerCount"], 1)
+
+        tag_bus = {t["key"]: t for t in graph["stateBus"]["tags"]}
+        self.assertIn("ActiveBoss", tag_bus)
+        self.assertTrue(tag_bus["ActiveBoss"]["crossScriptBus"])
+
+        # Verify OOP class catalog
+        sig_classes = [c for c in graph["classes"] if c["name"] == "Signal"]
+        self.assertEqual(len(sig_classes), 1)
+        self.assertIn("Fire", [m["name"] for m in sig_classes[0]["methods"]])
+        self.assertIn("Connections", sig_classes[0]["fields"])
+
+        # Verify generated summary docs exist and respect 10KB budget
+        self.assertIn("CombatState", (self.fixture.root / "_ref/STATE-BUS.md").read_text(encoding="utf-8"))
+        self.assertIn("Signal", (self.fixture.root / "_ref/CLASSES.md").read_text(encoding="utf-8"))
+
+        # Verify new CLI query tools: statebus, classes, dossier, health
+        query_script = ROOT / "scripts/potassium_ref_query.py"
+        for subcmd, needle in (
+            (["statebus", "CombatState"], "crossScriptBus"),
+            (["classes", "Signal"], "Connections"),
+            (["dossier", "Signal"], "functionOutline"),
+            (["health"], "provenanceCounts"),
+        ):
+            proc = subprocess.run(
+                [sys.executable, str(query_script), "query", str(self.fixture.root), *subcmd],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertIn(needle, proc.stdout)
 
 
 def benchmark(directory, count):

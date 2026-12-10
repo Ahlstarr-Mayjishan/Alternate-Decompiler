@@ -56,10 +56,12 @@ fn main() {
         println!(
             "potassium-rojo-tui [--no-tovek] [--no-tovek-update] [--workspace <folder> | --input <file> | <file>]\n\
              potassium-rojo-tui --inspect <file-or-export-folder>\n\
+             potassium-rojo-tui --inspect-bytecode <file.bin|file.luac> [--cfg] [--json]\n\
+             potassium-rojo-tui --polish <file-or-workspace> [--in-place | --out <dir>] [--json]\n\
              potassium-rojo-tui --convert [--no-tovek] [--no-tovek-update] <input> <empty-output-folder> [project-name]\n\
              potassium-rojo-tui --convert-native [--no-tovek] [--no-tovek-update] <native-export-dir> <empty-output-folder> [project-name]\n\
              potassium-rojo-tui --reindex <converted-workspace> [--spy-log <log.jsonl>] [--previous <old-ws>] [--watch <file>]\n\
-             potassium-rojo-tui --query <converted-workspace> <overview|clusters|remote|callers|trace|symbol|table|mechanic|flows|search|slice> [args...]\n\
+             potassium-rojo-tui --query <converted-workspace> <overview|clusters|remote|callers|trace|symbol|table|mechanic|flows|statebus|classes|dossier|health|search|slice> [args...]\n\
              potassium-rojo-tui --mcp <converted-workspace>\n\
              potassium-rojo-tui --update-tovek [--check]"
         );
@@ -71,6 +73,175 @@ fn main() {
             env!("CARGO_PKG_VERSION")
         );
         return;
+    }
+    if raw_args.first().is_some_and(|a| a == "--inspect-bytecode") {
+        if raw_args.len() < 2 {
+            eprintln!("--inspect-bytecode requires <bytecode-file> [--json]");
+            std::process::exit(2);
+        }
+        let target = std::path::Path::new(&raw_args[1]);
+        let as_json = raw_args.iter().skip(2).any(|a| a == "--json");
+        let with_cfg = raw_args.iter().skip(2).any(|a| a == "--cfg");
+        let bytes = match std::fs::read(target) {
+            Ok(b) => b,
+            Err(err) => {
+                eprintln!("Could not read {}: {err}", target.display());
+                std::process::exit(1);
+            }
+        };
+        if with_cfg {
+            match rbxl_script_extractor::bytecode::normalize_bytecode(&bytes).and_then(
+                |(norm, container)| {
+                    let chunk = rbxl_script_extractor::bytecode::parse_chunk(&norm)?;
+                    let key = rbxl_script_extractor::bytecode::detect_decode_key(&chunk, true);
+                    let cfgs: Vec<_> = chunk
+                        .protos
+                        .iter()
+                        .take(32)
+                        .map(|p| rbxl_script_extractor::bytecode::build_proto_cfg(p, key, 64))
+                        .collect();
+                    let report =
+                        rbxl_script_extractor::bytecode::analyze_chunk(&chunk, container, key);
+                    Ok((report, cfgs))
+                },
+            ) {
+                Ok((report, cfgs)) => {
+                    if as_json {
+                        let combined = serde_json::json!({ "report": report, "cfgs": cfgs });
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&combined).unwrap_or_else(|_| "{}".into())
+                        );
+                    } else {
+                        print!(
+                            "{}",
+                            rbxl_script_extractor::bytecode::format_report_text(&report)
+                        );
+                        println!("\nControl-Flow Graph (MLIL Basic Blocks):");
+                        for cfg in &cfgs {
+                            print!(
+                                "{}",
+                                rbxl_script_extractor::bytecode::format_cfg_comments(cfg, 24)
+                            );
+                        }
+                    }
+                    return;
+                }
+                Err(err) => {
+                    eprintln!("Bytecode CFG inspection failed: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        match rbxl_script_extractor::bytecode::inspect_bytecode_bytes(&bytes) {
+            Ok(report) => {
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+                    );
+                } else {
+                    print!(
+                        "{}",
+                        rbxl_script_extractor::bytecode::format_report_text(&report)
+                    );
+                }
+                return;
+            }
+            Err(err) => {
+                eprintln!("Bytecode inspection failed: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if raw_args.first().is_some_and(|a| a == "--polish") {
+        if raw_args.len() < 2 {
+            eprintln!("--polish requires <file-or-workspace> [--in-place | --out <dir>] [--json]");
+            std::process::exit(2);
+        }
+        let target = std::path::PathBuf::from(&raw_args[1]);
+        let mut in_place = false;
+        let mut as_json = false;
+        let mut out_dir: Option<std::path::PathBuf> = None;
+        let mut idx = 2usize;
+        while idx < raw_args.len() {
+            let flag = raw_args[idx].to_string_lossy();
+            match flag.as_ref() {
+                "--in-place" => {
+                    in_place = true;
+                    idx += 1;
+                }
+                "--json" => {
+                    as_json = true;
+                    idx += 1;
+                }
+                "--out" => {
+                    if idx + 1 >= raw_args.len() {
+                        eprintln!("Missing value for --out");
+                        std::process::exit(2);
+                    }
+                    out_dir = Some(std::path::PathBuf::from(&raw_args[idx + 1]));
+                    idx += 2;
+                }
+                other => {
+                    eprintln!("Unknown --polish flag: {other}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        match rbxl_script_extractor::decompile_polish::polish_path(
+            &target,
+            out_dir.as_deref(),
+            in_place,
+        ) {
+            Ok(summary) => {
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&summary).unwrap_or_else(|_| "{}".into())
+                    );
+                } else {
+                    let mode = if in_place {
+                        "in-place"
+                    } else if out_dir.is_some() {
+                        "out-dir"
+                    } else {
+                        "dry-run audit"
+                    };
+                    println!(
+                        "Polish ({mode}): scanned={} files, modified={}, renamed={} vars, decoded_string_char={}, avg_readability={:.1}/100",
+                        summary.files_scanned,
+                        summary.files_modified,
+                        summary.total_renames,
+                        summary.total_decoded_string_chars,
+                        summary.average_readability_score
+                    );
+                    if !summary.provenance_counts.is_empty() {
+                        let prov: Vec<String> = summary
+                            .provenance_counts
+                            .iter()
+                            .map(|(k, v)| format!("{k}={v}"))
+                            .collect();
+                        println!("Provenance: {}", prov.join(", "));
+                    }
+                    for entry in summary.top_renamed_files.iter().take(10) {
+                        println!(
+                            "  - {} (renames={}, string.char={}, score={}/100, {})",
+                            entry.path,
+                            entry.renames,
+                            entry.decoded_string_chars,
+                            entry.readability_score,
+                            entry.provenance
+                        );
+                    }
+                }
+                return;
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
     }
     if raw_args.first().is_some_and(|a| a == "--reindex") {
         if raw_args.len() < 2 {
@@ -114,7 +285,7 @@ fn main() {
     if raw_args.first().is_some_and(|a| a == "--query") {
         if raw_args.len() < 3 {
             eprintln!(
-                "--query requires <converted-workspace> and a subcommand (overview|clusters|remote|callers|trace|symbol|table|mechanic|flows|search|slice)"
+                "--query requires <converted-workspace> and a subcommand (overview|clusters|remote|callers|trace|symbol|table|mechanic|flows|statebus|classes|dossier|health|search|slice)"
             );
             std::process::exit(2);
         }

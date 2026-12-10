@@ -610,4 +610,173 @@ class GameRefIndex:
             "otherMatches": [m["logicalPath"] for m in matched[1:]],
         }
 
+    def get_state_bus(self, query: str = "", limit: int = 30) -> dict:
+        """Query reactive Attribute & CollectionService Tag Writer -> Reader/Listener XREFs."""
+        sbus = self.graph.get("stateBus") or {"attributes": [], "tags": []}
+        q = query.strip().lower()
+        lim = max(1, min(int(limit), 80))
+
+        def _match(items):
+            if not q:
+                return items[:lim]
+            out = []
+            for item in items:
+                if q in item["key"].lower():
+                    out.append(item)
+                    continue
+                if any(
+                    q in x.get("logicalPath", "").lower()
+                    for bucket in ("writers", "readers", "listeners")
+                    for x in item.get(bucket, [])
+                ):
+                    out.append(item)
+            return out[:lim]
+
+        attrs = _match(sbus.get("attributes") or [])
+        tags = _match(sbus.get("tags") or [])
+        return {
+            "query": query,
+            "attributeTotal": len(sbus.get("attributes") or []),
+            "tagTotal": len(sbus.get("tags") or []),
+            "crossScriptAttributes": sum(1 for a in (sbus.get("attributes") or []) if a.get("crossScriptBus")),
+            "crossScriptTags": sum(1 for t in (sbus.get("tags") or []) if t.get("crossScriptBus")),
+            "attributes": attrs,
+            "tags": tags,
+        }
+
+    def get_classes(self, query: str = "", limit: int = 30) -> dict:
+        """Query OOP Metatable Class Catalog (constructors, methods, fields, inheritance, callers)."""
+        classes = self.graph.get("classes") or []
+        q = query.strip().lower()
+        lim = max(1, min(int(limit), 80))
+        matched = []
+        for c in classes:
+            if not q:
+                matched.append(c)
+                continue
+            if (
+                q in c.get("name", "").lower()
+                or q in (c.get("typeName") or "").lower()
+                or q in c.get("logicalPath", "").lower()
+                or any(q in m.get("name", "").lower() for m in c.get("methods", []))
+                or any(q in f.lower() for f in c.get("fields", []))
+            ):
+                matched.append(c)
+        return {
+            "query": query,
+            "totalClasses": len(classes),
+            "gameplayClasses": sum(1 for c in classes if not c.get("isLibrary")),
+            "count": len(matched[:lim]),
+            "classes": matched[:lim],
+        }
+
+    def get_decompile_health(self, query: str = "", limit: int = 30) -> dict:
+        """Audit decompilation coverage, provenance, and critical low-readability / fallback scripts."""
+        health = self.graph.get("decompileHealth") or {}
+        q = query.strip().lower()
+        lim = max(1, min(int(limit), 80))
+        missing = health.get("missingOrFallback") or []
+        low = health.get("lowReadabilityCritical") or []
+        if q:
+            missing = [x for x in missing if q in x.get("logicalPath", "").lower() or q in x.get("provenance", "").lower()]
+            low = [x for x in low if q in x.get("logicalPath", "").lower() or q in x.get("provenance", "").lower()]
+        return {
+            "uniqueScripts": health.get("uniqueScripts", 0),
+            "averageReadability": health.get("averageReadability", 0.0),
+            "totalAnonLocals": health.get("totalAnonLocals", 0),
+            "provenanceCounts": health.get("provenanceCounts") or {},
+            "missingOrFallbackCount": health.get("missingOrFallbackCount", 0),
+            "missingOrFallback": missing[:lim],
+            "lowReadabilityCritical": low[:lim],
+        }
+
+    def get_script_dossier(self, script_query: str) -> dict:
+        """One-shot complete dossier for any script: provenance, deps, remotes, state bus, classes, outline."""
+        matched = self._match_scripts(script_query, limit=5)
+        if not matched:
+            return {"query": script_query, "found": False, "error": "No matching script found"}
+        node = matched[0]
+        sid = node["id"]
+        an = self.scripts.get(sid, {})
+        health_map = (self.graph.get("decompileHealth") or {}).get("perScript") or {}
+        hinfo = health_map.get(sid) or {}
+
+        requires = [
+            {"logicalPath": self.nodes.get(e["target"], {}).get("logicalPath", e["target"]), "line": e["line"]}
+            for e in an.get("requires", [])
+        ]
+        required_by = [
+            self.nodes.get(cid, {}).get("logicalPath", cid)
+            for cid in an.get("requiredBy", [])[:25]
+        ]
+        remotes_sent = []
+        remotes_listened = []
+        for e in an.get("remotes", []):
+            rec = {
+                "remote": self.nodes.get(e["target"], {}).get("logicalPath", e["target"]),
+                "api": e.get("api"),
+                "direction": e.get("direction"),
+                "line": e.get("line"),
+            }
+            if e.get("mode") == "send":
+                remotes_sent.append(rec)
+            elif e.get("mode") in {"listen", "handler"}:
+                remotes_listened.append(rec)
+
+        # Gather state bus touches for this script
+        sbus = self.graph.get("stateBus") or {"attributes": [], "tags": []}
+        attrs_touched = []
+        for item in sbus.get("attributes") or []:
+            for role in ("writers", "readers", "listeners"):
+                for hit in item.get(role, []):
+                    if hit.get("script") == sid:
+                        attrs_touched.append({"key": item["key"], "role": role[:-1], "api": hit.get("api"), "line": hit.get("line")})
+        tags_touched = []
+        for item in sbus.get("tags") or []:
+            for role in ("writers", "readers", "listeners"):
+                for hit in item.get(role, []):
+                    if hit.get("script") == sid:
+                        tags_touched.append({"key": item["key"], "role": role[:-1], "api": hit.get("api"), "line": hit.get("line")})
+
+        defined_classes = [c for c in (self.graph.get("classes") or []) if c.get("script") == sid]
+
+        # Extract compact function outline from readable file
+        fn_outline = []
+        path = self._safe_readable_path(node.get("readableFile"))
+        if path is not None:
+            body = path.read_text(encoding="utf-8", errors="replace").splitlines()[self.header_lines:]
+            fn_re = re.compile(r"^\s*(?:local\s+)?function\s+([A-Za-z_][A-Za-z0-9_.:]*)\s*\(([^)\r\n]{0,100})\)")
+            for idx, line in enumerate(body, 1):
+                m = fn_re.match(line)
+                if m and len(fn_outline) < 50:
+                    fn_outline.append({"name": m.group(1), "params": m.group(2).strip(), "line": idx})
+
+        return {
+            "found": True,
+            "id": sid,
+            "logicalPath": node["logicalPath"],
+            "className": node.get("className"),
+            "readableFile": node.get("readableFile"),
+            "context": hinfo.get("context"),
+            "isLibrary": hinfo.get("isLibrary"),
+            "health": {
+                "provenance": hinfo.get("provenance"),
+                "readabilityScore": hinfo.get("readabilityScore"),
+                "lineCount": hinfo.get("lineCount"),
+                "anonLocals": hinfo.get("anonLocals"),
+            },
+            "exportsStatus": an.get("exportsStatus"),
+            "exports": an.get("exports", [])[:40],
+            "requires": requires[:30],
+            "requiredByCount": len(an.get("requiredBy", [])),
+            "requiredBy": required_by,
+            "remotesSent": remotes_sent[:30],
+            "remotesListened": remotes_listened[:30],
+            "attributes": attrs_touched[:30],
+            "tags": tags_touched[:30],
+            "classes": defined_classes,
+            "functionOutline": fn_outline,
+            "otherMatches": [m["logicalPath"] for m in matched[1:]],
+        }
+
 

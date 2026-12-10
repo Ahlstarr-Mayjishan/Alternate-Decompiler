@@ -1,0 +1,334 @@
+//! Deterministic, scope-safe decompiler post-processing & readability polisher (`--polish`).
+//!
+//! Modular layout:
+//! - `lexer`: lossless Luau token scanner.
+//! - `renamer`: collision-proof, shadow-proof semantic variable renamer (`v1`/`u2` -> meaningful names).
+//! - `cleanup`: non-destructive `string.char(...)` decoding annotations & quality metrics.
+
+pub mod cleanup;
+pub mod lexer;
+pub mod renamer;
+pub mod types;
+
+use cleanup::{
+    SourceQualityMetrics, annotate_string_char_calls, compute_readability_score, detect_provenance,
+};
+use lexer::tokenize;
+use renamer::rename_anonymous_locals;
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use types::{InferredFunctionSig, infer_function_signatures};
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolishResult {
+    pub source: String,
+    pub changed: bool,
+    pub renames: BTreeMap<String, String>,
+    pub inferred_signatures: Vec<InferredFunctionSig>,
+    pub metrics: SourceQualityMetrics,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchPolishSummary {
+    pub files_scanned: usize,
+    pub files_modified: usize,
+    pub total_renames: usize,
+    pub total_decoded_string_chars: usize,
+    pub average_readability_score: f64,
+    pub provenance_counts: BTreeMap<String, usize>,
+    pub top_renamed_files: Vec<FilePolishEntry>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FilePolishEntry {
+    pub path: String,
+    pub renames: usize,
+    pub decoded_string_chars: usize,
+    pub readability_score: u8,
+    pub provenance: String,
+}
+
+/// Polish one decompiled Luau source string cleanly and idempotently.
+pub fn polish_luau_source(source: &str) -> PolishResult {
+    let provenance = detect_provenance(source);
+    let total_lines = source.lines().count();
+    let tokens = tokenize(source);
+    let renamed = rename_anonymous_locals(source, &tokens);
+    let tokens_after = if renamed.renames.is_empty() {
+        tokens
+    } else {
+        tokenize(&renamed.source)
+    };
+    let (final_src, decoded_string_chars) =
+        annotate_string_char_calls(&renamed.source, &tokens_after);
+    let inferred_signatures = infer_function_signatures(&renamed.source, &tokens_after);
+    let remaining_anon = renamed
+        .anon_local_decls
+        .saturating_sub(renamed.renames.len());
+    let readability_score = compute_readability_score(provenance, total_lines, remaining_anon);
+    let changed = final_src != source;
+
+    PolishResult {
+        source: final_src,
+        changed,
+        renames: renamed.renames.clone(),
+        inferred_signatures,
+        metrics: SourceQualityMetrics {
+            provenance: provenance.to_owned(),
+            total_lines,
+            anon_local_decls: renamed.anon_local_decls,
+            renamed_count: renamed.renames.len(),
+            decoded_string_chars,
+            readability_score,
+        },
+    }
+}
+
+fn collect_luau_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    if root.is_file() {
+        if root.extension().and_then(|e| e.to_str()) == Some("luau")
+            || root.extension().and_then(|e| e.to_str()) == Some("lua")
+        {
+            out.push(root.to_path_buf());
+        }
+        return Ok(());
+    }
+    let entries =
+        fs::read_dir(root).map_err(|e| format!("Could not read {}: {e}", root.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("Dir entry error: {e}"))?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if path.is_dir() {
+            if matches!(name_str.as_ref(), "_ref" | ".git" | "target" | ".build") {
+                continue;
+            }
+            collect_luau_files(&path, out)?;
+        } else if matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("luau" | "lua")
+        ) {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Polish one `.luau` file or an entire converted Rojo workspace (skipping `_ref/`).
+/// - When `in_place == false` and `out_dir.is_none()`, runs in **dry-run audit mode** without
+///   modifying any file on disk.
+/// - When `out_dir` is provided, writes polished files mirroring relative paths under `out_dir`.
+/// - When `in_place == true`, overwrites only files whose polished content changed.
+pub fn polish_path(
+    input: &Path,
+    out_dir: Option<&Path>,
+    in_place: bool,
+) -> Result<BatchPolishSummary, String> {
+    if in_place && out_dir.is_some() {
+        return Err("Specify either --in-place or --out, not both".into());
+    }
+    let mut files = Vec::new();
+    collect_luau_files(input, &mut files)?;
+    files.sort();
+
+    let mut files_modified = 0usize;
+    let mut total_renames = 0usize;
+    let mut total_decoded = 0usize;
+    let mut score_sum = 0u64;
+    let mut provenance_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut entries: Vec<FilePolishEntry> = Vec::new();
+
+    for path in &files {
+        let raw = fs::read_to_string(path)
+            .map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
+        let res = polish_luau_source(&raw);
+        *provenance_counts
+            .entry(res.metrics.provenance.clone())
+            .or_insert(0) += 1;
+        score_sum += res.metrics.readability_score as u64;
+        total_renames += res.metrics.renamed_count;
+        total_decoded += res.metrics.decoded_string_chars;
+
+        if res.changed {
+            files_modified += 1;
+            if in_place {
+                fs::write(path, &res.source)
+                    .map_err(|e| format!("Failed writing {}: {e}", path.display()))?;
+            } else if let Some(dest_root) = out_dir {
+                let rel = if input.is_dir() {
+                    path.strip_prefix(input).unwrap_or(path)
+                } else {
+                    Path::new(path.file_name().unwrap_or_default())
+                };
+                let dest = dest_root.join(rel);
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
+                }
+                fs::write(&dest, &res.source)
+                    .map_err(|e| format!("Failed writing {}: {e}", dest.display()))?;
+            }
+        } else if let Some(dest_root) = out_dir {
+            let rel = if input.is_dir() {
+                path.strip_prefix(input).unwrap_or(path)
+            } else {
+                Path::new(path.file_name().unwrap_or_default())
+            };
+            let dest = dest_root.join(rel);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
+            }
+            fs::write(&dest, &raw)
+                .map_err(|e| format!("Failed writing {}: {e}", dest.display()))?;
+        }
+
+        if res.metrics.renamed_count > 0 || res.metrics.decoded_string_chars > 0 {
+            let rel_disp = if input.is_dir() {
+                path.strip_prefix(input)
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            } else {
+                path.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            };
+            entries.push(FilePolishEntry {
+                path: rel_disp,
+                renames: res.metrics.renamed_count,
+                decoded_string_chars: res.metrics.decoded_string_chars,
+                readability_score: res.metrics.readability_score,
+                provenance: res.metrics.provenance,
+            });
+        }
+    }
+
+    entries.sort_by(|a, b| b.renames.cmp(&a.renames).then_with(|| a.path.cmp(&b.path)));
+    entries.truncate(25);
+
+    let avg = if files.is_empty() {
+        0.0
+    } else {
+        ((score_sum as f64) / (files.len() as f64) * 10.0).round() / 10.0
+    };
+
+    Ok(BatchPolishSummary {
+        files_scanned: files.len(),
+        files_modified,
+        total_renames,
+        total_decoded_string_chars: total_decoded,
+        average_readability_score: avg,
+        provenance_counts,
+        top_renamed_files: entries,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renames_roblox_patterns_safely_and_is_idempotent() {
+        let input = r#"-- Decompiled with Potassium's decompiler.
+local v1 = game:GetService("MarketplaceService")
+local v2 = require(Mods:WaitForChild("ItemDatabase"))
+local v3 = Frames:WaitForChild("ProductButton"):Clone()
+local u1 = {}
+u1.__index = u1
+u1.__type = "Signal"
+local v4 = string.char(72, 101, 108, 108, 111)
+v3.Visible = true
+v3.Parent = container
+local t = { v1 = "keep_table_key", sub = obj.v1 }
+print(v1, v2, u1, v4, t)
+"#;
+        let first = polish_luau_source(input);
+        assert!(first.changed);
+        assert_eq!(
+            first.renames.get("v1").map(String::as_str),
+            Some("MarketplaceService")
+        );
+        assert_eq!(
+            first.renames.get("v2").map(String::as_str),
+            Some("ItemDatabase")
+        );
+        assert_eq!(
+            first.renames.get("v3").map(String::as_str),
+            Some("productButton")
+        );
+        assert_eq!(first.renames.get("u1").map(String::as_str), Some("Signal"));
+        assert!(first.source.contains("productButton.Visible = true"));
+        assert!(first.source.contains("Signal.__index = Signal"));
+        assert!(
+            first.source.contains("v1 = \"keep_table_key\""),
+            "must not touch table key"
+        );
+        assert!(
+            first.source.contains("obj.v1"),
+            "must not touch member access"
+        );
+        assert!(first.source.contains("--[[ \"Hello\" ]]"));
+
+        // Strictly idempotent on second pass
+        let second = polish_luau_source(&first.source);
+        assert!(!second.changed);
+        assert_eq!(second.source, first.source);
+    }
+
+    #[test]
+    fn skips_shadowed_and_colliding_locals_without_corruption() {
+        let input = r#"local v1 = game:GetService("Players")
+local function inner()
+    local v1 = game:GetService("Lighting")
+    return v1
+end
+local Players = "existing"
+local v2 = game:GetService("Players")
+return v1, inner, Players, v2
+"#;
+        let res = polish_luau_source(input);
+        // v1 declared twice -> skipped for safety
+        assert!(!res.renames.contains_key("v1"));
+        // Players already exists -> v2 gets Players2 instead of colliding
+        assert_eq!(res.renames.get("v2").map(String::as_str), Some("Players2"));
+        assert!(res.source.contains("local Players = \"existing\""));
+        assert!(
+            res.source
+                .contains("local Players2 = game:GetService(\"Players\")")
+        );
+    }
+
+    #[test]
+    fn infers_parameter_types_and_struct_shapes_from_body_usage() {
+        let input = r#"local function CreateButton(p1, p2, p3, p4)
+    local id = p1.ID
+    if p1.Tokens > 0 and p1.Owned then
+        p2:FireServer(id)
+    end
+    local btn = p3:WaitForChild("Template"):Clone()
+    btn.Parent = p4
+end"#;
+        let res = polish_luau_source(input);
+        let sig = res
+            .inferred_signatures
+            .iter()
+            .find(|f| f.name == "CreateButton")
+            .expect("expected inferred signature for CreateButton");
+        let by_name: BTreeMap<&str, &str> = sig
+            .params
+            .iter()
+            .map(|p| (p.name.as_str(), p.inferred_type.as_str()))
+            .collect();
+        assert_eq!(by_name.get("p1"), Some(&"{ ID, Owned, Tokens }"));
+        assert_eq!(by_name.get("p2"), Some(&"RemoteEvent"));
+        assert_eq!(by_name.get("p3"), Some(&"Instance"));
+        assert_eq!(by_name.get("p4"), Some(&"Instance"));
+    }
+}

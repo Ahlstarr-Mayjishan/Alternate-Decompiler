@@ -1,0 +1,147 @@
+//! Non-destructive readability annotations (e.g. `string.char(...)` decoding comments)
+//! and source quality / provenance metrics.
+
+use super::lexer::{Token, TokenKind};
+use serde::Serialize;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceQualityMetrics {
+    pub provenance: String,
+    pub total_lines: usize,
+    pub anon_local_decls: usize,
+    pub renamed_count: usize,
+    pub decoded_string_chars: usize,
+    pub readability_score: u8,
+}
+
+/// Detect which decompiler or source origin produced a Luau file.
+pub fn detect_provenance(src: &str) -> &'static str {
+    let head = &src[..src.len().min(600)];
+    if head.contains("Pass 4 Disassembler")
+        || head.contains("Potassium Bytecode Intelligence Fallback")
+    {
+        "pass4-bytecode-disasm"
+    } else if head.contains("Decompiled with Tovek") || head.contains("Tovek") {
+        "tovek"
+    } else if head.contains("Decompiled with Potassium") {
+        "native-potassium"
+    } else if head.contains("Decompiled with Medal") {
+        "medal"
+    } else if head.contains("Decompiled with Konstant") {
+        "konstant"
+    } else if head.contains("Decompiled with Oracle") {
+        "oracle"
+    } else if head.contains("Source unavailable in export")
+        || head.contains("DECOMPILE FAILED")
+        || src.trim().is_empty()
+    {
+        "missing-source"
+    } else if head.contains("-- Decompiled") {
+        "external-decompiler"
+    } else {
+        "clean-or-studio"
+    }
+}
+
+/// Annotate pure numeric `string.char(72, 101, 108, 108, 111)` expressions with a
+/// non-destructive inline comment `string.char(...) --[[ "Hello" ]]` when the decoded
+/// payload is 3..=96 printable ASCII characters and no annotation is already present.
+pub fn annotate_string_char_calls(src: &str, tokens: &[Token]) -> (String, usize) {
+    let sig: Vec<usize> = tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment))
+        .map(|(i, _)| i)
+        .collect();
+
+    let mut insertions: Vec<(usize, String)> = Vec::new();
+    let mut i = 0usize;
+    while i + 5 < sig.len() {
+        let t0 = tokens[sig[i]].slice(src);
+        let t1 = tokens[sig[i + 1]].slice(src);
+        let t2 = tokens[sig[i + 2]].slice(src);
+        let t3 = tokens[sig[i + 3]].slice(src);
+        if t0 == "string" && t1 == "." && t2 == "char" && t3 == "(" {
+            let mut p = i + 4;
+            let mut bytes = Vec::new();
+            let mut valid = true;
+            while p < sig.len() {
+                let tok = &tokens[sig[p]];
+                let s = tok.slice(src);
+                if s == ")" {
+                    break;
+                }
+                if tok.kind == TokenKind::Number {
+                    if let Ok(v) = s.parse::<u16>()
+                        && (32..=126).contains(&v)
+                    {
+                        bytes.push(v as u8);
+                    } else {
+                        valid = false;
+                        break;
+                    }
+                    p += 1;
+                    if p < sig.len() && tokens[sig[p]].slice(src) == "," {
+                        p += 1;
+                    }
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+            if valid
+                && p < sig.len()
+                && tokens[sig[p]].slice(src) == ")"
+                && bytes.len() >= 3
+                && bytes.len() <= 96
+            {
+                let close_end = tokens[sig[p]].end;
+                let trailing = &src[close_end..src.len().min(close_end + 12)];
+                if !trailing.trim_start().starts_with("--[[") {
+                    let decoded = String::from_utf8_lossy(&bytes)
+                        .replace("]]", "] ]")
+                        .replace('"', "\\\"");
+                    insertions.push((close_end, format!(" --[[ \"{decoded}\" ]]")));
+                }
+                i = p + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    if insertions.is_empty() {
+        return (src.to_owned(), 0);
+    }
+
+    let count = insertions.len();
+    let mut out = String::with_capacity(src.len() + count * 24);
+    let mut cursor = 0usize;
+    for (pos, snippet) in insertions {
+        out.push_str(&src[cursor..pos]);
+        out.push_str(&snippet);
+        cursor = pos;
+    }
+    out.push_str(&src[cursor..]);
+    (out, count)
+}
+
+pub fn compute_readability_score(
+    provenance: &str,
+    total_lines: usize,
+    remaining_anon_locals: usize,
+) -> u8 {
+    if provenance == "missing-source" {
+        return 0;
+    }
+    if provenance == "pass4-bytecode-disasm" {
+        return 35;
+    }
+    if total_lines == 0 {
+        return 0;
+    }
+    let density = (remaining_anon_locals as f64) / ((total_lines as f64).max(10.0) / 10.0);
+    let penalty = (density * 14.0).min(55.0);
+    (100.0 - penalty).round().clamp(30.0, 100.0) as u8
+}

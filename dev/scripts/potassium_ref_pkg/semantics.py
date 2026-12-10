@@ -1,0 +1,390 @@
+"""Semantic architecture extraction inspired by IDA XREFs, Il2CppDumper, and Hex-Rays.
+
+Extracts from decompiled Luau source (without executing code):
+- Reactive State Bus XREFs (Attributes & CollectionService Tags: Writers vs Readers vs Listeners)
+- OOP Class & Metatable Catalog (class name, __type, constructor, methods, fields, inheritance)
+- Asset-ID XREFs (`rbxassetid://...` mapped to script, line, and field/context)
+- Decompile Provenance & Readability Health (per-script provenance, anonymous var density, score)
+"""
+from __future__ import annotations
+from collections import defaultdict
+import re
+
+_ANON_LOCAL_RE = re.compile(r"\blocal\s+(?:v_u_\d+|p_u_\d+|var_?\d+|v\d+|u\d+)\b")
+
+_ATTR_CALL_RE = re.compile(
+    r":\s*(SetAttribute|GetAttribute|GetAttributeChangedSignal)\s*\(\s*[\"']([^\"'\r\n]{1,64})[\"']"
+)
+_TAG_CALL_RE = re.compile(
+    r":\s*(AddTag|RemoveTag|HasTag|GetTagged|GetInstanceAddedSignal|GetInstanceRemovedSignal)\s*\(([^)\r\n]{1,160})\)"
+)
+_QUOTED_STR_RE = re.compile(r"[\"']([^\"'\r\n]{1,64})[\"']")
+_ASSET_ID_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*[\"'](rbxassetid://\d+)[\"']|[\"'](rbxassetid://\d+)[\"']")
+
+# OOP Class patterns: `local C = {}; C.__index = C` or `C.__index = C` + `setmetatable(..., C)`
+_CLASS_INDEX_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\.__index\s*=\s*\1\b")
+_CLASS_TYPE_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\.(?:__type|ClassName)\s*=\s*[\"']([^\"'\r\n]{1,48})[\"']")
+_CLASS_INHERIT_RE = re.compile(r"setmetatable\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*(?:\{\s*__index\s*=\s*)?([A-Za-z_][A-Za-z0-9_]*)")
+_CLASS_METHOD_RE = re.compile(
+    r"\bfunction\s+([A-Za-z_][A-Za-z0-9_]*)([.:])([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)\r\n]{0,120})\)"
+)
+_SETMETATABLE_OPEN_RE = re.compile(r"setmetatable\s*\(\s*\{")
+_SETMETATABLE_TAIL_RE = re.compile(r"\s*,\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)")
+_FIELD_KEY_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*=")
+
+
+def _extract_setmetatable_fields(text: str, class_vars: dict) -> None:
+    """Brace-balanced extractor for `setmetatable({ Field = ..., Sub = {} }, ClassVar)`."""
+    for m in _SETMETATABLE_OPEN_RE.finditer(text):
+        start = m.end()
+        depth = 1
+        i = start
+        limit = min(len(text), start + 1200)
+        top_level_chars = []
+        while i < limit and depth > 0:
+            ch = text[i]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            elif depth == 1:
+                top_level_chars.append(ch)
+            i += 1
+        if depth != 0:
+            continue
+        tail = _SETMETATABLE_TAIL_RE.match(text, i + 1)
+        if not tail:
+            continue
+        mt = tail.group(1)
+        if mt in class_vars:
+            top_body = "".join(top_level_chars)
+            for fm in _FIELD_KEY_RE.finditer(top_body):
+                fname = fm.group(1)
+                if fname not in {"__index", "__newindex"}:
+                    class_vars[mt]["fields"].add(fname)
+
+_ATTR_ROLE = {
+    "SetAttribute": "write",
+    "GetAttribute": "read",
+    "GetAttributeChangedSignal": "listen",
+}
+_TAG_ROLE = {
+    "AddTag": "write",
+    "RemoveTag": "write",
+    "HasTag": "read",
+    "GetTagged": "read",
+    "GetInstanceAddedSignal": "listen",
+    "GetInstanceRemovedSignal": "listen",
+}
+
+
+def detect_provenance(text: str, missing: bool) -> str:
+    if missing:
+        return "missing-source"
+    head = text[:600]
+    if "Pass 4 Disassembler" in head or "Potassium Bytecode Intelligence Fallback" in head:
+        return "pass4-bytecode-disasm"
+    if "Decompiled with Tovek" in head or "Tovek" in head:
+        return "tovek"
+    if "Decompiled with Potassium" in head:
+        return "native-potassium"
+    if "Decompiled with Medal" in head:
+        return "medal"
+    if "Decompiled with Konstant" in head:
+        return "konstant"
+    if "Decompiled with Oracle" in head:
+        return "oracle"
+    if "Source unavailable in export" in head or "DECOMPILE FAILED" in head or not text.strip():
+        return "missing-source"
+    if "-- Decompiled" in head:
+        return "external-decompiler"
+    return "clean-or-studio"
+
+
+def compute_readability(provenance: str, line_count: int, anon_locals: int) -> int:
+    if provenance == "missing-source" or line_count == 0:
+        return 0
+    if provenance == "pass4-bytecode-disasm":
+        return 35
+    density = anon_locals / (max(line_count, 10) / 10.0)
+    penalty = min(55.0, density * 14.0)
+    return int(max(30, min(100, round(100.0 - penalty))))
+
+
+def script_context(node) -> str:
+    if node.cls == "LocalScript":
+        return "client"
+    if node.cls == "Script":
+        return "server"
+    top = node.segments[0] if node.segments else ""
+    if top in {"ServerScriptService", "ServerStorage"}:
+        return "server"
+    if top in {"StarterPlayer", "StarterGui", "StarterPack", "ReplicatedFirst", "Players"}:
+        return "client"
+    return "shared"
+
+
+def extract_script_semantics(node) -> dict:
+    """Fast per-script semantic extraction (cached by sha256 by caller)."""
+    text = node.text or ""
+    lines = text.splitlines()
+    line_count = len(lines)
+    provenance = detect_provenance(text, node.missing)
+    anon_locals = len(_ANON_LOCAL_RE.findall(text)) if text else 0
+    readability = compute_readability(provenance, line_count, anon_locals)
+    is_stub = node.missing or provenance == "missing-source" or (line_count <= 3 and "return {}" in text)
+
+    attr_ops = []
+    tag_ops = []
+    asset_refs = []
+    if not node.missing and text:
+        for lineno, line in enumerate(lines, 1):
+            if "Attribute" in line:
+                for m in _ATTR_CALL_RE.finditer(line):
+                    api, key = m.group(1), m.group(2)
+                    attr_ops.append({"key": key, "api": api, "role": _ATTR_ROLE[api], "line": lineno})
+            if "Tag" in line or "GetInstanceAddedSignal" in line or "GetInstanceRemovedSignal" in line:
+                for m in _TAG_CALL_RE.finditer(line):
+                    api, raw_args = m.group(1), m.group(2)
+                    # For AddTag/RemoveTag/HasTag(inst, "Tag"), the string literal is the tag name
+                    strs = _QUOTED_STR_RE.findall(raw_args)
+                    if strs:
+                        tag_name = strs[-1] if api in {"AddTag", "RemoveTag", "HasTag"} else strs[0]
+                        tag_ops.append({"key": tag_name, "api": api, "role": _TAG_ROLE[api], "line": lineno})
+            if "rbxassetid://" in line and len(asset_refs) < 40:
+                for m in _ASSET_ID_RE.finditer(line):
+                    ctx = m.group(1) or ""
+                    aid = m.group(2) or m.group(3)
+                    if aid:
+                        asset_refs.append({"assetId": aid, "line": lineno, "context": ctx})
+
+    # OOP Class extraction
+    classes = []
+    if not node.missing and ".__index" in text:
+        class_vars = {}
+        for m in _CLASS_INDEX_RE.finditer(text):
+            cvar = m.group(1)
+            if cvar not in class_vars:
+                lineno = text.count("\n", 0, m.start()) + 1
+                class_vars[cvar] = {
+                    "varName": cvar,
+                    "typeName": None,
+                    "line": lineno,
+                    "inherits": None,
+                    "constructors": [],
+                    "methods": [],
+                    "fields": set(),
+                }
+        if class_vars:
+            for m in _CLASS_TYPE_RE.finditer(text):
+                if m.group(1) in class_vars:
+                    class_vars[m.group(1)]["typeName"] = m.group(2)
+            for m in _CLASS_INHERIT_RE.finditer(text):
+                child_v, parent_v = m.group(1), m.group(2)
+                if child_v in class_vars and parent_v != child_v:
+                    class_vars[child_v]["inherits"] = parent_v
+            for m in _CLASS_METHOD_RE.finditer(text):
+                owner, sep, mname, params = m.group(1), m.group(2), m.group(3), m.group(4).strip()
+                if owner in class_vars:
+                    lineno = text.count("\n", 0, m.start()) + 1
+                    entry = {"name": mname, "sep": sep, "params": params, "line": lineno}
+                    if mname.lower() in {"new", "create", "init", "construct"}:
+                        class_vars[owner]["constructors"].append(entry)
+                    else:
+                        class_vars[owner]["methods"].append(entry)
+            _extract_setmetatable_fields(text, class_vars)
+            for cvar, info in sorted(class_vars.items(), key=lambda kv: kv[1]["line"]):
+                display = info["typeName"] or (node.name if _ANON_LOCAL_RE.match(f"local {cvar}") else cvar)
+                classes.append({
+                    "name": display,
+                    "varName": cvar,
+                    "typeName": info["typeName"],
+                    "line": info["line"],
+                    "inherits": info["inherits"],
+                    "constructors": info["constructors"][:4],
+                    "methods": info["methods"][:40],
+                    "fields": sorted(info["fields"])[:30],
+                })
+
+    return {
+        "health": {
+            "provenance": provenance,
+            "lineCount": line_count,
+            "anonLocals": anon_locals,
+            "readabilityScore": readability,
+            "isStub": is_stub,
+        },
+        "attrOps": attr_ops,
+        "tagOps": tag_ops,
+        "assetRefs": asset_refs,
+        "classes": classes,
+    }
+
+
+def aggregate_semantics(export, scripts_map, hubs, clone_to_canonical, is_library_fn):
+    """Aggregate per-script semantic extractions into workspace-wide XREFs & Health."""
+    clone_set = set(clone_to_canonical.keys())
+    hub_rank = {h["id"]: (idx + 1, h.get("score", 0.0), h.get("inDegree", 0)) for idx, h in enumerate(hubs)}
+
+    sem_cache = {}
+    attr_bus = defaultdict(lambda: {"writers": [], "readers": [], "listeners": []})
+    tag_bus = defaultdict(lambda: {"writers": [], "readers": [], "listeners": []})
+    all_classes = []
+    asset_xrefs = defaultdict(list)
+
+    provenance_counts = defaultdict(int)
+    total_anon = 0
+    score_sum = 0
+    scored_files = 0
+    low_readability = []
+    missing_or_fallback = []
+    per_script_health = {}
+
+    for node in export.scripts:
+        if node.sha not in sem_cache:
+            sem_cache[node.sha] = extract_script_semantics(node)
+        sem = sem_cache[node.sha]
+        h = sem["health"]
+        ctx = script_context(node)
+        is_lib = is_library_fn(node)
+        per_script_health[node.id] = {**h, "context": ctx, "isLibrary": is_lib}
+
+        if node.id in clone_set:
+            continue
+
+        provenance_counts[h["provenance"]] += 1
+        total_anon += h["anonLocals"]
+        score_sum += h["readabilityScore"]
+        scored_files += 1
+
+        rank_idx, pr_score, in_deg = hub_rank.get(node.id, (9999, 0.0, 0))
+        if h["provenance"] in {"missing-source", "pass4-bytecode-disasm"}:
+            missing_or_fallback.append({
+                "id": node.id,
+                "logicalPath": node.logical,
+                "readableFile": node.readable,
+                "provenance": h["provenance"],
+                "context": ctx,
+                "inDegree": in_deg,
+                "hubRank": rank_idx if rank_idx < 9999 else None,
+            })
+        elif not is_lib and h["readabilityScore"] < 75 and h["lineCount"] >= 30:
+            low_readability.append({
+                "id": node.id,
+                "logicalPath": node.logical,
+                "readableFile": node.readable,
+                "readabilityScore": h["readabilityScore"],
+                "anonLocals": h["anonLocals"],
+                "lineCount": h["lineCount"],
+                "provenance": h["provenance"],
+                "inDegree": in_deg,
+                "hubRank": rank_idx if rank_idx < 9999 else None,
+            })
+
+        role_bucket = {"write": "writers", "read": "readers", "listen": "listeners"}
+        seen_attr = set()
+        for op in sem["attrOps"]:
+            sig = (op["key"], op["role"], op["line"])
+            if sig in seen_attr:
+                continue
+            seen_attr.add(sig)
+            attr_bus[op["key"]][role_bucket[op["role"]]].append({
+                "script": node.id,
+                "logicalPath": node.logical,
+                "context": ctx,
+                "api": op["api"],
+                "line": op["line"],
+            })
+
+        seen_tag = set()
+        for op in sem["tagOps"]:
+            sig = (op["key"], op["role"], op["line"])
+            if sig in seen_tag:
+                continue
+            seen_tag.add(sig)
+            tag_bus[op["key"]][role_bucket[op["role"]]].append({
+                "script": node.id,
+                "logicalPath": node.logical,
+                "context": ctx,
+                "api": op["api"],
+                "line": op["line"],
+            })
+
+        for aref in sem["assetRefs"]:
+            if len(asset_xrefs[aref["assetId"]]) < 12:
+                asset_xrefs[aref["assetId"]].append({
+                    "script": node.id,
+                    "logicalPath": node.logical,
+                    "line": aref["line"],
+                    "context": aref["context"],
+                })
+
+        # Classes with caller enrichment (`requiredBy` of defining ModuleScript)
+        req_by = scripts_map.get(node.id, {}).get("requiredBy", [])
+        instantiators = [export.nodes[rid].logical for rid in req_by if rid not in clone_set][:12]
+        for cls in sem["classes"]:
+            all_classes.append({
+                **cls,
+                "script": node.id,
+                "logicalPath": node.logical,
+                "readableFile": node.readable,
+                "context": ctx,
+                "isLibrary": is_lib,
+                "requiredByCount": len(req_by),
+                "requiredBySample": instantiators,
+            })
+
+    def finalize_bus(raw_bus):
+        out = []
+        for key, roles in raw_bus.items():
+            for r in ("writers", "readers", "listeners"):
+                roles[r].sort(key=lambda x: (x["logicalPath"], x["line"]))
+            scripts_involved = {
+                x["script"] for r in ("writers", "readers", "listeners") for x in roles[r]
+            }
+            cross_script = len(scripts_involved) >= 2 and bool(roles["writers"]) and bool(roles["readers"] or roles["listeners"])
+            out.append({
+                "key": key,
+                "scriptCount": len(scripts_involved),
+                "crossScriptBus": cross_script,
+                "writerCount": len(roles["writers"]),
+                "readerCount": len(roles["readers"]),
+                "listenerCount": len(roles["listeners"]),
+                "writers": roles["writers"][:24],
+                "readers": roles["readers"][:24],
+                "listeners": roles["listeners"][:24],
+            })
+        out.sort(key=lambda x: (not x["crossScriptBus"], -x["scriptCount"], -(x["writerCount"] + x["listenerCount"] + x["readerCount"]), x["key"]))
+        return out
+
+    all_classes.sort(key=lambda c: (c["isLibrary"], -c["requiredByCount"], -len(c["methods"]), c["name"], c["logicalPath"]))
+    low_readability.sort(key=lambda x: (-x["inDegree"], x["readabilityScore"], -x["anonLocals"], x["logicalPath"]))
+    missing_or_fallback.sort(key=lambda x: (-x["inDegree"], x["logicalPath"]))
+
+    top_assets = [
+        {"assetId": aid, "refCount": len(refs), "refs": refs}
+        for aid, refs in sorted(asset_xrefs.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:150]
+    ]
+
+    state_bus = {
+        "attributes": finalize_bus(attr_bus),
+        "tags": finalize_bus(tag_bus),
+    }
+    decompile_health = {
+        "uniqueScripts": scored_files,
+        "provenanceCounts": dict(sorted(provenance_counts.items())),
+        "averageReadability": round(score_sum / scored_files, 1) if scored_files else 0.0,
+        "totalAnonLocals": total_anon,
+        "missingOrFallbackCount": len(missing_or_fallback),
+        "missingOrFallback": missing_or_fallback[:60],
+        "lowReadabilityCritical": low_readability[:40],
+        "perScript": per_script_health,
+    }
+    return {
+        "stateBus": state_bus,
+        "classes": all_classes,
+        "assetXrefs": top_assets,
+        "decompileHealth": decompile_health,
+    }
