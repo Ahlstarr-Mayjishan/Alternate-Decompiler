@@ -207,7 +207,7 @@ fn read_ahl(path: &Path, cancel: &CancelToken) -> Result<Import> {
             let cache_key = item
                 .bytecode_hash
                 .filter(|h| !h.trim().is_empty())
-                .unwrap_or_else(|| item.node.id.clone());
+                .unwrap_or_else(|| crate::tovek::content_cache_key(&bc_path));
             result.bytecode_refs.insert(
                 item.node.id.clone(),
                 BytecodeRef {

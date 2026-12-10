@@ -254,6 +254,20 @@ pub fn resolve_sources(
     Ok(outcome)
 }
 
+/// Content-derived cache key (FNV-1a 64, no extra dependency) used when an export
+/// carries no `bytecodeHash`. Never falls back to a node id or script name, which
+/// can collide and make two different scripts share one decompile result.
+pub(crate) fn content_cache_key(path: &Path) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    if let Ok(bytes) = fs::read(path) {
+        for byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    format!("fnv-{hash:016x}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::config::{TempDirGuard, make_temp_dir};

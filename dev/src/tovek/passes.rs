@@ -384,7 +384,21 @@ fn invoke_decompile_folder_pass<'a>(
             FolderPassMode::NoSynthDispatcher => "tovek-pass2b",
         };
         let timeout = Duration::from_secs((group.len() as u64).clamp(60, 600));
-        let result = crate::process::run(&mut cmd, cancel, timeout, &log_dir, label)?;
+        let result = match crate::process::run(&mut cmd, cancel, timeout, &log_dir, label) {
+            Ok(result) => result,
+            Err(err) => {
+                // A timeout or spawn failure in one batch must not abort the whole convert:
+                // record the reason per script and let later passes (fallback chain, disasm) run.
+                cancel.check()?;
+                let reason = format!("Tovek {label} batch failed: {err}");
+                for item in group {
+                    outcome
+                        .errors
+                        .insert(item.cache_key.clone(), reason.clone());
+                }
+                return Ok(group.to_vec());
+            }
+        };
         let full_stderr = fs::read_to_string(log_dir.join(format!("{label}.stderr.log")))
             .unwrap_or_else(|_| String::from_utf8_lossy(&result.stderr).into_owned());
         let full_stdout = fs::read_to_string(log_dir.join(format!("{label}.stdout.log")))

@@ -160,7 +160,12 @@ impl TovekSummary {
         self.recovered_strict
             + self.recovered_dispatcher
             + self.recovered_fallback
-            + self.recovered_disasm
+    }
+
+    /// Scripts that only have a disassembly stub (not real decompiled source).
+    /// Reported separately so they are never counted as a successful recovery.
+    pub fn degraded(&self) -> usize {
+        self.recovered_disasm
     }
 }
 

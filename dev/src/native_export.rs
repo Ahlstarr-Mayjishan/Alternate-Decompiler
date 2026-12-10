@@ -184,7 +184,7 @@ pub fn convert_with_options(
                 .bytecode_hash
                 .clone()
                 .filter(|h| !h.trim().is_empty())
-                .unwrap_or_else(|| sanitize_component(&record.name));
+                .unwrap_or_else(|| crate::tovek::content_cache_key(&bc_path));
             jobs.push(BytecodeJob {
                 cache_key: cache_key.clone(),
                 bytecode_path: bc_path,
