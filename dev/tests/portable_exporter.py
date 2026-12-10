@@ -132,6 +132,13 @@ decompile=function() calls+=1; return "-- Failed to decompile" end''',
 assert(report.stats.degradedToBytecode==true and report.stats.bytecodeDumped>0 and report.stats.bytecodeAttached==#scripts)
 local attached=0;for _,n in ipairs(report.nodes) do if n.bytecodeFile then attached+=1;assert(files[report.outputDirectory.."/"..n.bytecodeFile]) end end
 assert(attached==#scripts)''')
+cases['auto_degrade_after_partial_success']=(
+ '''env.__AHL_EXPORT_OPTIONS.OutputRoot=nil;env.__AHL_EXPORT_OPTIONS.DegradeAfterFailures=3
+local calls=0
+local getscriptbytecode=function(n) return string.char(6,3,0,1)..tostring(n.Name) end
+decompile=function() calls+=1; if calls==1 then return "return 1" end; return "-- Failed to decompile" end''',
+ '''assert(calls==4,"Expected degrade after 1 success + 3 consecutive failures, got "..tostring(calls))
+assert(report.stats.degradedToBytecode==true and report.stats.decompiled==1 and report.stats.bytecodeDumped>0)''')
 cases['bytecode_only_mode']=(
  '''env.__AHL_EXPORT_OPTIONS.OutputRoot=nil;env.__AHL_EXPORT_OPTIONS.DecompileMode="bytecode"
 local getscriptbytecode=function(n) return string.char(6,3,0,1)..tostring(n.Name) end

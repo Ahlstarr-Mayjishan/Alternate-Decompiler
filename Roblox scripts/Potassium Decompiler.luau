@@ -578,7 +578,6 @@ local function collect(outputDirectory)
 						sourceStatus = "decompile_failed"
 						if
 							CONFIG.DecompileMode == "auto"
-							and stats.decompiled == 0
 							and outputDirectory ~= nil
 							and type(bytecode) == "string"
 							and #bytecode > 0
