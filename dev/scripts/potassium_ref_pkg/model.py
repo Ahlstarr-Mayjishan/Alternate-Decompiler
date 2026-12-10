@@ -151,6 +151,27 @@ def shorten(value, limit):
     return "".join(result)
 
 
+def shorten_path(path, limit):
+    """Shorten a Roblox logical path from the left so the leaf script/remote name stays intact."""
+    if utf16_len(path) <= limit:
+        return path
+    parts = [seg for seg in path.split("/") if seg]
+    if not parts:
+        return shorten(path, limit)
+    leaf = parts[-1]
+    if utf16_len(leaf) + 4 >= limit:
+        return ".../" + shorten(leaf, max(8, limit - 4))
+    kept = [leaf]
+    used = utf16_len(leaf) + 4
+    for seg in reversed(parts[:-1]):
+        need = utf16_len(seg) + 1
+        if used + need > limit:
+            break
+        kept.append(seg)
+        used += need
+    return ".../" + "/".join(reversed(kept))
+
+
 def safe_name(value):
     name = unicodedata.normalize("NFC", value)
     name = "".join("_" if ord(c) < 32 or c in '<>:"/\\|?*' else c for c in name).rstrip(" .") or "_"

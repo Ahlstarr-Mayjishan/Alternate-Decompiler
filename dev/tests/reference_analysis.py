@@ -1030,6 +1030,21 @@ return {}
         self.assertIn("```mermaid", graphs_md)
         self.assertIn("CombatState", graphs_md)
 
+        # Verify tail-preserving path shortening and duplicate remote leaf disambiguation
+        from potassium_ref_pkg.model import shorten_path
+        from potassium_ref_pkg.render import _disambiguate_remote_labels
+        short_lbl = shorten_path("StarterGui/MainGui/Frames/Shop/Tabs/Store/RotatingShopCore", 36)
+        self.assertTrue(short_lbl.startswith(".../"))
+        self.assertTrue(short_lbl.endswith("RotatingShopCore"))
+        self.assertLessEqual(len(short_lbl), 36)
+        disambig = _disambiguate_remote_labels([
+            "ReplicatedStorage/Events/Loot/LootObject",
+            "ReplicatedStorage/Events/Combat/Ping",
+            "ReplicatedStorage/Events/Map/Ping",
+            "ReplicatedStorage/Events/Map/Ping",
+        ])
+        self.assertEqual(disambig, ["LootObject", "Combat/Ping", "Map/Ping"])
+
 
 def benchmark(directory, count):
     fixture = Fixture(directory)

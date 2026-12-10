@@ -417,6 +417,67 @@ pub fn analyze(
     Ok(Outcome::Ready(summary.stats))
 }
 
+fn query_runner_cache_root() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("PotassiumRojoTUI")
+        .join("query-runner")
+}
+
+fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn query_bundle_hash() -> String {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    h = fnv1a_update(h, QUERY_SERVER);
+    for (rel, bytes) in QUERY_PKG_FILES {
+        h = fnv1a_update(h, rel.as_bytes());
+        h = fnv1a_update(h, bytes);
+    }
+    format!("{h:016x}")
+}
+
+fn ensure_cached_query_runner() -> Result<PathBuf, String> {
+    let dir = query_runner_cache_root().join(query_bundle_hash());
+    let ready = dir.join(".ready");
+    let script = dir.join("potassium_ref_query.py");
+    if ready.is_file() && script.is_file() {
+        return Ok(script);
+    }
+    fs::create_dir_all(&dir).map_err(|e| format!("Cannot create query cache dir: {e}"))?;
+    materialize_package(&dir, QUERY_PKG_FILES)?;
+    fs::write(&script, QUERY_SERVER).map_err(|e| format!("Cannot write query server: {e}"))?;
+    let _ = fs::write(&ready, b"ok");
+    Ok(script)
+}
+
+fn resolve_fast_python(app_dir: &Path, cancel: &CancelToken) -> Result<PathBuf, String> {
+    let cache_root = query_runner_cache_root();
+    let py_cache = cache_root.join("python-path.txt");
+    if let Ok(saved) = fs::read_to_string(&py_cache) {
+        let p = PathBuf::from(saved.trim());
+        if p.is_absolute() && p.is_file() {
+            return Ok(p);
+        }
+    }
+    let probe_stage =
+        std::env::temp_dir().join(format!("potassium-py-probe-{}", std::process::id()));
+    let _ = fs::create_dir_all(&probe_stage);
+    let found = interpreter(app_dir, &probe_stage, cancel);
+    let _ = fs::remove_dir_all(&probe_stage);
+    let exe = found?;
+    let _ = fs::create_dir_all(&cache_root);
+    let _ = fs::write(&py_cache, exe.to_string_lossy().as_bytes());
+    Ok(exe)
+}
+
 pub fn run_query_or_mcp(
     mode: &str,
     workspace: &Path,
@@ -426,36 +487,21 @@ pub fn run_query_or_mcp(
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let stage = std::env::temp_dir().join(format!(
-        "potassium-ref-query-{}-{nanos}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&stage).map_err(|e| format!("Cannot create staging dir: {e}"))?;
     let cancel = CancelToken::default();
-    let result = (|| -> Result<i32, String> {
-        let python = interpreter(&app_dir, &stage, &cancel)?;
-        materialize_package(&stage, QUERY_PKG_FILES)?;
-        let script = stage.join("potassium_ref_query.py");
-        fs::write(&script, QUERY_SERVER).map_err(|e| format!("Cannot write query server: {e}"))?;
-        let mut cmd = Command::new(python);
-        cmd.args(["-I", "-S", "-B"])
-            .arg(&script)
-            .arg(mode)
-            .arg(workspace);
-        for arg in extra_args {
-            cmd.arg(arg);
-        }
-        let status = cmd
-            .status()
-            .map_err(|e| format!("Failed to start reference query/MCP engine: {e}"))?;
-        Ok(status.code().unwrap_or(1))
-    })();
-    let _ = fs::remove_dir_all(&stage);
-    result
+    let python = resolve_fast_python(&app_dir, &cancel)?;
+    let script = ensure_cached_query_runner()?;
+    let mut cmd = Command::new(python);
+    cmd.args(["-I", "-S", "-B"])
+        .arg(&script)
+        .arg(mode)
+        .arg(workspace);
+    for arg in extra_args {
+        cmd.arg(arg);
+    }
+    let status = cmd
+        .status()
+        .map_err(|e| format!("Failed to start reference query/MCP engine: {e}"))?;
+    Ok(status.code().unwrap_or(1))
 }
 
 pub fn run_reindex(workspace: &Path, options: &Options) -> Result<Outcome, String> {

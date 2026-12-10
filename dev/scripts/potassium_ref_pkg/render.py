@@ -9,7 +9,24 @@ from urllib.parse import quote
 from .analyzer import _clean_inline
 from .diagrams import build_graphs_markdown
 from .graph import _is_library_node, _subsystem_name
-from .model import FORMAT, HEADER_LINES, PAGE_BYTES, VERSION, RefError, digest, json_bytes, md, safe_name, shorten, utf16_len
+from .model import FORMAT, HEADER_LINES, PAGE_BYTES, VERSION, RefError, digest, json_bytes, md, safe_name, shorten, shorten_path, utf16_len
+
+
+def _disambiguate_remote_labels(paths, limit=28):
+    """Return short remote labels; disambiguate duplicate leaf names with their parent segment."""
+    unique = list(dict.fromkeys(paths))
+    leaf_counts = collections.Counter(p.split("/")[-1] for p in unique)
+    labels = []
+    seen = set()
+    for p in unique:
+        parts = [seg for seg in p.split("/") if seg]
+        leaf = parts[-1] if parts else p
+        lbl = f"{parts[-2]}/{leaf}" if (leaf_counts[leaf] > 1 and len(parts) >= 2) else leaf
+        lbl = _clean_inline(lbl, limit)
+        if lbl not in seen:
+            seen.add(lbl)
+            labels.append(lbl)
+    return labels
 
 def write_file(directory, relative, data):
     path = directory / relative
@@ -215,7 +232,7 @@ def render(directory, export, graph, hashes):
             more = f" +{len(pitem['commands']) - 5}" if len(pitem["commands"]) > 5 else ""
             cmd_note = f"; commands: `{md(shown)}{more}`"
         proto_preview.append(
-            f"- **{md(shorten(pitem['logicalPath'], 110))}** ({md(pitem['className'])}) — "
+            f"- **{md(shorten_path(pitem['logicalPath'], 110))}** ({md(pitem['className'])}) — "
             f"{len(pitem['sends'])} send, {len(pitem['listeners'])} listen{cmd_note}"
         )
     if not proto_preview:
@@ -458,7 +475,7 @@ def render(directory, export, graph, hashes):
             more_e = f" +{hub['exportCount'] - 5}" if hub["exportCount"] > 5 else ""
             exp_txt = f" — exports: `{md(exps)}{more_e}`" if exps else ""
             brain_lines.append(
-                f"- [{md(shorten(hub['logicalPath'], 85))}]({quote(hub['readableFile'])}) "
+                f"- [{md(shorten_path(hub['logicalPath'], 85))}]({quote(hub['readableFile'])}) "
                 f"(used by **{hub['requiredByCount']}**, req {hub['requiresCount']}){exp_txt}"
             )
         if gameplay_hubs and library_hubs:
@@ -477,7 +494,7 @@ def render(directory, export, graph, hashes):
                 cmd_txt = f" — cmds: `{md(cmds)}`"
             inf_tag = " [inferred]" if pitem.get("inferred") else ""
             brain_lines.append(
-                f"- **{md(shorten(pitem['logicalPath'], 85))}** ({md(pitem['className'])}{inf_tag}, "
+                f"- **{md(shorten_path(pitem['logicalPath'], 85))}** ({md(pitem['className'])}{inf_tag}, "
                 f"{len(pitem['sends'])} send / {len(pitem['listeners'])} listen){cmd_txt}"
             )
         brain_lines.append("")
@@ -487,7 +504,7 @@ def render(directory, export, graph, hashes):
         for tbl in gameplay_tables[:8]:
             keys_s = ", ".join(_clean_inline(k, 20) for k in tbl["sampleKeys"][:5])
             brain_lines.append(
-                f"- [{md(shorten(tbl['logicalPath'], 85))}]({quote(tbl['readableFile'])}) "
+                f"- [{md(shorten_path(tbl['logicalPath'], 85))}]({quote(tbl['readableFile'])}) "
                 f"({tbl['entries']} entries" + (f": `{md(keys_s)}`" if keys_s else "") + ")"
             )
         brain_lines.append("")
@@ -548,17 +565,17 @@ def render(directory, export, graph, hashes):
     if top_gameplay_calls:
         call_block = ["## Cross-Module Function Call Hotspots (Gameplay)\n"]
         for (mod_path, sym), total_c in top_gameplay_calls[:60]:
-            call_block.append(f"- `{md(shorten(mod_path, 70))}.{md(_clean_inline(sym, 40))}` — {total_c} call(s) across {len(gameplay_call_callers[(mod_path, sym)])} script(s)")
+            call_block.append(f"- `{md(shorten_path(mod_path, 70))}.{md(_clean_inline(sym, 40))}` — {total_c} call(s) across {len(gameplay_call_callers[(mod_path, sym)])} script(s)")
         flow_entries.append("\n".join(call_block))
     if top_lib_calls:
         lib_block = ["## Library / Package Symbol Calls\n"]
         for (mod_path, sym), total_c in top_lib_calls[:25]:
-            lib_block.append(f"- `{md(shorten(mod_path, 70))}.{md(_clean_inline(sym, 40))}` — {total_c} call(s) across {len(lib_call_callers[(mod_path, sym)])} script(s)")
+            lib_block.append(f"- `{md(shorten_path(mod_path, 70))}.{md(_clean_inline(sym, 40))}` — {total_c} call(s) across {len(lib_call_callers[(mod_path, sym)])} script(s)")
         flow_entries.append("\n".join(lib_block))
     if dedup_signals:
         sig_block = ["## Gameplay, Combat & Physics Signals\n"]
         for sig, uses in sorted(dedup_signals.items(), key=lambda kv: (-len(kv[1]), kv[0])):
-            sample = ", ".join(f"{md(shorten(export.nodes[u['script']].logical, 60))}:{u['line']}" for u in uses[:6])
+            sample = ", ".join(f"{md(shorten_path(export.nodes[u['script']].logical, 60))}:{u['line']}" for u in uses[:6])
             extra = f" +{len(uses) - 6} more" if len(uses) > 6 else ""
             sig_block.append(f"- `{md(sig)}` ({len(uses)}): {sample}{extra}")
         flow_entries.append("\n".join(sig_block))
@@ -585,10 +602,11 @@ def render(directory, export, graph, hashes):
         flows_preview.append("## Top Input / UI / Loop -> Remote Chains\n")
         for fl in graph["flows"][:14]:
             trig_s = ", ".join(_clean_inline(t, 24) for t in fl["triggers"][:3]) or "direct"
-            rem_s = ", ".join(_clean_inline(r.split("/")[-1], 24) for r in fl["remotesSent"][:3]) or "none"
+            rem_labels = _disambiguate_remote_labels(fl["remotesSent"])
+            rem_s = ", ".join(rem_labels[:3]) or "none"
             c_tag = f" (+{fl['runtimeClones']}c)" if fl.get("runtimeClones") else ""
             flows_preview.append(
-                f"- [{md(shorten(fl['logicalPath'], 64))}]({quote(fl['readableFile'])}){c_tag} — "
+                f"- [{md(shorten_path(fl['logicalPath'], 64))}]({quote(fl['readableFile'])}){c_tag} — "
                 f"`{md(trig_s)}` -> `{md(rem_s)}`"
             )
         flows_preview.append("")
@@ -669,7 +687,7 @@ def render(directory, export, graph, hashes):
         more_m = f" +{len(c.get('methods', [])) - 6}" if len(c.get("methods", [])) > 6 else ""
         fld_s = ", ".join(c.get("fields", [])[:5])
         inh_s = f" extends `{md(c['inherits'])}`" if c.get("inherits") else ""
-        parts = [f"- **{md(_clean_inline(c['name'], 36))}**{inh_s} in [{md(shorten(c['logicalPath'], 64))}]({quote(c['readableFile'])}) (used by {c.get('requiredByCount', 0)})"]
+        parts = [f"- **{md(_clean_inline(c['name'], 36))}**{inh_s} in [{md(shorten_path(c['logicalPath'], 64))}]({quote(c['readableFile'])}) (used by {c.get('requiredByCount', 0)})"]
         if ctor_s:
             parts.append(f"ctor: `{md(_clean_inline(ctor_s, 60))}`")
         if meth_s:
