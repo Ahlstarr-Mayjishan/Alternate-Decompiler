@@ -61,7 +61,7 @@ fn main() {
              potassium-rojo-tui --convert [--no-tovek] [--no-tovek-update] <input> <empty-output-folder> [project-name]\n\
              potassium-rojo-tui --convert-native [--no-tovek] [--no-tovek-update] <native-export-dir> <empty-output-folder> [project-name]\n\
              potassium-rojo-tui --reindex <converted-workspace> [--spy-log <log.jsonl>] [--previous <old-ws>] [--watch <file>]\n\
-             potassium-rojo-tui --query <converted-workspace> <overview|clusters|remote|callers|trace|symbol|table|mechanic|flows|statebus|classes|dossier|health|search|slice> [args...]\n\
+             potassium-rojo-tui --query <converted-workspace> <overview|clusters|graph|path|impact|remote|callers|trace|symbol|table|mechanic|flows|statebus|classes|dossier|health|search|slice> [args...] [--compact]\n\
              potassium-rojo-tui --mcp <converted-workspace>\n\
              potassium-rojo-tui --update-tovek [--check]"
         );
@@ -285,7 +285,7 @@ fn main() {
     if raw_args.first().is_some_and(|a| a == "--query") {
         if raw_args.len() < 3 {
             eprintln!(
-                "--query requires <converted-workspace> and a subcommand (overview|clusters|remote|callers|trace|symbol|table|mechanic|flows|statebus|classes|dossier|health|search|slice)"
+                "--query requires <converted-workspace> and a subcommand (overview|clusters|graph|path|impact|remote|callers|trace|symbol|table|mechanic|flows|statebus|classes|dossier|health|search|slice)"
             );
             std::process::exit(2);
         }

@@ -48,6 +48,8 @@ payload schemas, handler signatures, and game mechanics into `_ref/`:
   argument shapes, handler parameter names, plus optional `[observed-runtime]` spy samples via
   `potassium-rojo-tui.exe --reindex <workspace> --spy-log <spy.jsonl>` +
   `scripts/Potassium Remote Spy.luau`).
+- `_ref/GRAPHS.md`: Syntax-verified Mermaid architecture graphs (Gameplay Subsystems, Active Remote
+  Network Topology, and Cross-Script State Bus Dataflow) with automatic referential-integrity checks.
 - `_ref/STATE-BUS.md` & `_ref/CLASSES.md`: Reactive Attribute & CollectionService Tag
   Writer -> Reader/Listener XREFs (IDA/dnSpy-style) and OOP Metatable Class Catalog
   (Il2CppDumper-style constructors, methods, fields, inheritance, and callers).
@@ -56,11 +58,12 @@ payload schemas, handler signatures, and game mechanics into `_ref/`:
   world intelligence snapshot).
 - `_ref/AGENT-QUICKSTART.md`: Ready-to-copy MCP JSON config and CLI query cheat sheet:
   - `potassium-rojo-tui.exe --mcp <converted-workspace>` (zero-dependency stdio MCP server exposing
-    15 tools: `get_game_brain`, `get_feature_clusters`, `get_remote_protocol`, `find_remote_callers_deep`,
+    18 compact-JSON tools: `get_game_brain`, `get_feature_clusters`, `render_subgraph`,
+    `find_shortest_path`, `analyze_impact`, `get_remote_protocol`, `find_remote_callers_deep`,
     `trace_dependencies`, `get_mechanics`, `get_execution_flows`, `get_state_bus`, `get_classes`,
     `get_script_dossier`, `get_decompile_health`, `find_symbol`, `inspect_data_table`,
     `search_scripts`, `read_script_lines`)
-  - `potassium-rojo-tui.exe --query <converted-workspace> <overview|clusters|remote|callers|trace|symbol|table|mechanic|flows|statebus|classes|dossier|health|search|slice>`
+  - `potassium-rojo-tui.exe --query <converted-workspace> <overview|clusters|graph|path|impact|remote|callers|trace|symbol|table|mechanic|flows|statebus|classes|dossier|health|search|slice> [--compact]`
   - `potassium-rojo-tui.exe --reindex <converted-workspace> [--spy-log <spy.jsonl>] [--previous <old-ws>]`
 - `_ref/INDEX.md`, `_ref/REMOTES.md`, `_ref/CHANGES.md`, `_ref/UNRESOLVED.md`, `_ref/graph.json`.
 Press `I` for full details, `L` for logs, `Esc` to cancel safely.

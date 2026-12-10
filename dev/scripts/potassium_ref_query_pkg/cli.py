@@ -7,12 +7,22 @@ from .index import GameRefIndex, QueryError
 from .mcp import serve_mcp
 
 def run_cli_query(workspace: str | Path, subargs: list[str]) -> int:
+    compact = False
+    filtered = []
+    for arg in subargs:
+        if arg == "--compact":
+            compact = True
+        else:
+            filtered.append(arg)
+    subargs = filtered
     if not subargs or subargs[0] in {"-h", "--help", "help"}:
         print(
-            "Commands: overview | clusters [limit] | remote [filter] | callers <remote> [depth] | "
-            "trace <script> [depth] | symbol <name> | mechanic [category] [filter] | flows [filter] | "
-            "statebus [filter] [limit] | classes [filter] [limit] | dossier <script> | health [filter] | "
-            "table <module> [key-filter] [limit] | search <regex> [limit] | slice <script> [start] [end]"
+            "Commands: overview | clusters [limit] | graph <target> [depth] [compact|mermaid|json] [max_nodes] | "
+            "path <from> <to> [max_hops] | impact <target> [depth] [both|upstream|downstream] | "
+            "remote [filter] | callers <remote> [depth] | trace <script> [depth] | symbol <name> | "
+            "mechanic [category] [filter] | flows [filter] | statebus [filter] [limit] | classes [filter] [limit] | "
+            "dossier <script> | health [filter] | table <module> [key-filter] [limit] | search <regex> [limit] | "
+            "slice <script> [start] [end] [--compact]"
         )
         return 0
     index = GameRefIndex(workspace)
@@ -22,6 +32,23 @@ def run_cli_query(workspace: str | Path, subargs: list[str]) -> int:
         out = index.get_game_brain()
     elif cmd in {"cluster", "clusters", "features"}:
         out = index.get_feature_clusters(int(rest[0]) if rest else 16)
+    elif cmd in {"graph", "subgraph", "mermaid"}:
+        if not rest:
+            raise QueryError("graph requires a script, remote, attribute, or tag substring")
+        depth = int(rest[1]) if len(rest) > 1 else 2
+        fmt = rest[2] if len(rest) > 2 else ("mermaid" if cmd == "mermaid" else "compact")
+        max_n = int(rest[3]) if len(rest) > 3 else 24
+        out = index.render_subgraph(rest[0], depth, fmt, max_n)
+    elif cmd in {"path", "shortest-path", "route"}:
+        if len(rest) < 2:
+            raise QueryError("path requires <source> and <target> substrings")
+        out = index.find_shortest_path(rest[0], rest[1], int(rest[2]) if len(rest) > 2 else 6)
+    elif cmd in {"impact", "blast", "radius"}:
+        if not rest:
+            raise QueryError("impact requires a script, remote, attribute, or tag substring")
+        depth = int(rest[1]) if len(rest) > 1 else 3
+        direction = rest[2] if len(rest) > 2 else "both"
+        out = index.analyze_impact(rest[0], depth, direction)
     elif cmd in {"remote", "remotes", "protocol"}:
         out = index.get_remote_protocol(rest[0] if rest else "", int(rest[1]) if len(rest) > 1 else 10)
     elif cmd in {"callers", "deep-callers", "chain"}:
@@ -70,7 +97,10 @@ def run_cli_query(workspace: str | Path, subargs: list[str]) -> int:
         out = index.read_script_lines(rest[0], start, end)
     else:
         raise QueryError(f"Unknown query command: {cmd}")
-    print(json.dumps(out, ensure_ascii=False, indent=2))
+    if compact:
+        print(json.dumps(out, ensure_ascii=False, separators=(",", ":")))
+    else:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0
 
 

@@ -178,6 +178,49 @@ MCP_TOOLS = [
             },
         },
     },
+    {
+        "name": "render_subgraph",
+        "description": "Draw a verified, token-minimal N-hop subgraph (compact 1-line arrows and syntax-safe Mermaid flowchart) around ANY Script, Remote/Bindable, Attribute, or Tag across require, remote, and state-bus edges.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Script, Remote, Attribute, or Tag name/path substring."},
+                "depth": {"type": "integer", "description": "Neighborhood hop depth 1..4 (default 2).", "default": 2},
+                "format": {"type": "string", "enum": ["compact", "mermaid", "json"], "description": "Output format (default 'compact' for lowest token usage).", "default": "compact"},
+                "max_nodes": {"type": "integer", "description": "Max nodes to include (4..60, default 24).", "default": 24},
+                "include_libraries": {"type": "boolean", "description": "Include Packages/React library nodes (default false).", "default": False},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "find_shortest_path",
+        "description": "Find the exact shortest causal/dependency path between ANY two entities (Script, Remote, Attribute, or Tag) across require, remote, and state-bus edges, with compact steps and syntax-safe Mermaid diagram.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source": {"type": "string", "description": "Starting entity name or path substring."},
+                "target": {"type": "string", "description": "Destination entity name or path substring."},
+                "max_hops": {"type": "integer", "description": "Maximum hop budget 1..10 (default 6).", "default": 6},
+                "undirected": {"type": "boolean", "description": "Allow traversing edges in either direction immediately (default false; auto-falls back if directed path missing).", "default": False},
+            },
+            "required": ["source", "target"],
+        },
+    },
+    {
+        "name": "analyze_impact",
+        "description": "Compute exact upstream callers and downstream dependencies/remotes/state-bus blast radius for any Script, Remote, Attribute, or Tag, layered by hop distance with a compact Mermaid diagram.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Target Script, Remote, Attribute, or Tag substring."},
+                "depth": {"type": "integer", "description": "Max hop depth 1..5 (default 3).", "default": 3},
+                "direction": {"type": "string", "enum": ["both", "upstream", "downstream"], "description": "Impact direction (default 'both').", "default": "both"},
+                "include_libraries": {"type": "boolean", "description": "Include Packages/ library nodes (default false).", "default": False},
+            },
+            "required": ["query"],
+        },
+    },
 ]
 
 
@@ -212,6 +255,28 @@ def _dispatch_tool(index: GameRefIndex, name: str, args: dict) -> dict:
         return index.get_script_dossier(str(args.get("script", "")))
     if name == "get_decompile_health":
         return index.get_decompile_health(str(args.get("query", "")), int(args.get("limit", 30)))
+    if name == "render_subgraph":
+        return index.render_subgraph(
+            str(args.get("query", "")),
+            int(args.get("depth", 2)),
+            str(args.get("format", "compact")),
+            int(args.get("max_nodes", 24)),
+            bool(args.get("include_libraries", False)),
+        )
+    if name == "find_shortest_path":
+        return index.find_shortest_path(
+            str(args.get("source", "")),
+            str(args.get("target", "")),
+            int(args.get("max_hops", 6)),
+            bool(args.get("undirected", False)),
+        )
+    if name == "analyze_impact":
+        return index.analyze_impact(
+            str(args.get("query", "")),
+            int(args.get("depth", 3)),
+            str(args.get("direction", "both")),
+            bool(args.get("include_libraries", False)),
+        )
     raise QueryError(f"Unknown tool: {name}")
 
 
@@ -256,7 +321,7 @@ def serve_mcp(workspace: str | Path) -> int:
     index = GameRefIndex(workspace)
     stdin = sys.stdin.buffer
     stdout = sys.stdout.buffer
-    doc_names = ("GAME-BRAIN.md", "FLOWS.md", "PROTOCOL.md", "STATE-BUS.md", "CLASSES.md", "MECHANICS.md", "REMOTES.md", "INDEX.md", "AGENT-QUICKSTART.md")
+    doc_names = ("GAME-BRAIN.md", "GRAPHS.md", "FLOWS.md", "PROTOCOL.md", "STATE-BUS.md", "CLASSES.md", "MECHANICS.md", "REMOTES.md", "INDEX.md", "AGENT-QUICKSTART.md")
 
     while True:
         try:
@@ -288,7 +353,8 @@ def serve_mcp(workspace: str | Path) -> int:
                 tname = params.get("name", "")
                 targs = params.get("arguments") or {}
                 data = _dispatch_tool(index, tname, targs)
-                result = {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}], "isError": False}
+                # Use compact JSON encoding to minimize LLM token consumption per MCP tool call.
+                result = {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, separators=(",", ":"))}], "isError": False}
             elif method == "resources/list":
                 resources = []
                 for dname in doc_names:

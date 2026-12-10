@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 from urllib.parse import quote
 from .analyzer import _clean_inline
+from .diagrams import build_graphs_markdown
 from .graph import _is_library_node, _subsystem_name
 from .model import FORMAT, HEADER_LINES, PAGE_BYTES, VERSION, RefError, digest, json_bytes, md, safe_name, shorten, utf16_len
 
@@ -411,12 +412,13 @@ def render(directory, export, graph, hashes):
     brain += (
         "\n## Start Here (Recommended Agent Reading Order)\n\n"
         "1. [GAME-BRAIN.md](GAME-BRAIN.md) — Core hub modules, subsystem map, top remotes, and data tables (this file).\n"
-        "2. [FLOWS.md](FLOWS.md) — End-to-end Input/UI/Loop -> Remote chains, cross-module call graph hotspots, and combat/physics signals.\n"
-        "3. [PROTOCOL.md](PROTOCOL.md) — Client/server remote contracts, literal command strings, payload shapes, and handler signatures.\n"
-        "4. [STATE-BUS.md](STATE-BUS.md) · [CLASSES.md](CLASSES.md) — Reactive Attribute/Tag Writer->Reader XREFs & OOP metatable class catalog.\n"
-        "5. [MECHANICS.md](MECHANICS.md) — CollectionService tags, runtime attributes, controls/keybinds, RunService loops, and config tables.\n"
-        "6. [AGENT-QUICKSTART.md](AGENT-QUICKSTART.md) — 15-tool MCP server (`--mcp`) & sub-second CLI (`--query`, `--polish`, `--inspect-bytecode`).\n"
-        "7. [REMOTES.md](REMOTES.md) · [INDEX.md](INDEX.md) · [CHANGES.md](CHANGES.md) · [UNRESOLVED.md](UNRESOLVED.md).\n\n"
+        "2. [GRAPHS.md](GRAPHS.md) — Verified Mermaid architecture graphs (Subsystems, Remote Network Topology, State Bus Dataflow).\n"
+        "3. [FLOWS.md](FLOWS.md) — End-to-end Input/UI/Loop -> Remote chains, cross-module call graph hotspots, and combat/physics signals.\n"
+        "4. [PROTOCOL.md](PROTOCOL.md) — Client/server remote contracts, literal command strings, payload shapes, and handler signatures.\n"
+        "5. [STATE-BUS.md](STATE-BUS.md) · [CLASSES.md](CLASSES.md) — Reactive Attribute/Tag Writer->Reader XREFs & OOP metatable class catalog.\n"
+        "6. [MECHANICS.md](MECHANICS.md) — CollectionService tags, runtime attributes, controls/keybinds, RunService loops, and config tables.\n"
+        "7. [AGENT-QUICKSTART.md](AGENT-QUICKSTART.md) — 18-tool MCP server (`--mcp`) & sub-second CLI (`--query`, `--polish`, `--inspect-bytecode`).\n"
+        "8. [REMOTES.md](REMOTES.md) · [INDEX.md](INDEX.md) · [CHANGES.md](CHANGES.md) · [UNRESOLVED.md](UNRESOLVED.md).\n\n"
     )
     brain_lines = []
     # Subsystem Mermaid Flowchart (top 14 deduplicated edges by traffic)
@@ -679,12 +681,20 @@ def render(directory, export, graph, hashes):
         cls_preview.append("- No `.__index` OOP metatable classes detected in this export.")
     write_file(directory, "CLASSES.md", bounded_preview(cls_doc, cls_preview))
 
+    # --- AI-Agent Suite: GRAPHS.md (Verified Mermaid Architecture Diagrams) ---
+    write_file(
+        directory,
+        "GRAPHS.md",
+        build_graphs_markdown(export, graph, _subsystem_name, _is_library_node, bounded_preview),
+    )
+
     # --- AI-Agent Suite: AGENT-QUICKSTART.md ---
     quickstart = (
-        "# AI Agent Quickstart (15-Tool MCP, CLI Query & Bytecode Intel)\n\n"
+        "# AI Agent Quickstart (18-Tool MCP, Verified Graphs & Bytecode Intel)\n\n"
         "This workspace includes an indexed static knowledge graph (`graph.json`) and line-mapped readable scripts (`readable/`).\n\n"
         "## 1. Fast Reading Order (Zero Tooling Needed)\n\n"
         "- [GAME-BRAIN.md](GAME-BRAIN.md) — Architecture map, PageRank core hub modules, decompile health, top remotes, data tables.\n"
+        "- [GRAPHS.md](GRAPHS.md) — Verified Mermaid diagrams: Gameplay Subsystems, Remote Network Topology, State Bus Dataflow.\n"
         "- [FLOWS.md](FLOWS.md) — Input/UI/Loop -> Remote chains and cross-module call graph hotspots.\n"
         "- [PROTOCOL.md](PROTOCOL.md) — Remote payload shapes, literal command strings, and handler parameter names.\n"
         "- [STATE-BUS.md](STATE-BUS.md) — Reactive Attribute & CollectionService Tag Writer -> Reader/Listener XREFs.\n"
@@ -702,19 +712,19 @@ def render(directory, export, graph, hashes):
         "  }\n"
         "}\n"
         "```\n\n"
-        "Exposed MCP tools (15): `get_game_brain`, `get_feature_clusters`, `get_remote_protocol`, `find_remote_callers_deep`, "
-        "`trace_dependencies`, `get_mechanics`, `get_execution_flows`, `get_state_bus`, `get_classes`, `get_script_dossier`, "
-        "`get_decompile_health`, `find_symbol`, `inspect_data_table`, `search_scripts`, `read_script_lines`.\n\n"
-        "## 3. Instant CLI Queries, Polishing & Bytecode CFG Inspection\n\n"
+        "Exposed MCP tools (18): `get_game_brain`, `get_feature_clusters`, `render_subgraph`, `find_shortest_path`, "
+        "`analyze_impact`, `get_remote_protocol`, `find_remote_callers_deep`, `trace_dependencies`, `get_mechanics`, "
+        "`get_execution_flows`, `get_state_bus`, `get_classes`, `get_script_dossier`, `get_decompile_health`, "
+        "`find_symbol`, `inspect_data_table`, `search_scripts`, `read_script_lines`.\n\n"
+        "## 3. Token-Minimal CLI Queries, Graphs, Polishing & Bytecode CFG\n\n"
         "```powershell\n"
-        "potassium-rojo-tui.exe --query <workspace> overview\n"
-        "potassium-rojo-tui.exe --query <workspace> dossier <script-substring>\n"
+        "potassium-rojo-tui.exe --query <workspace> graph <target> 2 mermaid\n"
+        "potassium-rojo-tui.exe --query <workspace> path <from-script> <to-remote>\n"
+        "potassium-rojo-tui.exe --query <workspace> impact <module-or-attr> 3\n"
+        "potassium-rojo-tui.exe --query <workspace> dossier <script-substring> --compact\n"
         "potassium-rojo-tui.exe --query <workspace> statebus [attribute-or-tag]\n"
         "potassium-rojo-tui.exe --query <workspace> classes [class-filter]\n"
         "potassium-rojo-tui.exe --query <workspace> health\n"
-        "potassium-rojo-tui.exe --query <workspace> clusters\n"
-        "potassium-rojo-tui.exe --query <workspace> callers <remote-substring> 3\n"
-        "potassium-rojo-tui.exe --query <workspace> table <DataModule> <key-filter>\n"
         "potassium-rojo-tui.exe --polish <workspace> [--in-place | --out <clean-dir>]\n"
         "potassium-rojo-tui.exe --inspect-bytecode <file.bin> [--cfg] [--json]\n"
         "```\n\n"
@@ -750,7 +760,7 @@ def render(directory, export, graph, hashes):
         write_file(directory, node.readable, body)
     write_file(directory, "graph.json", json_bytes(graph))
     write_file(directory, "hashes.json", json_bytes(hashes))
-    for name in ("INDEX.md", "REMOTES.md", "CHANGES.md", "GAME-BRAIN.md", "PROTOCOL.md", "MECHANICS.md", "FLOWS.md", "STATE-BUS.md", "CLASSES.md", "AGENT-QUICKSTART.md"):
+    for name in ("INDEX.md", "REMOTES.md", "CHANGES.md", "GAME-BRAIN.md", "GRAPHS.md", "PROTOCOL.md", "MECHANICS.md", "FLOWS.md", "STATE-BUS.md", "CLASSES.md", "AGENT-QUICKSTART.md"):
         if (directory / name).stat().st_size > PAGE_BYTES:
             raise RefError(f"Summary {name} exceeds the 10000-byte document budget")
     actual = sum(1 for path in (directory / "readable").rglob("*.luau") if path.is_file()) if export.scripts else 0

@@ -784,7 +784,7 @@ return {}
         proc = subprocess.run([sys.executable, str(query_script), "mcp", str(self.fixture.root)], input=stdin_jsonl, capture_output=True, text=True, check=True)
         responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
         self.assertEqual([r["id"] for r in responses], [1, 2, 3, 4, 5])
-        self.assertEqual(len(responses[1]["result"]["tools"]), 15)
+        self.assertEqual(len(responses[1]["result"]["tools"]), 18)
         self.assertIn("DoSwing", responses[2]["result"]["content"][0]["text"])
         self.assertIn("Game Brain", responses[4]["result"]["contents"][0]["text"])
 
@@ -1007,19 +1007,28 @@ return {}
         self.assertIn("CombatState", (self.fixture.root / "_ref/STATE-BUS.md").read_text(encoding="utf-8"))
         self.assertIn("Signal", (self.fixture.root / "_ref/CLASSES.md").read_text(encoding="utf-8"))
 
-        # Verify new CLI query tools: statebus, classes, dossier, health
+        # Verify new CLI query tools: statebus, classes, dossier, health, graph, path, impact, --compact
         query_script = ROOT / "scripts/potassium_ref_query.py"
         for subcmd, needle in (
             (["statebus", "CombatState"], "crossScriptBus"),
             (["classes", "Signal"], "Connections"),
             (["dossier", "Signal"], "functionOutline"),
             (["health"], "provenanceCounts"),
+            (["graph", "CombatState", "2", "compact", "--compact"], "flowchart LR"),
+            (["path", "Signal", "HudConsumer"], "CombatState"),
+            (["impact", "Signal", "2"], "upstreamCount"),
         ):
             proc = subprocess.run(
                 [sys.executable, str(query_script), "query", str(self.fixture.root), *subcmd],
                 capture_output=True, text=True, check=True,
             )
             self.assertIn(needle, proc.stdout)
+
+        # Verify GRAPHS.md generated with PASS integrity and strictly quoted Mermaid labels
+        graphs_md = (self.fixture.root / "_ref/GRAPHS.md").read_text(encoding="utf-8")
+        self.assertIn("Graph integrity: **PASS**", graphs_md)
+        self.assertIn("```mermaid", graphs_md)
+        self.assertIn("CombatState", graphs_md)
 
 
 def benchmark(directory, count):

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+from .graph_ops import TypedGraph
 import stat
 
 VERSION = "1.0.0"
@@ -778,5 +779,40 @@ class GameRefIndex:
             "functionOutline": fn_outline,
             "otherMatches": [m["logicalPath"] for m in matched[1:]],
         }
+
+    def _typed_graph(self) -> TypedGraph:
+        tg = getattr(self, "_cached_typed_graph", None)
+        if tg is None:
+            tg = TypedGraph(self.graph)
+            self._cached_typed_graph = tg
+        return tg
+
+    def render_subgraph(
+        self,
+        query: str,
+        depth: int = 2,
+        fmt: str = "compact",
+        max_nodes: int = 24,
+        include_libraries: bool = False,
+    ) -> dict:
+        return self._typed_graph().render_subgraph(query, depth, fmt, max_nodes, include_libraries)
+
+    def find_shortest_path(
+        self,
+        src_query: str,
+        dst_query: str,
+        max_hops: int = 6,
+        undirected: bool = False,
+    ) -> dict:
+        return self._typed_graph().find_shortest_path(src_query, dst_query, max_hops, undirected)
+
+    def analyze_impact(
+        self,
+        query: str,
+        depth: int = 3,
+        direction: str = "both",
+        include_libraries: bool = False,
+    ) -> dict:
+        return self._typed_graph().analyze_impact(query, depth, direction, include_libraries)
 
 

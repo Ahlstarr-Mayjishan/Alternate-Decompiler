@@ -40,13 +40,15 @@ dev/
     │   ├── analyzer.py           # File analysis, barrel re-exports, spy-log merge, gameContext
     │   ├── semantics.py          # State Bus XREFs, OOP Class Catalog, Asset XREFs, Decompile Health
     │   ├── graph.py              # Call graph, PageRank hubs, execution flows, diffs
-    │   ├── render.py             # GAME-BRAIN, FLOWS, PROTOCOL, STATE-BUS, CLASSES, MECHANICS
+    │   ├── diagrams.py           # Syntax-verified Mermaid diagrams & integrity check (GRAPHS.md)
+    │   ├── render.py             # GAME-BRAIN, GRAPHS, FLOWS, PROTOCOL, STATE-BUS, CLASSES, MECHANICS
     │   └── storage.py            # Atomic JSON/Markdown writers, watch mode, CLI orchestration
     ├── potassium_ref_query.py    # Thin entrypoint for --query and --mcp
-    └── potassium_ref_query_pkg/  # 15-tool AI query engine + stdio MCP server
+    └── potassium_ref_query_pkg/  # 18-tool AI query engine + compact stdio MCP server
+        ├── graph_ops.py          # TypedGraph: render_subgraph, find_shortest_path, analyze_impact
         ├── index.py              # WorkspaceIndex (clusters, callers, table, statebus, classes, dossier, health)
-        ├── mcp.py                # JSON-RPC 2.0 stdio MCP server (15 tools + 9 resources)
-        └── cli.py                # CLI dispatch (`--query <ws> <subcommand>`)
+        ├── mcp.py                # Compact JSON-RPC 2.0 stdio MCP server (18 tools + 10 resources)
+        └── cli.py                # CLI dispatch (`--query <ws> <subcommand> [--compact]`)
 ```
 
 ## Build & Verification
