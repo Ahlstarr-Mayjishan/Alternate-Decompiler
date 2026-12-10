@@ -14,6 +14,7 @@ use std::{
 };
 
 const ANALYZER: &[u8] = include_bytes!("../../../scripts/potassium_ref.py");
+const LIVE_RECEIVER: &[u8] = include_bytes!("../../../scripts/potassium_live.py");
 const ANALYZER_PKG_FILES: &[(&str, &[u8])] = &[
     (
         "potassium_ref_pkg/__init__.py",
@@ -656,5 +657,115 @@ mod tests {
         );
         fs::remove_file(launcher).unwrap();
         fs::remove_dir(directory).unwrap();
+    }
+}
+
+/// A running live-mode receiver (`potassium_live.py`). Dropping it stops the receiver.
+pub struct LiveSession {
+    child: std::process::Child,
+    pub out: PathBuf,
+}
+
+impl LiveSession {
+    /// `Some(exit status text)` once the receiver has exited.
+    pub fn exited(&mut self) -> Option<String> {
+        match self.child.try_wait() {
+            Ok(Some(status)) => Some(status.to_string()),
+            Ok(None) => None,
+            Err(error) => Some(error.to_string()),
+        }
+    }
+}
+
+impl Drop for LiveSession {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Output folder for a live source folder, kept beside it so one live game maps to one output.
+pub fn live_output_for(folder: &Path) -> PathBuf {
+    let name = folder
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "live".to_owned());
+    folder.with_file_name(format!("{name}-live-out"))
+}
+
+pub fn start_live(
+    folder: &Path,
+    application: &Path,
+    logs: &Path,
+    cancel: &CancelToken,
+) -> Result<LiveSession, String> {
+    use std::os::windows::process::CommandExt;
+    let python = interpreter(application, logs, cancel)?;
+    fs::create_dir_all(logs).map_err(|error| error.to_string())?;
+    let script = logs.join("potassium_live.py");
+    fs::write(&script, LIVE_RECEIVER)
+        .map_err(|error| format!("Cannot prepare live receiver: {error}"))?;
+    let out = live_output_for(folder);
+    let log =
+        fs::File::create(logs.join("live-receiver.log")).map_err(|error| error.to_string())?;
+    let log_err = log.try_clone().map_err(|error| error.to_string())?;
+    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    let child = Command::new(python)
+        .args(["-I", "-S", "-B"])
+        .arg(&script)
+        .arg(folder)
+        .arg("--out")
+        .arg(&out)
+        .arg("--exe")
+        .arg(crate::mcp_setup::normalize_portable_path(&exe))
+        .args(["--ws-port", "47831"])
+        .current_dir(logs)
+        .stdin(std::process::Stdio::null())
+        .stdout(log)
+        .stderr(log_err)
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .map_err(|error| format!("Cannot start live receiver: {error}"))?;
+    Ok(LiveSession { child, out })
+}
+
+/// One-line summary from `live-status.json`, or `None` before the first generation exists.
+pub fn live_status(out: &Path) -> Option<String> {
+    let value: serde_json::Value =
+        serde_json::from_slice(&fs::read(out.join("live-status.json")).ok()?).ok()?;
+    Some(format!(
+        "generation {} - {} scripts, {} remotes - {}",
+        value.get("generation")?.as_u64()?,
+        value.get("scripts")?.as_u64()?,
+        value.get("remotes")?.as_u64()?,
+        value.get("workspace")?.as_str()?
+    ))
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+
+    #[test]
+    fn live_output_sits_beside_source_folder() {
+        let out = live_output_for(Path::new(r"C:\ws\AHL LiveS-456"));
+        assert_eq!(out, PathBuf::from(r"C:\ws\AHL LiveS-456-live-out"));
+    }
+
+    #[test]
+    fn live_status_summarises_generation_file() {
+        let dir = std::env::temp_dir().join(format!("live-status-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(live_status(&dir), None);
+        fs::write(
+            dir.join("live-status.json"),
+            br#"{"generation":2,"remotes":5,"scripts":9,"workspace":"gen-000002"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            live_status(&dir).as_deref(),
+            Some("generation 2 - 9 scripts, 5 remotes - gen-000002")
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -98,6 +98,8 @@ pub(crate) struct App {
     pub(crate) export_cancel: Option<CancelToken>,
     pub(crate) tovek_update_rx: Option<Receiver<Result<UpdateOutcome, String>>>,
     pub(crate) tovek_update_cancel: Option<CancelToken>,
+    pub(crate) live: Option<reference::LiveSession>,
+    pub(crate) live_checked: Instant,
     pub(crate) tovek_enabled: bool,
     pub(crate) tovek_auto_update: bool,
     pub(crate) last_log: Option<PathBuf>,
@@ -359,6 +361,8 @@ impl App {
             export_updates: None,
             export_cancel: None,
             tovek_update_rx: None,
+            live: None,
+            live_checked: Instant::now(),
             tovek_update_cancel: None,
             tovek_enabled,
             tovek_auto_update,
@@ -705,6 +709,77 @@ impl App {
         });
         self.export_updates = Some(receive);
         self.export_cancel = Some(cancel);
+    }
+
+    /// V: start or stop live mode for the focused (or current) native-export folder.
+    pub(crate) fn toggle_live(&mut self) {
+        if self.live.take().is_some() {
+            self.status = "Live mode stopped.".to_owned();
+            self.dirty = true;
+            return;
+        }
+        let folder = self
+            .focused_entry()
+            .filter(|entry| entry.is_dir && entry.label != "..")
+            .map(|entry| entry.path.clone())
+            .filter(|path| rbxl_script_extractor::native_export::is_native_export(path))
+            .or_else(|| {
+                self.config
+                    .manifest_path
+                    .clone()
+                    .and_then(|path| rbxl_script_extractor::native_export::resolve_root(&path))
+            });
+        let Some(folder) = folder else {
+            self.status = "Live: select a live export folder (run Potassium Live.luau in-game first; it writes workspace/AHL Live/<game>).".to_owned();
+            self.dirty = true;
+            return;
+        };
+        let application = env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| self.workspace.clone());
+        let logs = env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(env::temp_dir)
+            .join("PotassiumRojoTUI")
+            .join("live");
+        match reference::start_live(&folder, &application, &logs, &CancelToken::default()) {
+            Ok(session) => {
+                self.status = format!(
+                    "Live ON: {} -> {} (V to stop)",
+                    folder.display(),
+                    session.out.display()
+                );
+                self.live = Some(session);
+                self.live_checked = Instant::now() - Duration::from_secs(10);
+            }
+            Err(error) => self.status = format!("Live failed: {error}"),
+        }
+        self.dirty = true;
+    }
+
+    pub(crate) fn poll_live(&mut self) {
+        let Some(session) = &mut self.live else {
+            return;
+        };
+        if let Some(exit) = session.exited() {
+            self.status = format!(
+                "Live receiver stopped ({exit}); log in %LOCALAPPDATA%\\PotassiumRojoTUI\\live."
+            );
+            self.live = None;
+            self.dirty = true;
+            return;
+        }
+        if self.live_checked.elapsed() >= Duration::from_secs(2) {
+            self.live_checked = Instant::now();
+            let summary = reference::live_status(&session.out)
+                .unwrap_or_else(|| "waiting for first generation".to_owned());
+            let text = format!("Live: {summary} (V to stop)");
+            if self.status != text {
+                self.status = text;
+                self.dirty = true;
+            }
+        }
     }
 
     pub(crate) fn start_tovek_update(&mut self) {
@@ -1079,10 +1154,10 @@ impl App {
         rows[footer_top + 2] = if self.loading_since.is_some() {
             "  Esc cancel safely   I details   L full log   Hover / wheel browse".to_owned()
         } else if width < 142 {
-            "  1 src drive  2 out drive  D drives  Tab pane  S output  C export  T tovek  I details"
+            "  1 src drive  2 out drive  D drives  Tab pane  S output  C export  T tovek  V live  I details"
                 .to_owned()
         } else {
-            "  1 src drive  2 out drive  D drives  Tab pane  Enter open  ← back  S output  C export  T tovek  U update  I details  L log  R refresh  Q quit"
+            "  1 src drive  2 out drive  D drives  Tab pane  Enter open  ← back  S output  C export  T tovek  U update  V live  I details  L log  R refresh  Q quit"
                 .to_owned()
         };
 
@@ -1341,6 +1416,7 @@ pub(crate) fn main_loop() -> io::Result<()> {
     while !app.should_quit {
         app.poll_export();
         app.poll_tovek_update();
+        app.poll_live();
         app.poll_preview();
         app.poll_browser();
         app.poll_settings();

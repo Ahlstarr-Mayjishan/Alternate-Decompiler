@@ -158,6 +158,9 @@ impl App {
             Key::Character('u') | Key::Character('U') => {
                 self.start_tovek_update();
             }
+            Key::Character('v') | Key::Character('V') => {
+                self.toggle_live();
+            }
             Key::Escape => {
                 if self.loading_since.is_some() {
                     if let Some(cancel) = &self.export_cancel {

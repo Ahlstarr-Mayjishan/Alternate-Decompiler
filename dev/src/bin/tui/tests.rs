@@ -53,6 +53,8 @@ fn test_app() -> App {
         export_cancel: None,
         tovek_update_rx: None,
         tovek_update_cancel: None,
+        live: None,
+        live_checked: std::time::Instant::now(),
         tovek_enabled: true,
         tovek_auto_update: false,
         last_log: None,

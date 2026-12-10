@@ -133,10 +133,12 @@ def next_generation(out):
     return max(numbers, default=0) + 1
 
 
-def run_exe(exe, args, log):
+def run_exe(exe, args, log, capture=None):
     result = subprocess.run([str(exe), *map(str, args)], capture_output=True, text=True, encoding="utf-8", errors="replace")
     if result.returncode != 0:
         log(f"exe failed ({result.returncode}): {(result.stderr or result.stdout).strip()[:400]}")
+    elif capture is not None:
+        write_atomic(capture, result.stdout)
     return result.returncode == 0
 
 
@@ -154,8 +156,9 @@ def build_generation(live, out, exe, keep, log):
         return None
     previous = out / f"gen-{number - 1:06d}"
     if previous.is_dir():
-        # Incremental diff report (CHANGES.md) against the previous generation; hashes dedupe unchanged scripts.
-        run_exe(exe, ["--reindex", target, "--previous", previous], log)
+        # convert-native already analysed this generation; a second full analysis (--reindex --previous)
+        # roughly doubled build time, so only the cheap graph diff is computed here.
+        run_exe(exe, ["--diff", previous, target, "--md"], log, capture=out / "live-diff.md")
     status = {"generation": number, "workspace": name, "scripts": len(scripts), "remotes": len(remotes)}
     write_atomic(out / "live-status.json", dumps(status) + "\n")
     for old in sorted(out.glob("gen-[0-9][0-9][0-9][0-9][0-9][0-9]"))[:-keep]:
