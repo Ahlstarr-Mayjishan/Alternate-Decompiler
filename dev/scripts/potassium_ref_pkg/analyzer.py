@@ -352,7 +352,10 @@ def analyze_script(export, node, parse_cache=None):
         return {"kind": kind, "source": node.id, "target": target, "line": line,
                 "code": lines[line - 1] if line <= len(lines) else "", "evidence": "static-source", **extra}
 
-    is_proxy_wrapper_mod = node.id in getattr(export, "module_remote_folders", {})
+    is_proxy_wrapper_mod = (
+        node.id in getattr(export, "module_remote_folders", {})
+        or node.id in getattr(export, "module_remote_dispatchers", {})
+    )
 
     def remote(owner_expr, api, line, mode, accepted, direction, proto_extra=None):
         owner = resolver.resolve(owner_expr)
@@ -404,6 +407,61 @@ def analyze_script(export, node, parse_cache=None):
             target_mod, sym = value.value
             if isinstance(sym, str):
                 mech["moduleCalls"].append((target_mod, sym, call.token.line))
+                disp = getattr(export, "module_remote_dispatchers", {}).get(target_mod)
+                if disp and sym in disp["methods"] and args:
+                    mspec = disp["methods"][sym]
+                    rname_res = resolver.resolve(args[0])
+                    result["remoteSites"] += 1
+                    if rname_res.kind == "string" and rname_res.value:
+                        rname = rname_res.value
+                        folder_id = disp["folder"]
+                        matched_id = disp["remoteLookup"].get(rname)
+                        accepted = {"RemoteEvent", "UnreliableRemoteEvent", "RemoteFunction"}
+                        if matched_id is not None:
+                            rem_cls = export.nodes[matched_id].cls
+                            ev_tag = "static-dispatcher-wrapper"
+                        else:
+                            matched_id = _ensure_inferred_remote(export, folder_id, (rname,), accepted)
+                            rem_cls = export.nodes[matched_id].cls
+                            ev_tag = "static-dispatcher-inferred"
+                        mode = mspec["mode"]
+                        direction = mspec["direction"]
+                        if mode == "send":
+                            if direction == "client->server":
+                                concrete_api = "InvokeServer" if rem_cls == "RemoteFunction" else "FireServer"
+                            else:
+                                concrete_api = "InvokeClient" if rem_cls == "RemoteFunction" else ("FireAllClients" if mspec.get("allClients") else "FireClient")
+                            payload_args = args[1:]
+                            shapes = [_summarize_expr(a, resolver) for a in payload_args[:8]]
+                            cmd_lit = _extract_command_literal(payload_args, concrete_api, resolver)
+                            result["remotes"].append(edge("remote", matched_id, call.token.line, api=concrete_api, mode="send", direction=direction, evidence=ev_tag))
+                            proto_events.append({
+                                "remote": matched_id, "script": node.id, "line": call.token.line,
+                                "api": concrete_api, "mode": "send", "direction": direction,
+                                "argCount": len(payload_args), "argShapes": shapes, "command": cmd_lit,
+                            })
+                        else:
+                            if direction == "server->client":
+                                concrete_api = "OnClientInvoke" if rem_cls == "RemoteFunction" else "OnClientEvent:Connect"
+                            else:
+                                concrete_api = "OnServerInvoke" if rem_cls == "RemoteFunction" else "OnServerEvent:Connect"
+                            cb_arg = args[1] if len(args) > 1 else None
+                            fn_params = _extract_func_params(cb_arg, resolver)
+                            if fn_params is None and len(args) > 2:
+                                fn_params = _extract_func_params(args[2], resolver)
+                            result["remotes"].append(edge("remote", matched_id, call.token.line, api=concrete_api, mode="listen", direction=direction, evidence=ev_tag))
+                            proto_events.append({
+                                "remote": matched_id, "script": node.id, "line": call.token.line,
+                                "api": concrete_api, "mode": "listen", "direction": direction,
+                                "params": fn_params,
+                            })
+                    else:
+                        fallback_api = "FireServer" if mspec["mode"] == "send" and mspec["direction"] == "client->server" else (
+                            "FireClient" if mspec["mode"] == "send" else (
+                                "OnClientEvent" if mspec["direction"] == "server->client" else "OnServerEvent"
+                            )
+                        )
+                        issue("remote", call.token.line, f"{fallback_api}: dynamic remote name in dispatcher call {sym}(...)")
         looks_require = callee.kind == "global" and callee.data == "require" or callee.kind == "binding" and callee.data.name == "require"
         if value.kind == "builtin" and value.value == "require" or looks_require:
             result["requireSites"] += 1
@@ -734,6 +792,108 @@ def _extract_module_proxy_behaviors(export, node, parse_cache):
         remote_folder = best[1]
 
     return autoload, remote_folder
+
+
+def _extract_module_dispatcher_behaviors(export, node, parse_cache):
+    """Detect universal Remote Dispatcher / Wrapper ModuleScripts (zero hardcoding).
+
+    Matches centralized networking modules (Bee Swarm's `Events.ClientCall(name, ...)`,
+    Knit/Net/BridgeNet/custom wrappers) that:
+    1. Index a container of RemoteEvent/RemoteFunction instances (`script`, `script:GetChildren()`,
+       `ReplicatedStorage.Remotes`, etc.), and
+    2. Export methods whose bodies invoke network Remote APIs (`FireServer`, `InvokeServer`,
+       `FireClient`, `FireAllClients`, `InvokeClient`, `OnClientEvent`, `OnClientInvoke`,
+       `OnServerEvent`, `OnServerInvoke`) on a looked-up remote.
+    """
+    if node.missing or node.cls != "ModuleScript":
+        return None
+    text = node.text
+    _NET_MARKERS = ("FireServer", "InvokeServer", "FireClient", "FireAllClients", "InvokeClient", "OnClientEvent", "OnClientInvoke", "OnServerEvent", "OnServerInvoke")
+    if not any(m in text for m in _NET_MARKERS):
+        return None
+    cached = parse_cache.get(node.sha)
+    if cached is None:
+        return None
+    parser, cached_error = cached
+    if cached_error is not None or parser is None or not parser.returns or not parser.functions:
+        return None
+
+    resolver = Resolver(export, node, parser)
+    returned = [resolver.resolve(values[0]) for values in parser.returns if len(values) == 1]
+    if len(returned) != len(parser.returns) or not returned:
+        return None
+    if not all(v.kind == "table" and v.value is returned[0].value for v in returned):
+        return None
+    root_tbl = returned[0].value
+
+    # 1. Identify the container holding Remote instances (either `script` itself or a referenced folder).
+    candidate_folders = [node.id]
+    for call in parser.calls:
+        callee, _, method = call.data
+        if not method or callee.kind != "member":
+            continue
+        owner_expr, api = callee.data
+        if api in {"GetChildren", "GetDescendants", "FindFirstChild", "WaitForChild"}:
+            ow = resolver.resolve(owner_expr)
+            if ow.kind == "node" and ow.value not in candidate_folders:
+                candidate_folders.append(ow.value)
+
+    best_folder = None
+    best_lookup = {}
+    for fid in candidate_folders:
+        direct_lookup = {}
+        for cid in export.children.get(fid, ()):
+            cnode = export.nodes[cid]
+            if cnode.cls in REMOTES:
+                direct_lookup.setdefault(cnode.name, cid)
+        if len(direct_lookup) > len(best_lookup):
+            best_folder = fid
+            best_lookup = direct_lookup
+    if best_folder is None or not best_lookup:
+        return None
+
+    # 2. Classify exported methods on `root_tbl` by scanning each function's line span.
+    lines = text.split("\n")
+    exported_fns = []
+    for owner, fname, line, is_method in parser.functions:
+        resolved = resolver.resolve(owner)
+        if resolved.kind == "table" and resolved.value is root_tbl:
+            exported_fns.append((line, fname, is_method))
+    exported_fns.sort(key=lambda x: x[0])
+    if not exported_fns:
+        return None
+
+    # Also track all top-level function declaration lines so spans don't bleed into helper functions.
+    all_fn_lines = sorted({ln for _, _, ln, _ in parser.functions} | {
+        idx for idx, l in enumerate(lines, 1) if l.lstrip().startswith(("local function ", "function "))
+    })
+
+    methods = {}
+    for idx, (start_ln, fname, is_method) in enumerate(exported_fns):
+        next_lines = [ln for ln in all_fn_lines if ln > start_ln]
+        end_ln = (next_lines[0] - 1) if next_lines else len(lines)
+        body = "\n".join(lines[start_ln - 1 : end_ln])
+        has_cs_send = "FireServer" in body or "InvokeServer" in body
+        has_sc_send = "FireClient" in body or "FireAllClients" in body or "InvokeClient" in body
+        has_sc_listen = "OnClientEvent" in body or "OnClientInvoke" in body
+        has_cs_listen = "OnServerEvent" in body or "OnServerInvoke" in body
+        if has_cs_send and not has_sc_send:
+            methods[fname] = {"mode": "send", "direction": "client->server", "isMethod": is_method}
+        elif has_sc_send and not has_cs_send:
+            methods[fname] = {
+                "mode": "send",
+                "direction": "server->client",
+                "allClients": "FireAllClients" in body and "FireClient" not in body,
+                "isMethod": is_method,
+            }
+        elif has_sc_listen and not has_cs_listen:
+            methods[fname] = {"mode": "listen", "direction": "server->client", "isMethod": is_method}
+        elif has_cs_listen and not has_sc_listen:
+            methods[fname] = {"mode": "listen", "direction": "client->server", "isMethod": is_method}
+
+    if not methods:
+        return None
+    return {"folder": best_folder, "remoteLookup": best_lookup, "methods": methods}
 
 
 

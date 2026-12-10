@@ -140,7 +140,7 @@ def build_interaction_surface(
 
         method = "InvokeServer" if cls == "RemoteFunction" else "FireServer"
         inferred_args = _infer_arg_tuple_from_sends(cs_sends)
-        spy_types = live_spy.get("observedArgTypes") or []
+        spy_types = (live_spy.get("observedArgTypes") or []) if live_spy.get("clientToServerCount") else []
         arg_sig = ", ".join(spy_types) if spy_types else (", ".join(inferred_args) if inferred_args else "...")
         call_expr = f"{_luau_path_expr(item['logicalPath'])}:{method}({arg_sig})"
         domain = _classify_domain(rname, item["logicalPath"])

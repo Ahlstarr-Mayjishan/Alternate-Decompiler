@@ -1485,6 +1485,58 @@ return {}
         if fast_idx._db:
             fast_idx._db.close()
 
+    def test_wave11_universal_remote_dispatcher_module(self):
+        # Centralized remote wrapper module (like Bee Swarm's ReplicatedStorage/Events or Knit/Net)
+        self.fixture.add(
+            "disp_mod",
+            "Events",
+            "root",
+            'local Children = script:GetChildren()\n'
+            'local cache = {}\n'
+            'local M = {}\n'
+            'for _, v in pairs(Children) do cache[v.Name] = v end\n'
+            'function M.ClientCall(name, ...)\n'
+            '    local r = cache[name]\n'
+            '    if r:IsA("RemoteFunction") then return r:InvokeServer(...) end\n'
+            '    r:FireServer(...)\n'
+            'end\n'
+            'function M.ClientListen(name, cb)\n'
+            '    local r = cache[name]\n'
+            '    r.OnClientEvent:Connect(cb)\n'
+            'end\n'
+            'function M.ServerCall(name, plr, ...)\n'
+            '    local r = cache[name]\n'
+            '    r:FireClient(plr, ...)\n'
+            'end\n'
+            'return M\n',
+        )
+        self.fixture.nodes.extend([
+            {"id": "d_rem1", "parentId": "disp_mod", "name": "ClaimHive", "className": "RemoteEvent", "rojoFile": None, "status": "remote", "error": None},
+            {"id": "d_rem2", "parentId": "disp_mod", "name": "ItemPackageEvent", "className": "RemoteFunction", "rojoFile": None, "status": "remote", "error": None},
+        ])
+        self.fixture.add(
+            "hive_cli",
+            "HiveClient",
+            "specials",
+            'local Events = require(game:GetService("ReplicatedStorage").Events)\n'
+            'Events.ClientCall("ClaimHive", 3)\n'
+            'Events.ClientCall("ItemPackageEvent", "Equip", "PetalWand")\n'
+            'Events.ClientListen("ClaimHive", function(slot, owner) return slot, owner end)\n'
+            'Events.ServerCall("ClaimHive", targetPlr, "Sync")\n',
+            cls="LocalScript",
+        )
+        self.fixture.write()
+        graph = self.fixture.graph()
+        rb = graph["stats"]["remoteBreakdown"]
+        self.assertGreaterEqual(rb["dispatcherExact"], 4)
+        self.assertEqual(rb["network"]["percent"], 100.0)
+        proto_md = (self.fixture.root / "_ref/PROTOCOL.md").read_text(encoding="utf-8")
+        self.assertIn("ItemPackageEvent", proto_md)
+        self.assertIn("C->S :InvokeServer(", proto_md)
+        self.assertIn("S->C :FireClient(", proto_md)
+        self.assertIn("S->C .OnClientEvent(slot, owner)", proto_md)
+        self.assertIn("Equip", proto_md)
+
 
 def benchmark(directory, count):
     fixture = Fixture(directory)

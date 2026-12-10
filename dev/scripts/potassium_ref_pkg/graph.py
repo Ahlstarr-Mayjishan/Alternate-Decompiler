@@ -4,7 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
-from .analyzer import _clean_inline, _extract_module_proxy_behaviors, _extract_module_static_exports, analyze_script
+from .analyzer import _clean_inline, _extract_module_dispatcher_behaviors, _extract_module_proxy_behaviors, _extract_module_static_exports, analyze_script
 from .data_schemas import build_data_schemas
 from .model import FORMAT, HEADER_LINES, REMOTES, SCRIPTS, VERSION, RefError, is_roblox_core_segments, no_links, normalize_player_segments, read_bytes, read_json, regular
 from .semantics import aggregate_semantics
@@ -360,6 +360,7 @@ def build_graph(export, watch, previous, spy_events=None):
     export.module_exports = {}
     export.module_autoload_children = {}
     export.module_remote_folders = {}
+    export.module_remote_dispatchers = {}
     for node in export.scripts:
         if node.cls == "ModuleScript" and not node.missing:
             exported = _extract_module_static_exports(export, node, parse_cache)
@@ -370,6 +371,9 @@ def build_graph(export, watch, previous, spy_events=None):
                 export.module_autoload_children[node.id] = autoload
             if rem_folder is not None:
                 export.module_remote_folders[node.id] = rem_folder
+            disp = _extract_module_dispatcher_behaviors(export, node, parse_cache)
+            if disp is not None:
+                export.module_remote_dispatchers[node.id] = disp
 
     for node in export.scripts:
         analysis, proto_events, mech = analyze_script(export, node, parse_cache)
@@ -575,7 +579,7 @@ def build_graph(export, watch, previous, spy_events=None):
                 entry_proto["observedSamples"] = obs
                 cs_obs = [o for o in obs if o.get("direction") == "client->server"]
                 sc_obs = [o for o in obs if o.get("direction") == "server->client"]
-                richest_types = max((o.get("argTypes") or [] for o in (cs_obs or obs)), key=len, default=[])
+                richest_types = max((o.get("argTypes") or [] for o in cs_obs), key=len, default=[])
                 sample_args = next((o.get("args") for o in (cs_obs or obs) if o.get("args")), "")
                 spy_callers = sorted({o["caller"] for o in obs if o.get("caller")})[:6]
                 entry_proto["liveSpy"] = {
@@ -643,9 +647,10 @@ def build_graph(export, watch, previous, spy_events=None):
         stats[name] = {"resolved": resolved, "total": total, "percent": round(100 * resolved / total, 2) if total else None}
     # Transparent breakdown of exact vs proxy vs inferred-child vs observed-upvalue, and network vs bindable.
     net_apis = ("FireServer", "InvokeServer", "FireClient", "FireAllClients", "InvokeClient", "OnClientEvent", "OnServerEvent", "OnClientInvoke", "OnServerInvoke")
-    rem_exact = sum(1 for e in edges if e["kind"] == "remote" and e.get("evidence") in {"static-source", "static-proxy-registry"})
+    rem_exact = sum(1 for e in edges if e["kind"] == "remote" and e.get("evidence") in {"static-source", "static-proxy-registry", "static-dispatcher-wrapper"})
     rem_proxy = sum(1 for e in edges if e["kind"] == "remote" and e.get("evidence") == "static-proxy-registry")
-    rem_inferred = sum(1 for e in edges if e["kind"] == "remote" and e.get("evidence") in {"static-inferred-child", "static-proxy-inferred"})
+    rem_dispatcher = sum(1 for e in edges if e["kind"] == "remote" and e.get("evidence") == "static-dispatcher-wrapper")
+    rem_inferred = sum(1 for e in edges if e["kind"] == "remote" and e.get("evidence") in {"static-inferred-child", "static-proxy-inferred", "static-dispatcher-inferred"})
     net_res = sum(1 for e in edges if e["kind"] == "remote" and e.get("api", "").startswith(net_apis))
     net_unres = sum(1 for u in unresolved if u["kind"] == "remote" and u.get("reason", "").startswith(net_apis))
     bind_res = sum(1 for e in edges if e["kind"] == "remote" and e.get("evidence") != "observed-upvalue" and not e.get("api", "").startswith(net_apis))
@@ -655,6 +660,7 @@ def build_graph(export, watch, previous, spy_events=None):
     stats["remoteBreakdown"] = {
         "exact": rem_exact,
         "proxyExact": rem_proxy,
+        "dispatcherExact": rem_dispatcher,
         "inferred": rem_inferred,
         "proxyWrapperPlumbing": proxy_plumbing,
         "deadInlinedHelperSites": dead_inlined,
