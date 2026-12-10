@@ -217,17 +217,38 @@ def _infer_attr_value_type(val_expr, resolver):
     return None
 
 
+_THIRD_PARTY_NAMES = {
+    "knit", "promise", "signal", "goodsignal", "lemonsignal", "maid", "janitor", "trove", "roact", "react",
+    "fusion", "profileservice", "profilestore", "topbarplus", "fastcast", "zoneplus", "replicaservice",
+    "matter", "jecs", "testez", "jest", "janitor", "t", "bytenet", "blink", "zap", "bridgenet2", "bridgenet",
+    "comm", "red", "rodux", "flipper", "otter", "spr", "tween", "spring",
+}
+_LIB_DIRS = {"packages", "libs", "libraries", "vendor", "_index", "wally", "node_modules", "thirdparty", "third_party", "lib", "externals"}
+
+
+def _looks_third_party(node, text):
+    """Informational label only: needs a known library name AND a vendor-style location or license header."""
+    if str(node.name).lower() not in _THIRD_PARTY_NAMES:
+        return False
+    if any(str(seg).lower() in _LIB_DIRS for seg in node.segments[:-1]):
+        return True
+    head = text[:600].lower()
+    return "github.com" in head or "mit license" in head or "licensed under" in head
+
+
 def _classify_execution_context(node):
     """Classify a script's execution context for the 10-line readable header badge."""
     if is_roblox_core_segments(node.segments):
         return "roblox-core"
     if node.cls == "Script":
-        return "server-only"
+        return "server-only-fe" if node.missing else "server"
     if node.segments and node.segments[0] == "Workspace":
         return "workspace-script"
     if node.cls == "LocalScript":
         return "client-only"
     text = node.text or ""
+    if node.cls == "ModuleScript" and _looks_third_party(node, text):
+        return "third-party-library"
     has_srv = "IsServer(" in text or "ServerScriptService" in text or "FireClient" in text or "FireAllClients" in text
     has_cli = "IsClient(" in text or "LocalPlayer" in text or "FireServer" in text or "OnClientEvent" in text
     if has_srv and has_cli:

@@ -12,6 +12,7 @@ from .diagrams import build_graphs_markdown
 from .fast_index import write_query_sqlite
 from .graph import _is_library_node, _subsystem_name
 from .packets import render_packets_markdown
+from .anticheat import render_anti_cheat_markdown
 from .model import FORMAT, HEADER_LINES, PAGE_BYTES, VERSION, RefError, digest, json_bytes, md, normalize_logical_path, safe_name, shorten, shorten_path, utf16_len
 from .surface import render_interaction_surface_md
 from .ui_map import render_ui_map_markdown
@@ -533,6 +534,12 @@ def render(directory, export, graph, hashes):
     if net_arch.get("primaryFamily"):
         fw_txt = f" ({', '.join(net_arch['frameworks'][:5])})" if net_arch.get("frameworks") else ""
         arch_line = f"- **Network architecture**: **{md(net_arch['primaryFamily'])}**{md(fw_txt)}.\n"
+        domains = graph.get("executionDomains") or {}
+        if domains:
+            arch_line += "- **Execution domains**: " + ", ".join(f"{md(k)} {v}" for k, v in domains.items()) + " (see `context=` in `readable/` headers).\n"
+        ac_summary = (graph.get("antiCheat") or {}).get("findings") or []
+        if ac_summary:
+            arch_line += f"- **Anti-cheat signals**: {len(ac_summary)} in [ANTI-CHEAT-MAP.md](ANTI-CHEAT-MAP.md).\n"
         if graph.get("packets"):
             arch_line += f"- **Binary packets**: {len(graph['packets'])} decoded packet(s) in [PACKETS.md](PACKETS.md).\n"
         if net_arch.get("multiplexerWarning"):
@@ -1081,12 +1088,13 @@ def render(directory, export, graph, hashes):
     write_file(directory, "PACKETS.md", render_packets_markdown(
         {"packets": graph.get("packets") or [], "frameworks": sorted({p["framework"] for p in graph.get("packets") or []}), "note": graph.get("packetNote", "")},
         lambda ident: export.nodes[ident].logical if ident in export.nodes else ident))
+    write_file(directory, "ANTI-CHEAT-MAP.md", render_anti_cheat_markdown(graph.get("antiCheat") or {}, lambda ident: export.nodes[ident].logical if ident in export.nodes else ident))
     write_file(directory, "INTERACTION-SURFACE.md", render_interaction_surface_md(graph.get("interactionSurface") or {}, max_bytes=PAGE_BYTES - 256))
     graph_raw = json_bytes(graph)
     write_file(directory, "graph.json", graph_raw)
     write_query_sqlite(directory, graph, graph_raw)
     write_file(directory, "hashes.json", json_bytes(hashes))
-    for name in ("INDEX.md", "REMOTES.md", "CHANGES.md", "GAME-BRAIN.md", "INTERACTION-SURFACE.md", "GRAPHS.md", "UI-MAP.md", "DATA-SCHEMAS.md", "WORLD-TREE.md", "UI-TREE.md", "PROTOCOL.md", "PACKETS.md", "MECHANICS.md", "FLOWS.md", "STATE-BUS.md", "CLASSES.md", "AGENT-QUICKSTART.md"):
+    for name in ("INDEX.md", "REMOTES.md", "CHANGES.md", "GAME-BRAIN.md", "INTERACTION-SURFACE.md", "GRAPHS.md", "UI-MAP.md", "DATA-SCHEMAS.md", "WORLD-TREE.md", "UI-TREE.md", "PROTOCOL.md", "PACKETS.md", "ANTI-CHEAT-MAP.md", "MECHANICS.md", "FLOWS.md", "STATE-BUS.md", "CLASSES.md", "AGENT-QUICKSTART.md"):
         if (directory / name).stat().st_size > PAGE_BYTES:
             raise RefError(f"Summary {name} exceeds the 10000-byte document budget")
     actual = sum(1 for path in (directory / "readable").rglob("*.luau") if path.is_file()) if export.scripts else 0

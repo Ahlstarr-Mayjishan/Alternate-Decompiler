@@ -1826,6 +1826,46 @@ return {}
         self.assertIn("No binary packet codec evidence", md)
 
 
+    def test_domain_classification_and_anti_cheat_map(self):
+        self.fixture.add("ac_client", "Guard", "specials",
+            'local Players = game:GetService("Players")\n'
+            'local hum = Players.LocalPlayer.Character.Humanoid\n'
+            'hum:GetPropertyChangedSignal("WalkSpeed"):Connect(function()\n'
+            '\tif hum.WalkSpeed > 20 then Players.LocalPlayer:Kick("speed") end\n'
+            'end)\n'
+            'game:GetService("RunService").Heartbeat:Connect(function(dt)\n'
+            '\tlocal d = os.clock() - last\n'
+            '\tlocal i = debug.info(1, "s")\n'
+            'end)\n', "LocalScript")
+        self.fixture.add("ac_server", "Validate", "specials",
+            'local lastFire = {}\n'
+            'remote.OnServerEvent:Connect(function(plr) if os.clock() - lastFire[plr] < 1 then return end end)\n', "Script")
+        self.fixture.nodes.append(dict(id="fe_only", parentId="root", name="Hidden", className="Script", rojoFile=None, status="failed", error="unavailable"))
+        self.fixture.add("lib_sig", "Signal", "root", '-- MIT License\n-- https://github.com/x/signal\nreturn {}\n')
+        self.fixture.add("game_sig", "Signal", "specials", 'return {}\n')
+        self.fixture.write()
+        graph = self.fixture.graph()
+        ctx = {k: v["executionContext"] for k, v in graph["scripts"].items()}
+        self.assertEqual(ctx["ac_client"], "client-only")
+        self.assertEqual(ctx["ac_server"], "server")
+        from types import SimpleNamespace
+        from potassium_ref_pkg.analyzer import _classify_execution_context
+        fe = SimpleNamespace(cls="Script", missing=True, segments=("ServerScriptService", "Hidden"), text="", name="Hidden")
+        self.assertEqual(_classify_execution_context(fe), "server-only-fe")
+        self.assertEqual(ctx["lib_sig"], "third-party-library")
+        self.assertNotEqual(ctx["game_sig"], "third-party-library")
+        cats = {(f["category"], f["side"]) for f in graph["antiCheat"]["findings"]}
+        for needed in [("kick", "client"), ("property-watch", "client"), ("property-compare", "client"),
+                       ("heartbeat-watchdog", "client"), ("hook-trap", "client"), ("time-delta", "client"), ("rate-limit", "server")]:
+            self.assertIn(needed, cats)
+        self.assertIn("ac_server", graph["antiCheat"]["serverValidators"])
+        md = (self.fixture.root / "_ref/ANTI-CHEAT-MAP.md").read_text(encoding="utf-8")
+        self.assertIn("Kick calls", md)
+        self.assertLessEqual(len(md.encode("utf-8")), ref.PAGE_BYTES)
+        gb = (self.fixture.root / "_ref/GAME-BRAIN.md").read_text(encoding="utf-8")
+        self.assertIn("Execution domains", gb)
+
+
 def benchmark(directory, count):
     fixture = Fixture(directory)
     for index in range(max(0, count - 1)):
