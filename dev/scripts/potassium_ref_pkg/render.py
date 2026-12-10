@@ -688,49 +688,59 @@ def render(directory, export, graph, hashes):
         build_graphs_markdown(export, graph, _subsystem_name, _is_library_node, bounded_preview),
     )
 
-    # --- AI-Agent Suite: AGENT-QUICKSTART.md ---
+    # --- AI-Agent Suite: mcp-config.json & AGENT-QUICKSTART.md ---
+    exe_cmd = str(getattr(export, "tui_exe", None) or "potassium-rojo-tui.exe").replace("\\", "/")
+    ws_path = str(export.root.resolve()).replace("\\", "/")
+    if ws_path.startswith("//?/"):
+        ws_path = ws_path[4:]
+    mcp_cfg = {
+        "mcpServers": {
+            "roblox-game-ref": {
+                "command": exe_cmd,
+                "args": ["--mcp", ws_path],
+            }
+        }
+    }
+    write_file(directory, "mcp-config.json", json.dumps(mcp_cfg, ensure_ascii=False, indent=2) + "\n")
+
     quickstart = (
         "# AI Agent Quickstart (18-Tool MCP, Verified Graphs & Bytecode Intel)\n\n"
-        "This workspace includes an indexed static knowledge graph (`graph.json`) and line-mapped readable scripts (`readable/`).\n\n"
-        "## 1. Fast Reading Order (Zero Tooling Needed)\n\n"
-        "- [GAME-BRAIN.md](GAME-BRAIN.md) — Architecture map, PageRank core hub modules, decompile health, top remotes, data tables.\n"
-        "- [GRAPHS.md](GRAPHS.md) — Verified Mermaid diagrams: Gameplay Subsystems, Remote Network Topology, State Bus Dataflow.\n"
-        "- [FLOWS.md](FLOWS.md) — Input/UI/Loop -> Remote chains and cross-module call graph hotspots.\n"
-        "- [PROTOCOL.md](PROTOCOL.md) — Remote payload shapes, literal command strings, and handler parameter names.\n"
-        "- [STATE-BUS.md](STATE-BUS.md) — Reactive Attribute & CollectionService Tag Writer -> Reader/Listener XREFs.\n"
-        "- [CLASSES.md](CLASSES.md) — OOP metatable classes, constructors, methods, fields, and instantiators.\n"
-        "- [MECHANICS.md](MECHANICS.md) — Tags, attributes, keybinds, RunService loops, services, live world snapshot.\n\n"
-        "## 2. Native MCP Server (Claude Code / Cursor / Antigravity / Windsurf)\n\n"
-        "Add a stdio MCP server pointing `potassium-rojo-tui.exe` at this converted workspace folder:\n\n"
+        "This workspace includes an indexed static knowledge graph (`graph.json`), verified Mermaid diagrams (`GRAPHS.md`), "
+        "and auto-provisioned MCP configs for all major AI agents.\n\n"
+        "## 1. Auto-Configured MCP Files (Zero Setup)\n\n"
+        "When converted or reindexed with `potassium-rojo-tui.exe`, project-local MCP configs are created automatically:\n"
+        "- `.mcp.json` — Claude Code, Antigravity, OpenCode, Windsurf, generic MCP clients\n"
+        "- `.cursor/mcp.json` — Cursor IDE\n"
+        "- `.vscode/mcp.json` — VS Code, GitHub Copilot, Cline\n"
+        "- `.roo/mcp.json` — Roo Code\n"
+        "- `AGENTS.md` & `CLAUDE.md` — Universal agent onboarding guides\n"
+        "- `_ref/mcp-config.json` — Ready-to-copy standard MCP snippet\n\n"
+        "If you move this folder later, run `potassium-rojo-tui.exe --setup-mcp <new-folder>` to refresh paths.\n\n"
+        "## 2. Ready-to-Copy MCP Config\n\n"
         "```json\n"
-        "{\n"
-        "  \"mcpServers\": {\n"
-        "    \"roblox-game-ref\": {\n"
-        "      \"command\": \"potassium-rojo-tui.exe\",\n"
-        "      \"args\": [\"--mcp\", \"<path-to-this-converted-workspace>\"]\n"
-        "    }\n"
-        "  }\n"
-        "}\n"
-        "```\n\n"
+        + json.dumps(mcp_cfg, ensure_ascii=False, indent=2)
+        + "\n```\n\n"
         "Exposed MCP tools (18): `get_game_brain`, `get_feature_clusters`, `render_subgraph`, `find_shortest_path`, "
         "`analyze_impact`, `get_remote_protocol`, `find_remote_callers_deep`, `trace_dependencies`, `get_mechanics`, "
         "`get_execution_flows`, `get_state_bus`, `get_classes`, `get_script_dossier`, `get_decompile_health`, "
         "`find_symbol`, `inspect_data_table`, `search_scripts`, `read_script_lines`.\n\n"
         "## 3. Token-Minimal CLI Queries, Graphs, Polishing & Bytecode CFG\n\n"
         "```powershell\n"
-        "potassium-rojo-tui.exe --query <workspace> graph <target> 2 mermaid\n"
-        "potassium-rojo-tui.exe --query <workspace> path <from-script> <to-remote>\n"
-        "potassium-rojo-tui.exe --query <workspace> impact <module-or-attr> 3\n"
-        "potassium-rojo-tui.exe --query <workspace> dossier <script-substring> --compact\n"
-        "potassium-rojo-tui.exe --query <workspace> statebus [attribute-or-tag]\n"
-        "potassium-rojo-tui.exe --query <workspace> classes [class-filter]\n"
-        "potassium-rojo-tui.exe --query <workspace> health\n"
-        "potassium-rojo-tui.exe --polish <workspace> [--in-place | --out <clean-dir>]\n"
-        "potassium-rojo-tui.exe --inspect-bytecode <file.bin> [--cfg] [--json]\n"
+        f'"{exe_cmd}" --query "{ws_path}" graph <target> 2 mermaid\n'
+        f'"{exe_cmd}" --query "{ws_path}" path <from-script> <to-remote> --compact\n'
+        f'"{exe_cmd}" --query "{ws_path}" impact <module-or-attr> 3 --compact\n'
+        f'"{exe_cmd}" --query "{ws_path}" dossier <script-substring> --compact\n'
+        f'"{exe_cmd}" --query "{ws_path}" statebus [attribute-or-tag]\n'
+        f'"{exe_cmd}" --query "{ws_path}" classes [class-filter]\n'
+        f'"{exe_cmd}" --query "{ws_path}" health\n'
+        f'"{exe_cmd}" --polish "{ws_path}" [--in-place | --out <clean-dir>]\n'
+        f'"{exe_cmd}" --inspect-bytecode <file.bin> [--cfg] [--json]\n'
         "```\n\n"
-        "## 4. Re-Indexing & Correlating Runtime Remote Spy Logs\n\n"
-        "Run `potassium-rojo-tui.exe --reindex <workspace> --spy-log <remote_spy_log.jsonl>` to refresh `_ref/` "
-        "in-place and attach `[observed-runtime]` payloads from Potassium Remote Spy / SimpleSpy / Cobalt onto matched remotes in `PROTOCOL.md`.\n"
+        "## 4. Fast Reading Order (Zero Tooling Needed)\n\n"
+        "- [GAME-BRAIN.md](GAME-BRAIN.md) · [GRAPHS.md](GRAPHS.md) · [FLOWS.md](FLOWS.md) · [PROTOCOL.md](PROTOCOL.md) · "
+        "[STATE-BUS.md](STATE-BUS.md) · [CLASSES.md](CLASSES.md) · [MECHANICS.md](MECHANICS.md)\n\n"
+        "## 5. Re-Indexing & Remote Spy Log Correlation\n\n"
+        f'`"{exe_cmd}" --reindex "{ws_path}" --spy-log <remote_spy_log.jsonl>`\n'
     )
     write_file(directory, "AGENT-QUICKSTART.md", quickstart)
 

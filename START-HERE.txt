@@ -56,13 +56,18 @@ payload schemas, handler signatures, and game mechanics into `_ref/`:
 - `_ref/MECHANICS.md`: Game mechanics surface index (CollectionService tags, runtime attributes,
   controls/keybinds, RunService loops, Marketplace IDs, core services, config modules, and live
   world intelligence snapshot).
-- `_ref/AGENT-QUICKSTART.md`: Ready-to-copy MCP JSON config and CLI query cheat sheet:
+- `_ref/AGENT-QUICKSTART.md` & Auto-Provisioned AI Agent MCP Configs:
+  Every conversion / `--reindex` automatically writes ready-to-use MCP configs with real absolute paths for
+  ALL major AI coding agents (preserving existing servers): `.mcp.json` (Claude Code / Antigravity / OpenCode /
+  Windsurf), `.cursor/mcp.json` (Cursor), `.vscode/mcp.json` (VS Code / Copilot / Cline), `.roo/mcp.json`
+  (Roo Code), `AGENTS.md`, `CLAUDE.md`, and `_ref/mcp-config.json`.
   - `potassium-rojo-tui.exe --mcp <converted-workspace>` (zero-dependency stdio MCP server exposing
     18 compact-JSON tools: `get_game_brain`, `get_feature_clusters`, `render_subgraph`,
     `find_shortest_path`, `analyze_impact`, `get_remote_protocol`, `find_remote_callers_deep`,
     `trace_dependencies`, `get_mechanics`, `get_execution_flows`, `get_state_bus`, `get_classes`,
     `get_script_dossier`, `get_decompile_health`, `find_symbol`, `inspect_data_table`,
     `search_scripts`, `read_script_lines`)
+  - `potassium-rojo-tui.exe --setup-mcp <converted-workspace>` (refresh MCP paths after moving a folder)
   - `potassium-rojo-tui.exe --query <converted-workspace> <overview|clusters|graph|path|impact|remote|callers|trace|symbol|table|mechanic|flows|statebus|classes|dossier|health|search|slice> [--compact]`
   - `potassium-rojo-tui.exe --reindex <converted-workspace> [--spy-log <spy.jsonl>] [--previous <old-ws>]`
 - `_ref/INDEX.md`, `_ref/REMOTES.md`, `_ref/CHANGES.md`, `_ref/UNRESOLVED.md`, `_ref/graph.json`.

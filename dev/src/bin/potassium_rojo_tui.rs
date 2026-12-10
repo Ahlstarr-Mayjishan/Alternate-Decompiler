@@ -14,6 +14,10 @@ mod renderer;
 mod browser;
 
 #[cfg(windows)]
+#[path = "tui/mcp_setup.rs"]
+mod mcp_setup;
+
+#[cfg(windows)]
 #[path = "tui/reference.rs"]
 mod reference;
 
@@ -63,6 +67,7 @@ fn main() {
              potassium-rojo-tui --reindex <converted-workspace> [--spy-log <log.jsonl>] [--previous <old-ws>] [--watch <file>]\n\
              potassium-rojo-tui --query <converted-workspace> <overview|clusters|graph|path|impact|remote|callers|trace|symbol|table|mechanic|flows|statebus|classes|dossier|health|search|slice> [args...] [--compact]\n\
              potassium-rojo-tui --mcp <converted-workspace>\n\
+             potassium-rojo-tui --setup-mcp <converted-workspace>\n\
              potassium-rojo-tui --update-tovek [--check]"
         );
         return;
@@ -308,6 +313,27 @@ fn main() {
         }
         match reference::run_query_or_mcp("mcp", std::path::Path::new(&raw_args[1]), &[]) {
             Ok(code) => std::process::exit(code),
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if raw_args.first().is_some_and(|a| a == "--setup-mcp") {
+        if raw_args.len() != 2 {
+            eprintln!("--setup-mcp requires <converted-workspace>");
+            std::process::exit(2);
+        }
+        match mcp_setup::provision_workspace_mcp(std::path::Path::new(&raw_args[1]), None) {
+            Ok(report) => {
+                println!(
+                    "Provisioned MCP for all AI agents in {} (exe: {}): {}",
+                    report.workspace_path,
+                    report.exe_path,
+                    report.written_files.join(", ")
+                );
+                return;
+            }
             Err(err) => {
                 eprintln!("{err}");
                 std::process::exit(1);

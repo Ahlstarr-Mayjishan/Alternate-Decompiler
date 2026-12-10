@@ -369,6 +369,11 @@ pub fn analyze(
         let spy_log = std::path::absolute(spy_log).map_err(|error| error.to_string())?;
         command.arg("--spy-log").arg(spy_log);
     }
+    let current_exe = std::env::current_exe().ok();
+    if let Some(exe) = &current_exe {
+        let clean_exe = crate::mcp_setup::normalize_portable_path(exe);
+        command.arg("--tui-exe").arg(clean_exe);
+    }
     let result = process::run(
         &mut command,
         cancel,
@@ -406,6 +411,9 @@ pub fn analyze(
             "Source link analyzer did not publish a complete supported snapshot".to_owned(),
         );
     }
+    // Auto-provision universal MCP configs (.mcp.json, .cursor/mcp.json, .vscode/mcp.json,
+    // .roo/mcp.json, AGENTS.md, CLAUDE.md) for all major AI coding agents.
+    let _ = crate::mcp_setup::provision_workspace_mcp(&output, current_exe.as_deref());
     Ok(Outcome::Ready(summary.stats))
 }
 

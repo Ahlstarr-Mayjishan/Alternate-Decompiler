@@ -161,11 +161,12 @@ def publish(root, stage):
     recover(root)
 
 
-def run(directory, previous=None, watch=None, progress=None, spy_log=None, render_fn=None):
+def run(directory, previous=None, watch=None, progress=None, spy_log=None, render_fn=None, tui_exe=None):
     progress = progress or (lambda text: None)
     start = time.perf_counter()
     progress("Kiểm tra export và source...")
     export = Export(directory)
+    export.tui_exe = tui_exe
     watch_path = Path(os.path.abspath(watch)) if watch is not None else None
     if watch_path is not None and watch_path.is_relative_to(export.ref):
         raise RefError("Keep the editable watchlist outside _ref; --watch is read-only")
@@ -213,13 +214,14 @@ def main(argv=None):
     parser.add_argument("--previous", type=Path, help="Export cũ hoặc _ref cũ, chỉ đọc")
     parser.add_argument("--watch", type=Path, help="Watchlist UTF-8 bên ngoài _ref, mỗi dòng một đường dẫn gốc")
     parser.add_argument("--spy-log", type=Path, help="Optional JSON/JSONL Remote Spy capture log to correlate [observed-runtime] payloads")
+    parser.add_argument("--tui-exe", type=str, default=None, help="Optional absolute path to potassium-rojo-tui.exe for ready-to-use MCP configs")
     parser.add_argument("--version", action="version", version=VERSION)
     args = parser.parse_args(argv)
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     try:
-        report = run(args.export, args.previous, args.watch, lambda text: print(text, flush=True), spy_log=args.spy_log)
+        report = run(args.export, args.previous, args.watch, lambda text: print(text, flush=True), spy_log=args.spy_log, tui_exe=args.tui_exe)
     except (RefError, OSError, UnicodeError, ValueError, RecursionError) as error:
         print(f"DỪNG: {error}", file=sys.stderr)
         return 2

@@ -29,8 +29,8 @@ dev/
 │   │   ├── fallback.rs           # Pass 3 external decompilers & Pass 4 bytecode recovery
 │   │   └── mod.rs                # Unified decompile entrypoint & cache hydration
 │   └── bin/
-│       ├── potassium_rojo_tui.rs # CLI (--mcp, --query, --reindex, --polish, --inspect-bytecode) + TUI
-│       └── tui/                  # Modular TUI (layout.rs, state.rs, reference.rs, view.rs, ...)
+│       ├── potassium_rojo_tui.rs # CLI (--mcp, --setup-mcp, --query, --reindex, --polish, --inspect-bytecode) + TUI
+│       └── tui/                  # Modular TUI (layout.rs, state.rs, reference.rs, mcp_setup.rs, view.rs, ...)
 └── scripts/
     ├── potassium_ref.py          # Thin entrypoint (embedded into single-binary TUI)
     ├── potassium_ref_pkg/        # Modular static analyzer package
