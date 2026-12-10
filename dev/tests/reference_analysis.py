@@ -1177,6 +1177,224 @@ return {}
         ui_names = {item["screenGui"] for item in graph["uiMap"]}
         self.assertIn("Interface/ShopHUD", ui_names)
 
+    def test_network_remote_ceiling_breakthroughs_and_live_upvalues(self):
+        # Exercises all 7 Wave 8 network-remote resolution breakthroughs:
+        # 1) Guarded `and`/`or` short-circuit (`RS and RS:WaitForChild(...)`)
+        # 2) `ChildAdded` name-guard narrowing (`if c.Name == "Action" then c:FireServer(...) end`)
+        # 3) Local helper parameter propagation (`local function hook(r) r.OnClientEvent:Connect(...) end; hook(Action)`)
+        # 4) Single-target reassignment convergence + lazy `Instance.new` singleton
+        # 5) Literal-across-newline `(nil).Enabled = false` syntax recovery
+        # 6) Live GC upvalue remote binding fusion (`gameContext.runtimeRemoteBindings`)
+        self.fixture.add(
+            "ceiling_test",
+            "CeilingTest",
+            "specials",
+            'local RS = game:GetService("ReplicatedStorage")\n'
+            'local Remotes = RS:WaitForChild("Remotes")\n'
+            'local guarded = Remotes and Remotes:WaitForChild("Action")\n'
+            'guarded:FireServer("and_guard")\n'
+            'local function hook(r)\n'
+            '    r.OnClientEvent:Connect(function(x) print(x) end)\n'
+            'end\n'
+            'local existing = Remotes:FindFirstChild("Action")\n'
+            'if existing then hook(existing) end\n'
+            'Remotes.ChildAdded:Connect(function(ch)\n'
+            '    if ch.Name == "Action" and ch:IsA("RemoteEvent") then\n'
+            '        ch:FireServer("child_added")\n'
+            '    end\n'
+            'end)\n'
+            'local lazy = Remotes:FindFirstChild("Action")\n'
+            'if not lazy then\n'
+            '    lazy = Instance.new("RemoteEvent")\n'
+            '    lazy.Name = "Action"\n'
+            '    lazy.Parent = Remotes\n'
+            'end\n'
+            'lazy:FireServer("lazy_singleton")\n'
+            'local late = nil\n'
+            'late = Remotes:WaitForChild("Action")\n'
+            'late:FireServer("late_init")\n'
+            'late = nil\n'
+            'local _ = (nil)\n'
+            '(nil).Enabled = false\n'
+            'return {}\n',
+            cls="LocalScript",
+        )
+        # Separate obfuscated/dynamic script that has ZERO static remote edges,
+        # linked via live GC upvalue introspection (`runtimeRemoteBindings`).
+        self.fixture.add(
+            "obf_dyn",
+            "ObfDyn",
+            "specials",
+            'local function run(x) return x end\nreturn run\n',
+            cls="ModuleScript",
+        )
+        self.fixture.write()
+        # Inject live upvalue binding into studio-import-manifest.json
+        mpath = self.fixture.root / "studio-import-manifest.json"
+        mdata = json.loads(mpath.read_text(encoding="utf-8"))
+        mdata["gameContext"] = {
+            "runtimeRemoteBindings": [
+                {
+                    "script": "ReplicatedStorage/Movement/Specials/ObfDyn",
+                    "remotePath": "ReplicatedStorage/Remotes/Action",
+                    "remoteName": "Action",
+                    "remoteClass": "RemoteEvent",
+                    "funcName": "run",
+                    "line": 1,
+                }
+            ]
+        }
+        mpath.write_text(json.dumps(mdata), encoding="utf-8")
+
+        graph = self.fixture.graph()
+        an = graph["scripts"]["ceiling_test"]
+        self.assertEqual(an["parseStatus"], "ok")
+        self.assertEqual(len(an["remotes"]), 5)
+        self.assertEqual(graph["stats"]["remoteBreakdown"]["network"]["percent"], 100.0)
+        self.assertEqual(graph["stats"]["remoteBreakdown"]["observedUpvalueEdges"], 1)
+        upv_edges = [e for e in graph["edges"] if e.get("evidence") == "observed-upvalue"]
+        self.assertEqual(len(upv_edges), 1)
+        self.assertEqual(upv_edges[0]["source"], "obf_dyn")
+        self.assertEqual(upv_edges[0]["target"], "remote")
+
+    def test_wave9_spec_all_12_upgrades(self):
+        # Covers P0 #1-#4, P1 #5-#8, P2 #9-#12 + dead Luau-inlined helper skip
+        self.fixture.nodes.extend([
+            {"id": "pm_dir", "parentId": "specials", "name": "PlayerModule", "className": "ModuleScript", "rojoFile": None, "status": "container", "error": None},
+            {"id": "pl_root", "parentId": None, "name": "Players", "className": "Players", "rojoFile": None, "status": "container", "error": None},
+            {"id": "pl_user", "parentId": "pl_root", "name": "SomeTestAccount", "className": "Player", "rojoFile": None, "status": "container", "error": None},
+            {"id": "pl_gui", "parentId": "pl_user", "name": "PlayerGui", "className": "PlayerGui", "rojoFile": None, "status": "container", "error": None},
+        ])
+        self.fixture.add(
+            "pm_cam",
+            "CameraUtils",
+            "pm_dir",
+            'local CameraUtils = {}\nCameraUtils.__index = CameraUtils\nfunction CameraUtils.new() return setmetatable({}, CameraUtils) end\nreturn CameraUtils\n',
+        )
+        self.fixture.add(
+            "shared_bullet",
+            "BulletHandler",
+            "specials",
+            'local RS = game:GetService("ReplicatedStorage")\n'
+            'local RunService = game:GetService("RunService")\n'
+            'local Action = RS.Remotes.Action\n'
+            'local M = {}\nM.__index = M\n'
+            'local FROZEN = table.freeze({ MaxRange = 500 })\n'
+            'local function deadInlined(p99)\n'
+            '    p99:FireServer("never_called_dead")\n'
+            'end\n'
+            'function M.PrepareSettings(cfg)\n'
+            '    cfg.Firing = true\n'
+            '    if RunService:IsServer() then\n'
+            '        RS:SetAttribute("ShopRoundActive", true)\n'
+            '        if (os.clock() - 0) < 0.1 then return end\n'
+            '    elseif RunService:IsClient() then\n'
+            '        local _ = RS:GetAttribute("ShopRoundActive")\n'
+            '        Action:FireServer("Shoot", 1, 2, 3, 4, 5, 6)\n'
+            '        Action:FireServer("rbxassetid://123456789")\n'
+            '        Action.OnClientEvent:Connect(function(duration, stationPos) print(duration, stationPos) end)\n'
+            '    end\n'
+            '    return FROZEN\n'
+            'end\n'
+            'return M\n',
+        )
+        self.fixture.add(
+            "acct_hud",
+            "HudClient",
+            "pl_gui",
+            'local RS = game:GetService("ReplicatedStorage")\n'
+            'local LP = game:GetService("Players").LocalPlayer\n'
+            'LP:SetAttribute("FullScreenMenuOpen", false)\n'
+            'local _ = RS:GetAttribute("ShopRoundActive")\n'
+            'return {}\n',
+            cls="LocalScript",
+        )
+        self.fixture.add(
+            "item_db",
+            "ItemDatabase",
+            "specials",
+            'return {\n'
+            '    ["Katana"] = {\n'
+            '        Type = "Melee",\n'
+            '        Saveable = true,\n'
+            '        Price = {\n'
+            '            Buy = 500,\n'
+            '        },\n'
+            '    },\n'
+            '    ["Medkit"] = {\n'
+            '        Type = "Consumable",\n'
+            '        Saveable = false,\n'
+            '        Price = {\n'
+            '            Buy = 120,\n'
+            '        },\n'
+            '    },\n'
+            '}\n',
+        )
+        self.fixture.write()
+        # Attach expanded Wave 9 live gameContext snapshot
+        mpath = self.fixture.root / "studio-import-manifest.json"
+        mdata = json.loads(mpath.read_text(encoding="utf-8"))
+        mdata["gameContext"] = {
+            "replicatedStorageAttributes": {"ShopRoundActive": True},
+            "workspaceAttributes": {"NightPhase": 3},
+            "characterAttributes": {"Downed": False},
+            "playerAttributes": {"FullScreenMenuOpen": {"type": "boolean", "value": False}},
+            "proximityPrompts": [
+                {"path": "Workspace.Stations.Shop1.Prompt", "actionText": "Open Shop", "objectText": "Vendor", "holdDuration": 0.5, "maxDistance": 12, "requiresLineOfSight": False, "enabled": True, "attributes": {"Tier": 2}},
+                {"path": "Workspace.Stations.Shop2.Prompt", "actionText": "Open Shop", "objectText": "Vendor", "holdDuration": 0.5, "maxDistance": 12, "requiresLineOfSight": False, "enabled": True},
+            ],
+            "uiTree": [{"name": "MainGui", "className": "ScreenGui", "enabled": True, "children": [{"name": "BuyBtn", "className": "TextButton", "visible": True, "text": "Purchase"}]}],
+            "worldTree": [{"name": "Mobs", "className": "Folder", "childCount": 12, "children": [{"name": "Zombie1", "className": "Model", "groupCount": 12, "attributes": {"HP": 100}}]}],
+        }
+        mpath.write_text(json.dumps(mdata), encoding="utf-8")
+
+        graph = self.fixture.graph()
+        ref_dir = self.fixture.root / "_ref"
+        # P0 #1: Attribute Owner+Type + full statebus/list.md
+        sb_md = (ref_dir / "STATE-BUS.md").read_text(encoding="utf-8")
+        self.assertIn("ReplicatedStorage.ShopRoundActive: boolean", sb_md)
+        self.assertTrue((ref_dir / "statebus/list.md").is_file())
+        # P0 #2 & #3: Expanded live context + WORLD-TREE.md + UI-TREE.md
+        mech_md = (ref_dir / "MECHANICS.md").read_text(encoding="utf-8")
+        self.assertIn("ReplicatedStorage attributes", mech_md)
+        self.assertIn("Character attributes", mech_md)
+        self.assertIn("LOS=False", mech_md)
+        wt_md = (ref_dir / "WORLD-TREE.md").read_text(encoding="utf-8")
+        ut_md = (ref_dir / "UI-TREE.md").read_text(encoding="utf-8")
+        self.assertIn("Zombie1", wt_md)
+        self.assertIn("x12 sample", wt_md)
+        self.assertIn("MainGui", ut_md)
+        self.assertIn("Purchase", ut_md)
+        # P0 #4: C->S inferred tuple, S->C params, asset URL filtered from commands
+        proto_md = (ref_dir / "PROTOCOL.md").read_text(encoding="utf-8")
+        self.assertIn("C->S :FireServer(", proto_md)
+        self.assertIn("S->C .OnClientEvent(duration, stationPos)", proto_md)
+        self.assertNotIn("rbxassetid://123456789", proto_md)
+        # P1 #5: Roblox Core PlayerModule collapsed out of gameplay classes
+        cls_md = (ref_dir / "CLASSES.md").read_text(encoding="utf-8")
+        self.assertIn("Roblox Core / Default PlayerModule (1)", cls_md)
+        # P1 #6: Account username normalized in hashes & display
+        hashes_txt = (ref_dir / "hashes.json").read_text(encoding="utf-8")
+        self.assertIn("<LocalPlayer>", hashes_txt)
+        self.assertNotIn("SomeTestAccount", hashes_txt)
+        # P1 #8: Execution context badge in 10-line readable header
+        bullet_rd = (ref_dir / "readable/ReplicatedStorage/Movement/Specials/BulletHandler.luau").read_text(encoding="utf-8")
+        self.assertIn("context=shared (IsServer+IsClient)", bullet_rd.splitlines()[7])
+        # P2 #10: DATA-SCHEMAS.md union schema + samples
+        ds_md = (ref_dir / "DATA-SCHEMAS.md").read_text(encoding="utf-8")
+        self.assertIn("Price: { Buy: number }", ds_md)
+        self.assertIn("Katana", ds_md)
+        # P2 #11: Static Pitfalls detected
+        gb_md = (ref_dir / "GAME-BRAIN.md").read_text(encoding="utf-8")
+        self.assertIn("Static Pitfalls", gb_md)
+        self.assertIn("mutates-param(cfg.Firing)", gb_md)
+        self.assertIn("table.freeze", gb_md)
+        # P2 #12: mcp-snippet.json created
+        self.assertTrue((ref_dir / "mcp-snippet.json").is_file())
+        # Dead Luau-inlined helper skipped cleanly -> 100% network resolution
+        self.assertEqual(graph["stats"]["remoteBreakdown"]["deadInlinedHelperSites"], 1)
+        self.assertEqual(graph["stats"]["remoteBreakdown"]["network"]["percent"], 100.0)
+
 
 def benchmark(directory, count):
     fixture = Fixture(directory)

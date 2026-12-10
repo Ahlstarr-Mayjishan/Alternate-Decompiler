@@ -9,12 +9,62 @@ Extracts from decompiled Luau source (without executing code):
 from __future__ import annotations
 from collections import defaultdict
 import re
+from .model import is_roblox_core_segments
 
 _ANON_LOCAL_RE = re.compile(r"\blocal\s+(?:v_u_\d+|p_u_\d+|var_?\d+|v\d+|u\d+)\b")
 
 _ATTR_CALL_RE = re.compile(
-    r":\s*(SetAttribute|GetAttribute|GetAttributeChangedSignal)\s*\(\s*[\"']([^\"'\r\n]{1,64})[\"']"
+    r"([A-Za-z_][A-Za-z0-9_.]*)\s*:\s*(SetAttribute|GetAttribute|GetAttributeChangedSignal)\s*\(\s*[\"']([^\"'\r\n]{1,64})[\"'](?:\s*,\s*([^)\r\n]{1,48}))?"
 )
+
+
+def _classify_attr_owner_text(raw_owner: str) -> str:
+    tok = raw_owner.strip()
+    leaf = tok.split(".")[-1]
+    low = leaf.lower()
+    if leaf in {"LocalPlayer", "Character", "Humanoid", "ReplicatedStorage", "Workspace", "Players"}:
+        return leaf
+    if low in {"lp", "localplayer"}:
+        return "LocalPlayer"
+    if "char" in low:
+        return "Character"
+    if low in {"plr", "player"} or "player" in low:
+        return "Player"
+    if low in {"rs", "replicatedstorage"}:
+        return "ReplicatedStorage"
+    if low in {"ws", "workspace"}:
+        return "Workspace"
+    if "hum" in low:
+        return "Humanoid"
+    if "part" in low or "hit" in low or "basepart" in low:
+        return "Instance(Part)"
+    if "model" in low or "rig" in low or "mob" in low or "enemy" in low:
+        return "Instance(Model)"
+    if "tool" in low or "gun" in low or "weapon" in low:
+        return "Instance(Tool)"
+    if "prompt" in low:
+        return "ProximityPrompt"
+    if "gui" in low or "frame" in low or "btn" in low or "button" in low:
+        return "GuiObject"
+    return "Instance"
+
+
+def _classify_attr_val_text(raw_val: str | None) -> str | None:
+    if not raw_val:
+        return None
+    s = raw_val.strip()
+    if s in {"true", "false"}:
+        return "boolean"
+    if s == "nil":
+        return None
+    if (s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'")):
+        return "string"
+    if re.fullmatch(r"-?\d+(?:\.\d+)?", s):
+        return "number"
+    for ctor in ("Vector3", "Vector2", "CFrame", "Color3", "UDim2", "BrickColor"):
+        if s.startswith(ctor + "."):
+            return ctor
+    return None
 _TAG_CALL_RE = re.compile(
     r":\s*(AddTag|RemoveTag|HasTag|GetTagged|GetInstanceAddedSignal|GetInstanceRemovedSignal)\s*\(([^)\r\n]{1,160})\)"
 )
@@ -143,8 +193,15 @@ def extract_script_semantics(node) -> dict:
         for lineno, line in enumerate(lines, 1):
             if "Attribute" in line:
                 for m in _ATTR_CALL_RE.finditer(line):
-                    api, key = m.group(1), m.group(2)
-                    attr_ops.append({"key": key, "api": api, "role": _ATTR_ROLE[api], "line": lineno})
+                    raw_owner, api, key, raw_val = m.group(1), m.group(2), m.group(3), m.group(4)
+                    attr_ops.append({
+                        "key": key,
+                        "api": api,
+                        "role": _ATTR_ROLE[api],
+                        "line": lineno,
+                        "owner": _classify_attr_owner_text(raw_owner),
+                        "valueType": _classify_attr_val_text(raw_val) if api == "SetAttribute" else None,
+                    })
             if "Tag" in line or "GetInstanceAddedSignal" in line or "GetInstanceRemovedSignal" in line:
                 for m in _TAG_CALL_RE.finditer(line):
                     api, raw_args = m.group(1), m.group(2)
@@ -229,10 +286,27 @@ def aggregate_semantics(export, scripts_map, hubs, clone_to_canonical, is_librar
     hub_rank = {h["id"]: (idx + 1, h.get("score", 0.0), h.get("inDegree", 0)) for idx, h in enumerate(hubs)}
 
     sem_cache = {}
-    attr_bus = defaultdict(lambda: {"writers": [], "readers": [], "listeners": []})
+    attr_bus = defaultdict(lambda: {"writers": [], "readers": [], "listeners": [], "owners": defaultdict(int), "valueTypes": defaultdict(int)})
     tag_bus = defaultdict(lambda: {"writers": [], "readers": [], "listeners": []})
     all_classes = []
     asset_xrefs = defaultdict(list)
+
+    # Runtime attribute owner/type enrichment from live gameContext snapshot (if present)
+    live_ctx = export.manifest.get("gameContext") if isinstance(export.manifest, dict) else None
+    runtime_attr_meta = {}
+    if isinstance(live_ctx, dict):
+        for ctx_key, owner_name in (
+            ("replicatedStorageAttributes", "ReplicatedStorage"),
+            ("workspaceAttributes", "Workspace"),
+            ("playersAttributes", "Players"),
+            ("playerAttributes", "LocalPlayer"),
+            ("characterAttributes", "Character"),
+        ):
+            amap = live_ctx.get(ctx_key)
+            if isinstance(amap, dict):
+                for ak, av in amap.items():
+                    ty = "boolean" if isinstance(av, bool) else ("number" if isinstance(av, (int, float)) else ("string" if isinstance(av, str) else None))
+                    runtime_attr_meta[ak] = (owner_name, ty)
 
     provenance_counts = defaultdict(int)
     total_anon = 0
@@ -290,13 +364,21 @@ def aggregate_semantics(export, scripts_map, hubs, clone_to_canonical, is_librar
             if sig in seen_attr:
                 continue
             seen_attr.add(sig)
-            attr_bus[op["key"]][role_bucket[op["role"]]].append({
+            bucket = attr_bus[op["key"]]
+            bucket[role_bucket[op["role"]]].append({
                 "script": node.id,
                 "logicalPath": node.logical,
                 "context": ctx,
                 "api": op["api"],
                 "line": op["line"],
+                "owner": op.get("owner") or "Instance",
             })
+            ow = op.get("owner")
+            if ow and ow != "Instance":
+                bucket["owners"][ow] += 1
+            vt = op.get("valueType")
+            if vt:
+                bucket["valueTypes"][vt] += 1
 
         seen_tag = set()
         for op in sem["tagOps"]:
@@ -324,6 +406,7 @@ def aggregate_semantics(export, scripts_map, hubs, clone_to_canonical, is_librar
         # Classes with caller enrichment (`requiredBy` of defining ModuleScript)
         req_by = scripts_map.get(node.id, {}).get("requiredBy", [])
         instantiators = [export.nodes[rid].logical for rid in req_by if rid not in clone_set][:12]
+        is_core = is_roblox_core_segments(node.segments)
         for cls in sem["classes"]:
             all_classes.append({
                 **cls,
@@ -332,11 +415,12 @@ def aggregate_semantics(export, scripts_map, hubs, clone_to_canonical, is_librar
                 "readableFile": node.readable,
                 "context": ctx,
                 "isLibrary": is_lib,
+                "isRobloxCore": is_core,
                 "requiredByCount": len(req_by),
                 "requiredBySample": instantiators,
             })
 
-    def finalize_bus(raw_bus):
+    def finalize_bus(raw_bus, include_owner=False):
         out = []
         for key, roles in raw_bus.items():
             for r in ("writers", "readers", "listeners"):
@@ -345,7 +429,7 @@ def aggregate_semantics(export, scripts_map, hubs, clone_to_canonical, is_librar
                 x["script"] for r in ("writers", "readers", "listeners") for x in roles[r]
             }
             cross_script = len(scripts_involved) >= 2 and bool(roles["writers"]) and bool(roles["readers"] or roles["listeners"])
-            out.append({
+            rec = {
                 "key": key,
                 "scriptCount": len(scripts_involved),
                 "crossScriptBus": cross_script,
@@ -355,11 +439,29 @@ def aggregate_semantics(export, scripts_map, hubs, clone_to_canonical, is_librar
                 "writers": roles["writers"][:24],
                 "readers": roles["readers"][:24],
                 "listeners": roles["listeners"][:24],
-            })
+            }
+            if include_owner:
+                rt = runtime_attr_meta.get(key)
+                owners_map = roles.get("owners") or {}
+                types_map = roles.get("valueTypes") or {}
+                if rt:
+                    rec["owner"] = rt[0]
+                    rec["ownerSource"] = "runtime"
+                    if rt[1]:
+                        rec["valueType"] = rt[1]
+                elif owners_map:
+                    rec["owner"] = sorted(owners_map.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+                    rec["ownerSource"] = "static"
+                else:
+                    rec["owner"] = "Instance"
+                    rec["ownerSource"] = "unknown"
+                if "valueType" not in rec and types_map:
+                    rec["valueType"] = sorted(types_map.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+            out.append(rec)
         out.sort(key=lambda x: (not x["crossScriptBus"], -x["scriptCount"], -(x["writerCount"] + x["listenerCount"] + x["readerCount"]), x["key"]))
         return out
 
-    all_classes.sort(key=lambda c: (c["isLibrary"], -c["requiredByCount"], -len(c["methods"]), c["name"], c["logicalPath"]))
+    all_classes.sort(key=lambda c: (c["isLibrary"] or c.get("isRobloxCore", False), -c["requiredByCount"], -len(c["methods"]), c["name"], c["logicalPath"]))
     low_readability.sort(key=lambda x: (-x["inDegree"], x["readabilityScore"], -x["anonLocals"], x["logicalPath"]))
     missing_or_fallback.sort(key=lambda x: (-x["inDegree"], x["logicalPath"]))
 
@@ -369,8 +471,8 @@ def aggregate_semantics(export, scripts_map, hubs, clone_to_canonical, is_librar
     ]
 
     state_bus = {
-        "attributes": finalize_bus(attr_bus),
-        "tags": finalize_bus(tag_bus),
+        "attributes": finalize_bus(attr_bus, include_owner=True),
+        "tags": finalize_bus(tag_bus, include_owner=False),
     }
     decompile_health = {
         "uniqueScripts": scored_files,

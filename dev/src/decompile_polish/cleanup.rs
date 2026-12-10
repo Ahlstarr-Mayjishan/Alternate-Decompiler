@@ -15,9 +15,17 @@ pub struct SourceQualityMetrics {
     pub readability_score: u8,
 }
 
+pub(crate) fn floor_char_boundary(src: &str, max_bytes: usize) -> usize {
+    let mut end = max_bytes.min(src.len());
+    while end > 0 && !src.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
 /// Detect which decompiler or source origin produced a Luau file.
 pub fn detect_provenance(src: &str) -> &'static str {
-    let head = &src[..src.len().min(600)];
+    let head = &src[..floor_char_boundary(src, 600)];
     if head.contains("Pass 4 Disassembler")
         || head.contains("Potassium Bytecode Intelligence Fallback")
     {
@@ -97,7 +105,7 @@ pub fn annotate_string_char_calls(src: &str, tokens: &[Token]) -> (String, usize
                 && bytes.len() <= 96
             {
                 let close_end = tokens[sig[p]].end;
-                let trailing = &src[close_end..src.len().min(close_end + 12)];
+                let trailing = &src[close_end..floor_char_boundary(src, close_end + 12)];
                 if !trailing.trim_start().starts_with("--[[") {
                     let decoded = String::from_utf8_lossy(&bytes)
                         .replace("]]", "] ]")
@@ -144,4 +152,24 @@ pub fn compute_readability_score(
     let density = (remaining_anon_locals as f64) / ((total_lines as f64).max(10.0) / 10.0);
     let penalty = (density * 14.0).min(55.0);
     (100.0 - penalty).round().clamp(30.0, 100.0) as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decompile_polish::deobf::detect_obfuscation_fingerprint;
+
+    #[test]
+    fn handles_multibyte_utf8_across_slice_boundaries() {
+        let mut src = "-- ".to_owned();
+        src.push_str(&"a".repeat(596));
+        src.push('\u{e31}'); // 3-byte Thai mark straddling byte 600
+        src.push_str(&"b".repeat(1397));
+        src.push('\u{1f525}'); // 4-byte emoji straddling byte 2000
+        src.push_str("\nreturn string.char(65, 66, 67) .. \"ไทย\"\n");
+
+        assert_eq!(detect_provenance(&src), "clean-or-studio");
+        let fp = detect_obfuscation_fingerprint(&src);
+        assert!(!fp.detected);
+    }
 }

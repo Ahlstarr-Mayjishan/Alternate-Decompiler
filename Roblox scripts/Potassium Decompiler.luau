@@ -54,6 +54,11 @@ local api = {
 	getloadedmodules = getloadedmodules,
 	getrunningscripts = getrunningscripts,
 	getscriptclosure = getscriptclosure,
+	getgc = getgc,
+	getupvalues = if type(debug) == "table" and type(debug.getupvalues) == "function"
+		then debug.getupvalues
+		else getupvalues,
+	islclosure = islclosure,
 	saveinstance = options.SaveInstance or saveinstance,
 }
 local function available(value)
@@ -165,10 +170,94 @@ local function validUtf8(value)
 	local ok, length = pcall(utf8.len, value)
 	return ok and length ~= nil
 end
+local function safeJsonString(value, maxBytes)
+	local text = tostring(value or "")
+	if maxBytes and #text > maxBytes then
+		local cut = maxBytes - 3
+		if cut < 1 then
+			cut = 1
+		end
+		while cut > 0 and not validUtf8(text:sub(1, cut)) do
+			cut -= 1
+		end
+		text = text:sub(1, cut) .. "..."
+	end
+	if not validUtf8(text) then
+		text = text:gsub("[^\32-\126\r\n\t]", "?")
+	end
+	return text
+end
+local function safeJsonNumber(value)
+	if type(value) ~= "number" then
+		return nil
+	end
+	if value ~= value or value == math.huge or value == -math.huge then
+		return tostring(value)
+	end
+	return value
+end
+local function sanitizeForJson(value, depth, seenTables)
+	local kind = type(value)
+	if kind == "nil" or kind == "boolean" then
+		return value
+	elseif kind == "number" then
+		return safeJsonNumber(value)
+	elseif kind == "string" then
+		return safeJsonString(value)
+	elseif kind ~= "table" then
+		return safeJsonString(typeof(value))
+	end
+	local currentDepth = depth or 0
+	if currentDepth > 12 then
+		return "<max-depth>"
+	end
+	local seen = seenTables or {}
+	if seen[value] then
+		return "<cycle>"
+	end
+	seen[value] = true
+	local count = 0
+	local maxInt = 0
+	local isArray = true
+	for k in pairs(value) do
+		count += 1
+		if type(k) == "number" and k >= 1 and math.floor(k) == k then
+			if k > maxInt then
+				maxInt = k
+			end
+		else
+			isArray = false
+		end
+	end
+	local out = {}
+	if isArray and count == maxInt then
+		for i = 1, count do
+			local cleaned = sanitizeForJson(value[i], currentDepth + 1, seen)
+			table.insert(out, if cleaned == nil then "" else cleaned)
+		end
+	else
+		for k, v in pairs(value) do
+			local keyStr = safeJsonString(k)
+			local cleaned = sanitizeForJson(v, currentDepth + 1, seen)
+			if cleaned ~= nil then
+				out[keyStr] = cleaned
+			end
+		end
+	end
+	seen[value] = nil
+	return out
+end
+local function encodeJsonSafe(value)
+	local ok, encoded = pcall(HttpService.JSONEncode, HttpService, value)
+	if ok and type(encoded) == "string" then
+		return encoded
+	end
+	return HttpService:JSONEncode(sanitizeForJson(value, 0, {}))
+end
 local function arrayJson(items)
 	local encoded = {}
 	for _, item in ipairs(items) do
-		table.insert(encoded, HttpService:JSONEncode(item))
+		table.insert(encoded, encodeJsonSafe(item))
 	end
 	return "[" .. table.concat(encoded, ",") .. "]"
 end
@@ -553,7 +642,14 @@ local function collect(outputDirectory)
 					local clean = {}
 					local seenC = {}
 					for _, c in ipairs(consts) do
-						if type(c) == "string" and #c > 0 and #c <= 96 and not seenC[c] and not c:find("[\r\n%z]") then
+						if
+							type(c) == "string"
+							and #c > 0
+							and #c <= 96
+							and not seenC[c]
+							and not c:find("[\r\n%z]")
+							and validUtf8(c)
+						then
 							seenC[c] = true
 							table.insert(clean, c)
 							if #clean >= 80 then
@@ -631,13 +727,12 @@ local function collect(outputDirectory)
 	end
 	local function safeAttributePreview(value)
 		local kind = typeof(value)
-		if kind == "boolean" or kind == "number" then
+		if kind == "boolean" then
 			return value
+		elseif kind == "number" then
+			return safeJsonNumber(value)
 		elseif kind == "string" then
-			if #value <= 64 then
-				return value
-			end
-			return value:sub(1, 61) .. "..."
+			return safeJsonString(value, 64)
 		end
 		return kind
 	end
@@ -646,14 +741,21 @@ local function collect(outputDirectory)
 			placeVersion = 0,
 			collectionTags = {},
 			playerAttributes = {},
+			characterAttributes = {},
+			replicatedStorageAttributes = {},
+			workspaceAttributes = {},
+			playersAttributes = {},
 			leaderstats = {},
 			services = {},
 			runtimeConnections = {},
+			runtimeRemoteBindings = {},
 			loadedModules = {},
 			runningScripts = {},
 			configValues = {},
 			proximityPrompts = {},
 			uiButtons = {},
+			uiTree = {},
+			worldTree = {},
 		}
 		local function inspectHandler(remoteInst, signalName, fn)
 			if type(fn) ~= "function" or #ctx.runtimeConnections >= 400 then
@@ -751,6 +853,104 @@ local function collect(outputDirectory)
 				end
 				if idx % 100 == 0 then
 					task.wait()
+				end
+			end
+		end
+		if available(api.getgc) and available(api.getupvalues) then
+			local okGc, gcList = pcall(api.getgc, false)
+			if okGc and type(gcList) == "table" then
+				local seenBind = {}
+				local scanned = 0
+				local function recordRemoteBind(scriptPath, remInst, funcName, lineNum)
+					if #ctx.runtimeRemoteBindings >= 512 or typeof(remInst) ~= "Instance" then
+						return
+					end
+					local rCls = property(remInst, "ClassName")
+					if rCls ~= "RemoteEvent" and rCls ~= "RemoteFunction" and rCls ~= "UnreliableRemoteEvent" then
+						return
+					end
+					if systemInstance(remInst) then
+						return
+					end
+					local rPath = fullName(remInst)
+					local dedupKey = scriptPath .. "\0" .. rPath
+					if seenBind[dedupKey] then
+						return
+					end
+					seenBind[dedupKey] = true
+					table.insert(ctx.runtimeRemoteBindings, {
+						script = scriptPath,
+						remotePath = rPath,
+						remoteName = tostring(property(remInst, "Name") or ""),
+						remoteClass = rCls,
+						funcName = funcName,
+						line = lineNum,
+					})
+				end
+				for i = 1, #gcList do
+					if #ctx.runtimeRemoteBindings >= 512 or scanned >= 30000 then
+						break
+					end
+					local obj = gcList[i]
+					if type(obj) == "function" then
+						local isLuau = true
+						if available(api.islclosure) then
+							local okL, resL = pcall(api.islclosure, obj)
+							isLuau = okL and resL == true
+						elseif available(api.iscclosure) then
+							local okC, resC = pcall(api.iscclosure, obj)
+							isLuau = okC and resC ~= true
+						end
+						if isLuau then
+							local scriptPath = ""
+							if type(getfenv) == "function" then
+								local okE, fe = pcall(getfenv, obj)
+								if
+									okE
+									and type(fe) == "table"
+									and typeof(fe.script) == "Instance"
+									and not systemInstance(fe.script)
+								then
+									scriptPath = fullName(fe.script)
+								end
+							end
+							if scriptPath ~= "" then
+								scanned += 1
+								local okU, upvals = pcall(api.getupvalues, obj)
+								if okU and type(upvals) == "table" then
+									local funcName, lineNum = "", 0
+									if type(debug) == "table" and type(debug.info) == "function" then
+										local okI, _, l, n = pcall(debug.info, obj, "sln")
+										if okI then
+											lineNum = type(l) == "number" and l or 0
+											funcName = type(n) == "string" and n or ""
+										end
+									end
+									for _, uv in pairs(upvals) do
+										if typeof(uv) == "Instance" then
+											recordRemoteBind(scriptPath, uv, funcName, lineNum)
+										elseif type(uv) == "table" then
+											pcall(function()
+												local checked = 0
+												for _, tv in pairs(uv) do
+													checked += 1
+													if checked > 24 then
+														break
+													end
+													if typeof(tv) == "Instance" then
+														recordRemoteBind(scriptPath, tv, funcName, lineNum)
+													end
+												end
+											end)
+										end
+									end
+								end
+								if scanned % 2500 == 0 then
+									task.wait()
+								end
+							end
+						end
+					end
 				end
 			end
 		end
@@ -992,21 +1192,61 @@ local function collect(outputDirectory)
 				end
 			end
 		end
+		local function captureAttributes(inst, limit)
+			local out = {}
+			if typeof(inst) ~= "Instance" then
+				return out
+			end
+			local okA, attrs = pcall(inst.GetAttributes, inst)
+			if okA and type(attrs) == "table" then
+				local cnt = 0
+				for k, v in pairs(attrs) do
+					if type(k) == "string" then
+						cnt += 1
+						if cnt > (limit or 64) then
+							break
+						end
+						out[k] = safeAttributePreview(v)
+					end
+				end
+			end
+			return out
+		end
+		local okRsSvc, rsSvc = pcall(game.GetService, game, "ReplicatedStorage")
+		if okRsSvc and rsSvc then
+			ctx.replicatedStorageAttributes = captureAttributes(rsSvc, 80)
+		end
+		local okPlSvc, plSvc = pcall(game.GetService, game, "Players")
+		if okPlSvc and plSvc then
+			ctx.playersAttributes = captureAttributes(plSvc, 48)
+			local lp = property(plSvc, "LocalPlayer")
+			if typeof(lp) == "Instance" then
+				local ch = property(lp, "Character")
+				if typeof(ch) == "Instance" then
+					ctx.characterAttributes = captureAttributes(ch, 80)
+				end
+			end
+		end
 		local okWs, ws = pcall(game.GetService, game, "Workspace")
 		if okWs and ws then
+			ctx.workspaceAttributes = captureAttributes(ws, 64)
 			local okD, descs = pcall(ws.GetDescendants, ws)
 			if okD and type(descs) == "table" then
 				for idx, inst in ipairs(descs) do
-					if #ctx.proximityPrompts >= 100 then
+					if #ctx.proximityPrompts >= 140 then
 						break
 					end
 					if property(inst, "ClassName") == "ProximityPrompt" then
+						local pAttrs = captureAttributes(inst, 12)
 						table.insert(ctx.proximityPrompts, {
-							path = fullName(inst),
-							actionText = tostring(property(inst, "ActionText") or ""),
-							objectText = tostring(property(inst, "ObjectText") or ""),
-							holdDuration = property(inst, "HoldDuration"),
-							maxDistance = property(inst, "MaxActivationDistance"),
+							path = safeJsonString(fullName(inst)),
+							actionText = safeJsonString(property(inst, "ActionText") or "", 80),
+							objectText = safeJsonString(property(inst, "ObjectText") or "", 80),
+							holdDuration = safeJsonNumber(property(inst, "HoldDuration")),
+							maxDistance = safeJsonNumber(property(inst, "MaxActivationDistance")),
+							requiresLineOfSight = property(inst, "RequiresLineOfSight"),
+							enabled = property(inst, "Enabled"),
+							attributes = if next(pAttrs) ~= nil then pAttrs else nil,
 						})
 					end
 					if idx % 1000 == 0 then
@@ -1014,8 +1254,192 @@ local function collect(outputDirectory)
 					end
 				end
 			end
+			-- Compact World Tree snapshot: top-level containers + 1 representative sample archetype per repeating group
+			local function snapshotArchetype(inst, depth, maxDepth)
+				local cls = tostring(property(inst, "ClassName") or "Instance")
+				local nm = tostring(property(inst, "Name") or "")
+				local node = { name = nm, className = cls }
+				local attrs = captureAttributes(inst, 16)
+				if next(attrs) ~= nil then
+					node.attributes = attrs
+				end
+				if depth >= maxDepth then
+					return node
+				end
+				local okC, kids = pcall(inst.GetChildren, inst)
+				if not okC or type(kids) ~= "table" or #kids == 0 then
+					return node
+				end
+				node.childCount = #kids
+				local groups = {}
+				local order = {}
+				for _, child in ipairs(kids) do
+					local cCls = tostring(property(child, "ClassName") or "Instance")
+					local cNm = tostring(property(child, "Name") or "")
+					-- Group repeating siblings by (className, stripped trailing number)
+					local stem = cNm:gsub("[_%-%s]*%d+$", "")
+					if stem == "" then
+						stem = cNm
+					end
+					local gKey = cCls .. ":" .. stem
+					local g = groups[gKey]
+					if not g then
+						g = { count = 0, sample = child, stem = stem, cls = cCls }
+						groups[gKey] = g
+						table.insert(order, gKey)
+					end
+					g.count += 1
+				end
+				local outKids = {}
+				for _, gKey in ipairs(order) do
+					if #outKids >= 14 then
+						break
+					end
+					local g = groups[gKey]
+					local entry = snapshotArchetype(g.sample, depth + 1, maxDepth)
+					if g.count > 1 then
+						entry.groupCount = g.count
+					end
+					table.insert(outKids, entry)
+				end
+				if #outKids > 0 then
+					node.children = outKids
+				end
+				return node
+			end
+			local okWc, wKids = pcall(ws.GetChildren, ws)
+			if okWc and type(wKids) == "table" then
+				for _, child in ipairs(wKids) do
+					if #ctx.worldTree >= 28 then
+						break
+					end
+					local cls = tostring(property(child, "ClassName") or "")
+					if cls ~= "Terrain" and cls ~= "Camera" then
+						table.insert(ctx.worldTree, snapshotArchetype(child, 0, 2))
+					end
+				end
+			end
+			-- Also capture equipped Tool archetype from LocalPlayer.Character if present
+			if okPlSvc and plSvc then
+				local lp = property(plSvc, "LocalPlayer")
+				local ch = if typeof(lp) == "Instance" then property(lp, "Character") else nil
+				if typeof(ch) == "Instance" then
+					local okCc, cKids = pcall(ch.GetChildren, ch)
+					if okCc and type(cKids) == "table" then
+						for _, child in ipairs(cKids) do
+							if property(child, "ClassName") == "Tool" then
+								local toolSnap = snapshotArchetype(child, 0, 2)
+								toolSnap.equippedSample = true
+								table.insert(ctx.worldTree, toolSnap)
+								break
+							end
+						end
+					end
+				end
+			end
+		end
+		-- Compact UI Tree snapshot (prefer live PlayerGui; fallback to StarterGui)
+		local uiRoot = nil
+		if okPlSvc and plSvc then
+			local lp = property(plSvc, "LocalPlayer")
+			if typeof(lp) == "Instance" then
+				local okPg, pg = pcall(lp.FindFirstChildOfClass, lp, "PlayerGui")
+				if okPg and typeof(pg) == "Instance" then
+					uiRoot = pg
+				end
+			end
 		end
 		local okSg, sg = pcall(game.GetService, game, "StarterGui")
+		if uiRoot == nil and okSg and sg then
+			uiRoot = sg
+		end
+		if uiRoot ~= nil then
+			local uiClasses = {
+				ScreenGui = true,
+				Frame = true,
+				ScrollingFrame = true,
+				CanvasGroup = true,
+				TextButton = true,
+				ImageButton = true,
+				TextLabel = true,
+				TextBox = true,
+			}
+			local function snapshotUiNode(inst, depth)
+				local cls = tostring(property(inst, "ClassName") or "")
+				if not uiClasses[cls] then
+					return nil
+				end
+				local node = { name = tostring(property(inst, "Name") or ""), className = cls }
+				if cls == "ScreenGui" then
+					node.enabled = property(inst, "Enabled")
+				else
+					node.visible = property(inst, "Visible")
+				end
+				if cls == "TextButton" or cls == "TextLabel" or cls == "TextBox" then
+					local txt = safeJsonString(property(inst, "Text") or "", 40)
+					if txt ~= "" then
+						node.text = txt
+					end
+				end
+				if depth >= 3 then
+					return node
+				end
+				local okC, kids = pcall(inst.GetChildren, inst)
+				if not okC or type(kids) ~= "table" then
+					return node
+				end
+				local groups = {}
+				local order = {}
+				for _, child in ipairs(kids) do
+					local cCls = tostring(property(child, "ClassName") or "")
+					if uiClasses[cCls] then
+						local cNm = tostring(property(child, "Name") or "")
+						local stem = cNm:gsub("[_%-%s]*%d+$", "")
+						if stem == "" then
+							stem = cNm
+						end
+						local gKey = cCls .. ":" .. stem
+						if not groups[gKey] then
+							groups[gKey] = { count = 0, sample = child }
+							table.insert(order, gKey)
+						end
+						groups[gKey].count += 1
+					end
+				end
+				local outKids = {}
+				for _, gKey in ipairs(order) do
+					if #outKids >= 14 then
+						break
+					end
+					local g = groups[gKey]
+					local sub = snapshotUiNode(g.sample, depth + 1)
+					if sub then
+						if g.count > 1 then
+							sub.groupCount = g.count
+						end
+						table.insert(outKids, sub)
+					end
+				end
+				if #outKids > 0 then
+					node.children = outKids
+				end
+				return node
+			end
+			local okUc, uKids = pcall(uiRoot.GetChildren, uiRoot)
+			if okUc and type(uKids) == "table" then
+				for _, child in ipairs(uKids) do
+					if #ctx.uiTree >= 32 then
+						break
+					end
+					if property(child, "ClassName") == "ScreenGui" then
+						local snap = snapshotUiNode(child, 0)
+						if snap then
+							table.insert(ctx.uiTree, snap)
+						end
+					end
+				end
+			end
+		end
 		if okSg and sg then
 			local okD, descs = pcall(sg.GetDescendants, sg)
 			if okD and type(descs) == "table" then
@@ -1025,12 +1449,9 @@ local function collect(outputDirectory)
 					end
 					local cls = property(inst, "ClassName")
 					if cls == "TextButton" or cls == "ImageButton" then
-						local txt = if cls == "TextButton" then tostring(property(inst, "Text") or "") else ""
-						if #txt > 48 then
-							txt = txt:sub(1, 45) .. "..."
-						end
+						local txt = if cls == "TextButton" then safeJsonString(property(inst, "Text") or "", 48) else ""
 						table.insert(ctx.uiButtons, {
-							path = fullName(inst),
+							path = safeJsonString(fullName(inst)),
 							className = cls,
 							text = txt,
 						})
@@ -1078,7 +1499,7 @@ local function writeAhl(report)
 		fallbackReason = report.fallbackReason,
 		gameContext = report.gameContext,
 	}
-	local encoded = HttpService:JSONEncode(packet)
+	local encoded = encodeJsonSafe(packet)
 	encoded = encoded:sub(1, -2)
 		.. ',"nodes":'
 		.. arrayJson(report.nodes)
@@ -1246,7 +1667,7 @@ local function runExport(format)
 			stats = report.stats,
 			gameContext = report.gameContext,
 		}
-		local encoded = HttpService:JSONEncode(packet)
+		local encoded = encodeJsonSafe(packet)
 		api.writefile(
 			CONFIG.OutputRoot .. "/manifest.json",
 			encoded:sub(1, -2) .. ',"nodes":' .. arrayJson(report.nodes) .. "}"

@@ -5,12 +5,13 @@ import os
 from pathlib import Path
 import re
 from .analyzer import _clean_inline, _extract_module_proxy_behaviors, _extract_module_static_exports, analyze_script
-from .model import FORMAT, HEADER_LINES, REMOTES, SCRIPTS, VERSION, RefError, no_links, read_bytes, read_json, regular
+from .data_schemas import build_data_schemas
+from .model import FORMAT, HEADER_LINES, REMOTES, SCRIPTS, VERSION, RefError, is_roblox_core_segments, no_links, normalize_player_segments, read_bytes, read_json, regular
 from .semantics import aggregate_semantics
 from .ui_map import build_ui_map
 
 def logical_key(node):
-    return json.dumps([list(node.segments), list(node.ancestry)], ensure_ascii=False, separators=(",", ":"))
+    return json.dumps([list(normalize_player_segments(node.segments)), list(node.ancestry)], ensure_ascii=False, separators=(",", ":"))
 
 
 def load_watch(path):
@@ -130,7 +131,9 @@ _LIBRARY_PREFIXES = (
 
 
 def _is_library_node(node):
-    """True for third-party/vendor package modules (e.g. Wally Packages/, _Index/, React/LuauPolyfill)."""
+    """True for third-party/vendor package modules (React/LuauPolyfill) or Roblox default core scripts."""
+    if is_roblox_core_segments(node.segments):
+        return True
     for seg in node.segments:
         low = seg.lower()
         if low in _LIBRARY_SEGMENTS or low.startswith(_LIBRARY_PREFIXES):
@@ -352,8 +355,8 @@ def build_graph(export, watch, previous, spy_events=None):
             all_proto[ev["remote"]].append(ev)
         for tag, line, api in mech["tags"]:
             mech_tags[tag].append({"script": node.id, "line": line, "api": api})
-        for attr, line, api in mech["attributes"]:
-            mech_attrs[attr].append({"script": node.id, "line": line, "api": api})
+        for attr, line, api, owner_lbl, val_ty in mech["attributes"]:
+            mech_attrs[attr].append({"script": node.id, "line": line, "api": api, "owner": owner_lbl, "valueType": val_ty})
         for key, line, src in mech["keybinds"]:
             mech_keys[key].append({"script": node.id, "line": line, "source": src})
         for api, line, label in mech["loops"]:
@@ -456,6 +459,56 @@ def build_graph(export, watch, previous, spy_events=None):
                         "caller": caller_s,
                         "evidence": "observed-runtime",
                     })
+    # Fuse live GC/upvalue remote bindings (`gameContext.runtimeRemoteBindings`) to break past
+    # the static ceiling for dynamic-name or obfuscated scripts holding real live Remote instances.
+    observed_upvalue_edges = 0
+    if isinstance(live_ctx_raw, dict) and isinstance(live_ctx_raw.get("runtimeRemoteBindings"), list):
+        script_by_path = {n.logical.lower(): n.id for n in export.scripts}
+        existing_pairs = {(e["source"], e["target"]) for e in edges if e["kind"] == "remote"}
+        for bind in live_ctx_raw["runtimeRemoteBindings"]:
+            if not isinstance(bind, dict):
+                continue
+            rpath = str(bind.get("remotePath") or "").replace(".", "/").strip("/")
+            rname = rpath.split("/")[-1] if rpath else str(bind.get("remoteName") or "")
+            matched = remote_by_path.get(rpath.lower())
+            if matched is None and rname:
+                cands = remote_by_name.get(rname.lower(), [])
+                if len(cands) == 1:
+                    matched = cands[0]
+            if matched is None:
+                continue
+            spath = str(bind.get("script") or "").replace(".", "/").strip("/")
+            sid = script_by_path.get(spath.lower())
+            fn_s = str(bind.get("funcName") or "")
+            line_s = int(bind.get("line") or 0)
+            detail = f"upvalue({fn_s}:{line_s})" if fn_s else f"upvalue(L{line_s})"
+            dir_s = "client->server" if not export.nodes[matched].cls.startswith("Bindable") else "local"
+            sig = ("UpvalueRef", dir_s, detail, spath)
+            if sig not in seen_obs[matched] and len(observed_by_remote[matched]) < 20:
+                seen_obs[matched].add(sig)
+                observed_by_remote[matched].append({
+                    "api": "UpvalueRef",
+                    "direction": dir_s,
+                    "args": detail,
+                    "caller": spath,
+                    "evidence": "observed-upvalue",
+                })
+            if sid is not None and sid in scripts and (sid, matched) not in existing_pairs:
+                existing_pairs.add((sid, matched))
+                upv_edge = {
+                    "kind": "remote",
+                    "source": sid,
+                    "target": matched,
+                    "line": line_s,
+                    "code": detail,
+                    "api": "UpvalueRef",
+                    "mode": "reference",
+                    "direction": dir_s,
+                    "evidence": "observed-upvalue",
+                }
+                edges.append(upv_edge)
+                remote_users[matched].append(upv_edge)
+                observed_upvalue_edges += 1
 
     remotes = []
     protocol = []
@@ -529,7 +582,7 @@ def build_graph(export, watch, previous, spy_events=None):
     flows.sort(key=lambda f: (-(1 if (f["triggers"] and f["remotesSent"]) else 0), -(len(f["remotesSent"]) * 3 + len(f["triggers"]) + len(f["moduleCalls"])), f["logicalPath"]))
 
     def identity(node):
-        return {"id": node.id, "pathSegments": list(node.segments), "classPath": list(node.ancestry), "className": node.cls}
+        return {"id": node.id, "pathSegments": list(normalize_player_segments(node.segments)), "classPath": list(node.ancestry), "className": node.cls}
 
     hashes = {"format": FORMAT + "-hashes", "formatVersion": 1, "analyzerVersion": VERSION, "scripts": [], "remotes": []}
     for node in export.scripts:
@@ -550,17 +603,24 @@ def build_graph(export, watch, previous, spy_events=None):
         total = sum(item[field] for item in scripts.values())
         resolved = sum(len(item[collection]) for item in scripts.values())
         stats[name] = {"resolved": resolved, "total": total, "percent": round(100 * resolved / total, 2) if total else None}
-    # Transparent breakdown of exact vs inferred-child and network remotes vs local bindables.
-    net_apis = ("FireServer", "InvokeServer", "FireClient", "FireAllClients", "OnClientEvent", "OnServerEvent", "OnClientInvoke", "OnServerInvoke")
-    rem_exact = sum(1 for e in edges if e["kind"] == "remote" and e.get("evidence") == "static-source")
-    rem_inferred = sum(1 for e in edges if e["kind"] == "remote" and e.get("evidence") == "static-inferred-child")
+    # Transparent breakdown of exact vs proxy vs inferred-child vs observed-upvalue, and network vs bindable.
+    net_apis = ("FireServer", "InvokeServer", "FireClient", "FireAllClients", "InvokeClient", "OnClientEvent", "OnServerEvent", "OnClientInvoke", "OnServerInvoke")
+    rem_exact = sum(1 for e in edges if e["kind"] == "remote" and e.get("evidence") in {"static-source", "static-proxy-registry"})
+    rem_proxy = sum(1 for e in edges if e["kind"] == "remote" and e.get("evidence") == "static-proxy-registry")
+    rem_inferred = sum(1 for e in edges if e["kind"] == "remote" and e.get("evidence") in {"static-inferred-child", "static-proxy-inferred"})
     net_res = sum(1 for e in edges if e["kind"] == "remote" and e.get("api", "").startswith(net_apis))
     net_unres = sum(1 for u in unresolved if u["kind"] == "remote" and u.get("reason", "").startswith(net_apis))
-    bind_res = sum(1 for e in edges if e["kind"] == "remote" and not e.get("api", "").startswith(net_apis))
+    bind_res = sum(1 for e in edges if e["kind"] == "remote" and e.get("evidence") != "observed-upvalue" and not e.get("api", "").startswith(net_apis))
     bind_unres = sum(1 for u in unresolved if u["kind"] == "remote" and not u.get("reason", "").startswith(net_apis))
+    proxy_plumbing = sum(item.get("proxyWrapperSites", 0) for item in scripts.values())
+    dead_inlined = sum(item.get("deadInlinedHelperSites", 0) for item in scripts.values())
     stats["remoteBreakdown"] = {
         "exact": rem_exact,
+        "proxyExact": rem_proxy,
         "inferred": rem_inferred,
+        "proxyWrapperPlumbing": proxy_plumbing,
+        "deadInlinedHelperSites": dead_inlined,
+        "observedUpvalueEdges": observed_upvalue_edges,
         "network": {"resolved": net_res, "total": net_res + net_unres, "percent": round(100 * net_res / (net_res + net_unres), 2) if (net_res + net_unres) else None},
         "bindable": {"resolved": bind_res, "total": bind_res + bind_unres, "percent": round(100 * bind_res / (bind_res + bind_unres), 2) if (bind_res + bind_unres) else None},
     }
@@ -589,6 +649,22 @@ def build_graph(export, watch, previous, spy_events=None):
     ui_map = build_ui_map(export, scripts, flows, sem_bundle["stateBus"], clone_to_canonical)
     mech_loops.sort(key=lambda x: (x["api"], export.nodes[x["script"]].logical, x["line"]))
     mech_tables.sort(key=lambda x: (x["isLibrary"], -x["entries"], x["logicalPath"], x["id"]))
+    data_schemas = build_data_schemas(export, mech_tables)
+    pitfalls_list = []
+    for node in export.scripts:
+        if node.id in clone_set or _is_library_node(node):
+            continue
+        pf = per_script_mech[node.id].get("pitfalls") or {}
+        if pf.get("inPlaceMutations") or pf.get("frozenTables") or pf.get("antiTamper"):
+            pitfalls_list.append({
+                "id": node.id,
+                "logicalPath": node.logical,
+                "readableFile": node.readable,
+                "inPlaceMutations": pf.get("inPlaceMutations", []),
+                "frozenTables": pf.get("frozenTables", []),
+                "antiTamper": pf.get("antiTamper", []),
+            })
+    pitfalls_list.sort(key=lambda p: (-(len(p["inPlaceMutations"]) * 2 + len(p["frozenTables"]) * 2 + len(p["antiTamper"])), p["logicalPath"]))
     mechanics = {
         "tags": {k: sorted(v, key=lambda x: (x["script"], x["line"], x["api"])) for k, v in sorted(mech_tags.items())},
         "attributes": {k: sorted(v, key=lambda x: (x["script"], x["line"], x["api"])) for k, v in sorted(mech_attrs.items())},
@@ -605,7 +681,7 @@ def build_graph(export, watch, previous, spy_events=None):
              "remotes": remotes, "protocol": protocol, "hubs": hubs, "mechanics": mechanics,
              "stateBus": sem_bundle["stateBus"], "classes": sem_bundle["classes"],
              "assetXrefs": sem_bundle["assetXrefs"], "decompileHealth": sem_bundle["decompileHealth"],
-             "uiMap": ui_map,
+             "uiMap": ui_map, "dataSchemas": data_schemas, "pitfalls": pitfalls_list[:80],
              "moduleCalls": all_module_calls, "flows": flows,
              "dedup": {"runtimeClones": len(clone_to_canonical), "canonicalMap": clone_to_canonical},
              "unresolved": unresolved, "stats": stats, "watch": watch,

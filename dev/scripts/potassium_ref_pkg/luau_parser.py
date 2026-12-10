@@ -263,6 +263,12 @@ class Binding:
     mutated: bool = False
     func_depth: int = 0
     refinements: list = dataclasses.field(default_factory=list)
+    assigned_values: list = dataclasses.field(default_factory=list)
+    owner_fn: object = None
+    param_index: int = -1
+    child_of: object = None
+    name_guards: list = dataclasses.field(default_factory=list)
+    read_count: int = 0
 
 
 @dataclasses.dataclass(eq=False, slots=True)
@@ -292,6 +298,8 @@ class Parser:
         self.functions = []
         self.returns = []
         self.opaque = []
+        self.fn_param_bindings = {}
+        self.local_fn_bindings = []
         self.depth = 0
         self.function_depth = 0
 
@@ -325,7 +333,9 @@ class Parser:
     def variable(self, token):
         for scope in reversed(self.scopes):
             if token.value in scope:
-                return Expr("binding", scope[token.value], token, token.end)
+                b = scope[token.value]
+                b.read_count += 1
+                return Expr("binding", b, token, token.end)
         return Expr("global", token.value, token, token.end)
 
     def member(self, owner, token, name, end):
@@ -398,9 +408,12 @@ class Parser:
         self.expect("(")
         params = {}
         param_names = []
+        param_bindings = []
         if method:
-            params["self"] = Binding("self")
+            sb = Binding("self", param_index=0)
+            params["self"] = sb
             param_names.append("self")
+            param_bindings.append(sb)
         while self.current.syntax != ")":
             if self.accept("..."):
                 param_names.append("...")
@@ -408,8 +421,10 @@ class Parser:
                     self.skip_type({")"})
                 break
             param = self.name()
-            params[param.value] = Binding(param.value)
+            pb = Binding(param.value, param_index=len(param_bindings))
+            params[param.value] = pb
             param_names.append(param.value)
+            param_bindings.append(pb)
             if self.accept(":"):
                 self.skip_type({",", ")"})
             if not self.accept(","):
@@ -423,7 +438,11 @@ class Parser:
         end = self.expect("end")
         self.function_depth -= 1
         self.scopes.pop()
-        return Expr("function", param_names, token, end.end)
+        fn_expr = Expr("function", param_names, token, end.end)
+        for pb in param_bindings:
+            pb.owner_fn = fn_expr
+        self.fn_param_bindings[fn_expr] = param_bindings
+        return fn_expr
 
     _RESERVED_GLOBALS = {"game", "script", "workspace", "require", "setmetatable", "table", "Enum"}
 
@@ -452,6 +471,10 @@ class Parser:
             else:
                 binding.mutated = True
                 binding.refinements.clear()
+                if not compound and len(binding.assigned_values) < 16:
+                    binding.assigned_values.append(right)
+                elif compound:
+                    binding.assigned_values.append(Expr("computed", None, left.token, left.end))
         elif left.kind == "global":
             gname = left.data
             if (not compound and self.depth == 1 and self.function_depth == 0
@@ -481,7 +504,9 @@ class Parser:
                 name = self.name()
                 binding = Binding(name.value)
                 self.scopes[-1][name.value] = binding
-                binding.value = self.function(token)
+                fn_e = self.function(token)
+                binding.value = fn_e
+                self.local_fn_bindings.append((binding, fn_e))
                 return
             if self.current.syntax == "function":
                 self.take()
@@ -510,7 +535,9 @@ class Parser:
                 name = self.name()
                 binding = Binding(name.value)
                 self.scopes[-1][name.value] = binding
-                binding.value = self.function(token)
+                fn_e = self.function(token)
+                binding.value = fn_e
+                self.local_fn_bindings.append((binding, fn_e))
                 return
             names = []
             while True:
@@ -553,13 +580,17 @@ class Parser:
                 self.returns.append(values)
             return
         if self.accept("if"):
-            self.expression()
-            self.expect("then")
+            cond = self.expression()
+            then_tok = self.expect("then")
+            then_start = then_tok.end
             self.scoped_block({"elseif", "else", "end"})
+            self._record_name_guards(cond, then_start, self.current.start)
             while self.accept("elseif"):
-                self.expression()
-                self.expect("then")
+                econd = self.expression()
+                ethen = self.expect("then")
+                ethen_start = ethen.end
                 self.scoped_block({"elseif", "else", "end"})
+                self._record_name_guards(econd, ethen_start, self.current.start)
             if self.accept("else"):
                 self.scoped_block({"end"})
             self.expect("end")
@@ -722,9 +753,18 @@ class Parser:
                 name = self.name()
                 callee = self.member(expr, name, name.value, name.end)
                 args, end = self.arguments()
-                expr = Expr("call", (callee, args, True), expr.token, end)
-                self.calls.append(expr)
-            elif self.current.syntax in {"(", "{"} or self.current.kind in {"string", "interp_start"}:
+                call_expr = Expr("call", (callee, args, True), expr.token, end)
+                self.calls.append(call_expr)
+                # Tag `parent.ChildAdded:Connect(function(child) ... end)` parameter ownership
+                if (name.value in {"Connect", "Once"} and args and args[0].kind == "function"
+                        and expr.kind == "member" and expr.data[1] in {"ChildAdded", "DescendantAdded"}):
+                    pbs = self.fn_param_bindings.get(args[0])
+                    if pbs:
+                        pbs[0].child_of = expr.data[0]
+                expr = call_expr
+            elif (self.current.syntax in {"(", "{"} or self.current.kind in {"string", "interp_start"}) and not (
+                expr.kind == "literal" and self.current.syntax == "(" and self.current.line > expr.token.line
+            ):
                 if expr.kind == "global" and expr.data in {"setfenv", "getfenv"}:
                     self.uses_setfenv = True
                 args, end = self.arguments()
@@ -738,9 +778,35 @@ class Parser:
             op = self.take().value
             precedence = self.PRECEDENCE[op]
             right = self.expression(precedence if op in {"^", ".."} else precedence + 1)
-            expr = Expr("computed", None, expr.token, right.end)
+            if op in {"and", "or", "=="}:
+                expr = Expr("binop", (op, expr, right), expr.token, right.end)
+            else:
+                expr = Expr("computed", None, expr.token, right.end)
         self.depth -= 1
         return expr
+
+    @staticmethod
+    def _record_name_guards(cond, block_start, block_end):
+        """Extract conjunctive `param.Name == "<literal>"` guards from an `if` condition."""
+        stack = [cond]
+        while stack:
+            node = stack.pop()
+            if node is None or node.kind != "binop":
+                continue
+            op, left, right = node.data
+            if op == "and":
+                stack.append(left)
+                stack.append(right)
+            elif op == "==":
+                pair = None
+                if left.kind == "member" and left.data[1] == "Name" and right.kind == "string":
+                    pair = (left.data[0], right.data)
+                elif right.kind == "member" and right.data[1] == "Name" and left.kind == "string":
+                    pair = (right.data[0], left.data)
+                if pair is not None:
+                    owner_expr, name_lit = pair
+                    if owner_expr.kind == "binding" and len(owner_expr.data.name_guards) < 8:
+                        owner_expr.data.name_guards.append((block_start, block_end, name_lit))
 
     def arguments(self):
         if self.accept("("):

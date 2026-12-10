@@ -602,12 +602,14 @@ class GameRefIndex:
                     if len(entries) >= lim:
                         break
             i += 1
+        schema_rec = next((s for s in (self.graph.get("dataSchemas") or []) if s.get("id") == node["id"]), None)
         return {
             "found": True,
             "logicalPath": node["logicalPath"],
             "readableFile": node.get("readableFile"),
             "keyFilter": key_filter,
             "count": len(entries),
+            "unionSchema": schema_rec.get("unionSchema") if schema_rec else None,
             "entries": entries,
             "otherMatches": [m["logicalPath"] for m in matched[1:]],
         }
@@ -753,6 +755,7 @@ class GameRefIndex:
                 if m and len(fn_outline) < 50:
                     fn_outline.append({"name": m.group(1), "params": m.group(2).strip(), "line": idx})
 
+        pitfall_rec = next((p for p in (self.graph.get("pitfalls") or []) if p.get("id") == sid), None)
         return {
             "found": True,
             "id": sid,
@@ -760,6 +763,7 @@ class GameRefIndex:
             "className": node.get("className"),
             "readableFile": node.get("readableFile"),
             "context": hinfo.get("context"),
+            "executionContext": an.get("executionContext"),
             "isLibrary": hinfo.get("isLibrary"),
             "health": {
                 "provenance": hinfo.get("provenance"),
@@ -767,6 +771,7 @@ class GameRefIndex:
                 "lineCount": hinfo.get("lineCount"),
                 "anonLocals": hinfo.get("anonLocals"),
             },
+            "pitfalls": pitfall_rec,
             "exportsStatus": an.get("exportsStatus"),
             "exports": an.get("exports", [])[:40],
             "requires": requires[:30],

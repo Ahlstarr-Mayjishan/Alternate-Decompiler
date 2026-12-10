@@ -96,9 +96,9 @@ const STRING_METHODS: &[&str] = &[
 ];
 
 fn line_of(src: &str, byte_offset: usize) -> usize {
-    src[..byte_offset.min(src.len())]
-        .bytes()
-        .filter(|&b| b == b'\n')
+    src.as_bytes()[..byte_offset.min(src.len())]
+        .iter()
+        .filter(|&&b| b == b'\n')
         .count()
         + 1
 }

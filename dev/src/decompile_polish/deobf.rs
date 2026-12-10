@@ -7,6 +7,7 @@
 //!   (e.g. `"\072\101\108\108\111"` -> `"\072\101\108\108\111" --[[ "Hello" ]]`)
 //!   and constant `bit32.bxor(a, b)` calls without modifying runtime semantics.
 
+use super::cleanup::floor_char_boundary;
 use super::lexer::{Token, TokenKind};
 use serde::Serialize;
 
@@ -21,7 +22,7 @@ pub struct ObfuscationFingerprint {
 
 /// Detect common Roblox Luau obfuscator fingerprints deterministically.
 pub fn detect_obfuscation_fingerprint(src: &str) -> ObfuscationFingerprint {
-    let head = &src[..src.len().min(2000)];
+    let head = &src[..floor_char_boundary(src, 2000)];
     let mut indicators = Vec::new();
     let mut family = "none";
     let mut confidence = "none";
@@ -183,7 +184,7 @@ pub fn annotate_obfuscated_literals(src: &str, tokens: &[Token]) -> (String, usi
         if tok.kind == TokenKind::String
             && let Some(decoded) = decode_escaped_string_literal(tok.slice(src))
         {
-            let trailing = &src[tok.end..src.len().min(tok.end + 12)];
+            let trailing = &src[tok.end..floor_char_boundary(src, tok.end + 12)];
             if !trailing.trim_start().starts_with("--[[") {
                 let safe = decoded.replace("]]", "] ]").replace('"', "\\\"");
                 insertions.push((tok.end, format!(" --[[ \"{safe}\" ]]")));
@@ -207,7 +208,7 @@ pub fn annotate_obfuscated_literals(src: &str, tokens: &[Token]) -> (String, usi
             )
         {
             let end_pos = tokens[sig[i + 7]].end;
-            let trailing = &src[end_pos..src.len().min(end_pos + 12)];
+            let trailing = &src[end_pos..floor_char_boundary(src, end_pos + 12)];
             if !trailing.trim_start().starts_with("--[[") {
                 let val = a ^ b;
                 let char_hint = if (32..=126).contains(&val) {

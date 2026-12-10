@@ -2,7 +2,7 @@
 import json
 import re
 from .luau_parser import Expr, Parser, SyntaxIssue
-from .model import CALLBACK_APIS, EVENT_APIS, REMOTES, SEND_APIS, shorten
+from .model import CALLBACK_APIS, EVENT_APIS, REMOTES, SEND_APIS, is_roblox_core_segments, shorten
 from .resolver import Resolved, Resolver, _ensure_inferred_remote
 
 _TAG_APIS = {"GetTagged", "HasTag", "AddTag", "RemoveTag", "GetInstanceAddedSignal", "GetInstanceRemovedSignal"}
@@ -97,22 +97,184 @@ def _summarize_expr(expr, resolver, depth=0):
     return "expr"
 
 
+_NOISE_CMD_PREFIXES = ("rbxassetid://", "rbxasset://", "http://", "https://", "rbxthumb://")
+
+
+def _is_valid_command_literal(val):
+    """Filter out asset URLs, long UI sentences, and pipe-delimited text from remote command tokens."""
+    if not isinstance(val, str):
+        return False
+    s = val.strip()
+    if not (1 <= len(s) <= 40) or any(ord(c) < 32 for c in s):
+        return False
+    low = s.lower()
+    if low.startswith(_NOISE_CMD_PREFIXES):
+        return False
+    if "|" in s or s.count(" ") >= 4:
+        return False
+    return True
+
+
 def _extract_command_literal(args, api, resolver):
     start_idx = 1 if api in {"FireClient", "InvokeClient"} else 0
     if len(args) <= start_idx:
         return None
     first = args[start_idx]
     res = resolver.resolve(first)
-    if res.kind == "string" and 1 <= len(res.value) <= 48 and all(ord(c) >= 32 for c in res.value):
+    if res.kind == "string" and _is_valid_command_literal(res.value):
         return res.value
     if res.kind == "table" and isinstance(res.value, Expr) and isinstance(res.value.data, tuple):
         fields, _ = res.value.data
         for k, v_expr in fields:
             if isinstance(k, str) and k.lower() in _CMD_FIELD_KEYS:
                 vr = resolver.resolve(v_expr)
-                if vr.kind == "string" and 1 <= len(vr.value) <= 48 and all(ord(c) >= 32 for c in vr.value):
+                if vr.kind == "string" and _is_valid_command_literal(vr.value):
                     return f"{k}={vr.value}"
     return None
+
+
+def _infer_attr_owner(owner_expr, resolver):
+    """Infer a concise semantic Owner label for `:GetAttribute` / `:SetAttribute` (e.g. LocalPlayer, Character, ReplicatedStorage)."""
+    res = resolver.resolve(owner_expr)
+    if res.kind == "node":
+        n = resolver.export.nodes[res.value]
+        if n.cls == "Player":
+            return "LocalPlayer"
+        if n.cls in {"ReplicatedStorage", "Workspace", "Players", "Lighting", "StarterGui", "SoundService"}:
+            return n.cls
+        if n.cls in {"Model", "Part", "MeshPart", "BasePart", "Humanoid", "Tool", "Folder", "Configuration", "ProximityPrompt"}:
+            return f"{n.cls}({n.name})"
+        return n.cls
+    # Heuristic fallback from AST owner expression name
+    if owner_expr.kind == "member" and isinstance(owner_expr.data[1], str):
+        leaf = owner_expr.data[1]
+        low = leaf.lower()
+        if leaf in {"LocalPlayer", "Character", "Humanoid", "ReplicatedStorage", "Workspace"}:
+            return leaf
+        if "char" in low:
+            return "Character"
+        if "player" in low or low == "plr":
+            return "Player"
+        if "humanoid" in low or low == "hum":
+            return "Humanoid"
+        if "tool" in low or "gun" in low or "weapon" in low:
+            return "Tool"
+        return f"Instance(.{leaf[:20]})"
+    if owner_expr.kind == "binding":
+        nm = owner_expr.data.name
+        low = nm.lower()
+        if low in {"localplayer", "lp", "player", "plr"}:
+            return "LocalPlayer" if low in {"localplayer", "lp"} else "Player"
+        if "char" in low:
+            return "Character"
+        if "hum" in low:
+            return "Humanoid"
+        if low in {"rs", "replicatedstorage"}:
+            return "ReplicatedStorage"
+        if low in {"ws", "workspace"}:
+            return "Workspace"
+        if "part" in low or "hit" in low or "basepart" in low:
+            return "Instance(Part)"
+        if "model" in low or "rig" in low or "mob" in low or "enemy" in low:
+            return "Instance(Model)"
+        if "tool" in low or "gun" in low or "weapon" in low:
+            return "Instance(Tool)"
+        if "prompt" in low:
+            return "ProximityPrompt"
+        if "gui" in low or "frame" in low or "btn" in low or "button" in low:
+            return "GuiObject"
+    if owner_expr.kind == "global":
+        if owner_expr.data == "workspace":
+            return "Workspace"
+        if owner_expr.data == "script":
+            return "Script"
+    return "Instance"
+
+
+def _infer_attr_value_type(val_expr, resolver):
+    """Infer Luau scalar/Roblox type of the 2nd argument to `:SetAttribute(key, value)`."""
+    if val_expr is None:
+        return None
+    if val_expr.kind == "string":
+        return "string"
+    if val_expr.kind == "literal":
+        v = str(val_expr.data)
+        if v in {"true", "false"}:
+            return "boolean"
+        if v == "nil":
+            return "nil"
+        return "number"
+    if val_expr.kind == "call":
+        callee, _, _ = val_expr.data
+        if callee.kind == "member" and callee.data[0].kind == "global" and callee.data[0].data in _CTOR_OWNERS:
+            return callee.data[0].data
+    res = resolver.resolve(val_expr)
+    if res.kind == "string":
+        return "string"
+    if res.kind == "literal":
+        v = str(res.value)
+        return "boolean" if v in {"true", "false"} else ("nil" if v == "nil" else "number")
+    return None
+
+
+def _classify_execution_context(node):
+    """Classify a script's execution context for the 10-line readable header badge."""
+    if is_roblox_core_segments(node.segments):
+        return "roblox-core"
+    if node.cls == "Script":
+        return "server-only"
+    if node.segments and node.segments[0] == "Workspace":
+        return "workspace-script"
+    if node.cls == "LocalScript":
+        return "client-only"
+    text = node.text or ""
+    has_srv = "IsServer(" in text or "ServerScriptService" in text or "FireClient" in text or "FireAllClients" in text
+    has_cli = "IsClient(" in text or "LocalPlayer" in text or "FireServer" in text or "OnClientEvent" in text
+    if has_srv and has_cli:
+        return "shared (IsServer+IsClient)"
+    if has_srv and node.segments and node.segments[0] == "ReplicatedStorage":
+        return "shared (IsServer)"
+    if node.segments and node.segments[0] in {"StarterPlayer", "StarterGui", "Players", "ReplicatedFirst"}:
+        return "client-only"
+    return "shared-module"
+
+
+def _detect_static_pitfalls(node, parser):
+    """Fast static detector for external-caller pitfalls (in-place param mutation, table.freeze, anti-tamper/rate-limit)."""
+    pitfalls = {"inPlaceMutations": [], "frozenTables": [], "antiTamper": []}
+    if node.missing or parser is None:
+        return pitfalls
+    # 1. In-place parameter table mutations (`param.Field = ...` where param != self)
+    seen_mut = set()
+    for left, _ in parser.assignments:
+        lhs_owner, fname = left.data
+        if isinstance(fname, str) and lhs_owner.kind == "binding":
+            b = lhs_owner.data
+            if b.owner_fn is not None and b.name != "self" and b.param_index >= 0:
+                key = (b.name, fname)
+                if key not in seen_mut and len(pitfalls["inPlaceMutations"]) < 8:
+                    seen_mut.add(key)
+                    pitfalls["inPlaceMutations"].append({"param": b.name, "field": fname, "line": left.token.line})
+    # 2. `table.freeze(...)` and `:Kick(...)` calls
+    for call in parser.calls:
+        callee, _, method = call.data
+        if callee.kind == "member":
+            owner_e, mname = callee.data
+            if not method and mname == "freeze" and owner_e.kind == "global" and owner_e.data == "table":
+                if len(pitfalls["frozenTables"]) < 6:
+                    pitfalls["frozenTables"].append(call.token.line)
+            elif method and mname == "Kick":
+                if len(pitfalls["antiTamper"]) < 8:
+                    pitfalls["antiTamper"].append({"kind": "Kick", "line": call.token.line})
+    # 3. Fast line-level rate-limit / distance sanity checks
+    for idx, line in enumerate((node.text or "").split("\n"), 1):
+        if len(pitfalls["antiTamper"]) >= 8:
+            break
+        if (".Magnitude >" in line or ".Magnitude >=" in line) and ("if " in line or "return" in line):
+            pitfalls["antiTamper"].append({"kind": "distance-check", "line": idx})
+        elif ("os.clock()" in line or "tick()" in line) and (" - " in line) and ("<" in line or "<=" in line) and "if " in line:
+            pitfalls["antiTamper"].append({"kind": "rate-limit", "line": idx})
+    return pitfalls
 
 
 def _extract_func_params(expr, resolver):
@@ -129,9 +291,11 @@ def _extract_func_params(expr, resolver):
 def analyze_script(export, node, parse_cache=None):
     result = {"requires": [], "requiredBy": [], "remotes": [], "exports": [],
               "parseStatus": "missing-source" if node.missing else "ok", "exportsStatus": "not-module",
-              "requireSites": 0, "remoteSites": 0, "unresolved": []}
+              "executionContext": _classify_execution_context(node),
+              "requireSites": 0, "remoteSites": 0, "proxyWrapperSites": 0, "deadInlinedHelperSites": 0, "unresolved": []}
     mech = {"tags": [], "attributes": [], "keybinds": [], "loops": [], "marketplaceIds": [],
-            "services": set(), "dataTable": None, "triggers": [], "gameplaySignals": [], "moduleCalls": []}
+            "services": set(), "dataTable": None, "triggers": [], "gameplaySignals": [], "moduleCalls": [],
+            "pitfalls": {"inPlaceMutations": [], "frozenTables": [], "antiTamper": []}}
     proto_events = []
     lines = node.text.split("\n")
 
@@ -188,6 +352,8 @@ def analyze_script(export, node, parse_cache=None):
         return {"kind": kind, "source": node.id, "target": target, "line": line,
                 "code": lines[line - 1] if line <= len(lines) else "", "evidence": "static-source", **extra}
 
+    is_proxy_wrapper_mod = node.id in getattr(export, "module_remote_folders", {})
+
     def remote(owner_expr, api, line, mode, accepted, direction, proto_extra=None):
         owner = resolver.resolve(owner_expr)
         if owner.kind in {"table", "module", "module_member", "module_subtable", "literal", "string", "function", "builtin", "game", "local_bindable"}:
@@ -199,6 +365,16 @@ def analyze_script(export, node, parse_cache=None):
                 return
         # Bare `.Event` field reads on unknown tables (e.g. `x = tbl.Event` without :Connect) are not proven BindableEvents.
         if mode == "reference" and api == "Event" and owner.kind not in {"node", "missing_child"}:
+            return
+        # Generic forwarding plumbing inside a proven Remote-Registry Proxy wrapper module
+        # (e.g. `self.RemoteEvent:FireServer(...)` inside `Events`) is already resolved at its callers.
+        if is_proxy_wrapper_mod and owner.kind == "unknown":
+            result["proxyWrapperSites"] += 1
+            return
+        # Dead unreferenced local helper functions left behind by Luau -O2 function inlining
+        # (e.g. `local function connect(p58) ... end` with 0 references whose body was inlined at call sites).
+        if owner.kind == "unknown" and resolver.is_in_dead_local_fn(owner_expr.token.start):
+            result["deadInlinedHelperSites"] += 1
             return
         result["remoteSites"] += 1
         ev_kind = "static-proxy-registry" if is_proxy else "static-source"
@@ -258,7 +434,9 @@ def analyze_script(export, node, parse_cache=None):
         elif api in _ATTR_APIS and method and args:
             ar = resolver.resolve(args[0])
             if ar.kind == "string" and 1 <= len(ar.value) <= 80:
-                mech["attributes"].append((ar.value, call.token.line, api))
+                owner_lbl = _infer_attr_owner(owner, resolver)
+                val_ty = _infer_attr_value_type(args[1], resolver) if api == "SetAttribute" and len(args) > 1 else None
+                mech["attributes"].append((ar.value, call.token.line, api, owner_lbl, val_ty))
         elif api in {"BindAction", "BindActionAtPriority"} and method and args:
             act = resolver.resolve(args[0])
             if act.kind == "string" and 1 <= len(act.value) <= 80:
@@ -280,7 +458,7 @@ def analyze_script(export, node, parse_cache=None):
             accepted, direction = SEND_APIS[api]
             if method:
                 send_args = args
-                shapes = [_summarize_expr(a, resolver) for a in send_args[:6]]
+                shapes = [_summarize_expr(a, resolver) for a in send_args[:8]]
                 cmd_lit = _extract_command_literal(send_args, api, resolver)
                 remote(owner, api, call.token.line, "send", accepted, direction,
                        {"argCount": len(send_args), "argShapes": shapes, "command": cmd_lit})
@@ -290,7 +468,7 @@ def analyze_script(export, node, parse_cache=None):
                 rhs = resolver.resolve(args[0]) if args else Resolved("unknown")
                 if lhs.kind == rhs.kind == "node" and lhs.value == rhs.value:
                     send_args = args[1:]
-                    shapes = [_summarize_expr(a, resolver) for a in send_args[:6]]
+                    shapes = [_summarize_expr(a, resolver) for a in send_args[:8]]
                     cmd_lit = _extract_command_literal(send_args, api, resolver)
                     remote(owner, api, call.token.line, "send", accepted, direction,
                            {"argCount": len(send_args), "argShapes": shapes, "command": cmd_lit})
@@ -420,6 +598,7 @@ def analyze_script(export, node, parse_cache=None):
         else:
             result["exportsStatus"] = "unknown"
             issue("exports", parser.returns[0][0].token.line if parser.returns[0] else 1, "Returned value/table is dynamic or re-exported; exports are not guessed")
+    mech["pitfalls"] = _detect_static_pitfalls(node, parser)
     return result, proto_events, mech
 
 

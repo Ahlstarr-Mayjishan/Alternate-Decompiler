@@ -151,8 +151,42 @@ def shorten(value, limit):
     return "".join(result)
 
 
+_ROBLOX_CORE_SEGMENTS = {
+    "playermodule", "cameramodule", "controlmodule", "rbxcharactersounds",
+    "playerscriptsloader", "chatscript", "bubblechat", "freecamera",
+    "atomicbinding", "windshake", "popperm", "zoomcontroller",
+}
+
+
+def is_roblox_core_segments(segments):
+    """True for Roblox default PlayerScripts / core camera / character / wind modules."""
+    for seg in segments:
+        if str(seg).lower() in _ROBLOX_CORE_SEGMENTS:
+            return True
+    return False
+
+
+def normalize_player_segments(segments):
+    """Normalize account-specific `Players/<AccountName>/...` to `Players/<LocalPlayer>/...`."""
+    if len(segments) >= 2 and segments[0] == "Players" and segments[1] != "<LocalPlayer>":
+        return ("Players", "<LocalPlayer>", *segments[2:])
+    return tuple(segments)
+
+
+def normalize_logical_path(path):
+    """Normalize account-specific `Players/<AccountName>/...` in slash-separated logical paths."""
+    if not path or not path.startswith("Players/"):
+        return path
+    parts = path.split("/")
+    if len(parts) >= 2 and parts[1] != "<LocalPlayer>":
+        parts[1] = "<LocalPlayer>"
+        return "/".join(parts)
+    return path
+
+
 def shorten_path(path, limit):
     """Shorten a Roblox logical path from the left so the leaf script/remote name stays intact."""
+    path = normalize_logical_path(path)
     if utf16_len(path) <= limit:
         return path
     parts = [seg for seg in path.split("/") if seg]

@@ -14,6 +14,135 @@ class Resolver:
         self.export, self.script, self.parser = export, script, parser
         self.cache = {}
         self._table_fields = None
+        self._resolving_bindings = set()
+        self._self_return_table = False  # Sentinel: False = uncomputed, None = none, Expr = table
+        self._dead_fn_ranges = None
+
+    def get_dead_fn_ranges(self):
+        """Return [(start, end)] byte spans of unreferenced local functions (Luau -O2 inlining leftovers)."""
+        if self._dead_fn_ranges is None:
+            ranges = []
+            for binding, fn_expr in getattr(self.parser, "local_fn_bindings", ()):
+                if binding.read_count == 0 and not binding.mutated:
+                    ranges.append((fn_expr.token.start, fn_expr.end))
+            self._dead_fn_ranges = ranges
+        return self._dead_fn_ranges
+
+    def is_in_dead_local_fn(self, byte_pos):
+        for s, e in self.get_dead_fn_ranges():
+            if s <= byte_pos <= e:
+                return True
+        return False
+
+    def _get_self_return_table(self):
+        if self._self_return_table is False:
+            self._self_return_table = None
+            if self.script.cls == "ModuleScript" and self.parser.returns:
+                first_vals = self.parser.returns[0]
+                if len(first_vals) == 1:
+                    ret_expr = first_vals[0]
+                    if ret_expr.kind == "binding" and not ret_expr.data.mutated and ret_expr.data.value is not None and ret_expr.data.value.kind == "table":
+                        self._self_return_table = ret_expr.data.value
+                    elif ret_expr.kind == "table":
+                        self._self_return_table = ret_expr
+        return self._self_return_table
+
+    def _resolve_created_remote(self, binding, call_expr, depth):
+        """Resolve `X = Instance.new("RemoteEvent"); X.Name = "Foo"; X.Parent = Folder` to Folder["Foo"]."""
+        if call_expr.kind != "call":
+            return None
+        callee, args, method = call_expr.data
+        if method or not args or callee.kind != "member":
+            return None
+        owner_expr, cname = callee.data
+        if cname != "new" or owner_expr.kind != "global" or owner_expr.data != "Instance":
+            return None
+        cls_res = self.resolve(args[0], depth + 1)
+        if cls_res.kind != "string" or cls_res.value not in {"RemoteEvent", "RemoteFunction", "UnreliableRemoteEvent", "BindableEvent", "BindableFunction"}:
+            return None
+        name_val = None
+        parent_expr = None
+        for left, right in self.parser.assignments:
+            lhs_owner, fname = left.data
+            if lhs_owner.kind == "binding" and lhs_owner.data is binding:
+                if fname == "Name":
+                    nr = self.resolve(right, depth + 1)
+                    if nr.kind == "string":
+                        name_val = nr.value
+                elif fname == "Parent":
+                    parent_expr = right
+        if name_val and parent_expr is not None:
+            pr = self.resolve(parent_expr, depth + 1)
+            if pr.kind in {"node", "game", "missing_child"}:
+                return self.child(pr, name_val)
+        return None
+
+    def _resolve_converged_binding(self, binding, depth):
+        """If every non-nil assignment to `binding` converges to the exact same Instance/table target, return it."""
+        if binding in self._resolving_bindings or not binding.assigned_values:
+            return None
+        self._resolving_bindings.add(binding)
+        try:
+            raw_candidates = []
+            for item in [binding.value, *binding.assigned_values]:
+                if item is None or item.kind == "nil" or (item.kind == "literal" and item.data == "nil"):
+                    continue
+                raw_candidates.append(item)
+            if not raw_candidates:
+                return None
+            converged = None
+            for cand in raw_candidates:
+                res = self._resolve_created_remote(binding, cand, depth + 1)
+                if res is None:
+                    res = self.resolve(cand, depth + 1)
+                if res.kind not in {"node", "missing_child", "table"}:
+                    return None
+                if converged is None:
+                    converged = res
+                elif converged.kind == res.kind and converged.value == res.value:
+                    continue
+                else:
+                    return None
+            return converged
+        finally:
+            self._resolving_bindings.discard(binding)
+
+    def _resolve_helper_param(self, binding, depth):
+        """If every intra-file call site to `binding.owner_fn` passes the same Instance target for `binding`, return it."""
+        if (binding in self._resolving_bindings or binding.owner_fn is None
+                or binding.param_index < 0):
+            return None
+        self._resolving_bindings.add(binding)
+        try:
+            converged = None
+            found_any = False
+            for call in self.parser.calls:
+                if self.is_in_dead_local_fn(call.token.start):
+                    continue
+                callee, args, method = call.data
+                if method or callee.kind != "binding":
+                    continue
+                fn_bind = callee.data
+                if fn_bind.mutated or fn_bind.value is not binding.owner_fn:
+                    continue
+                if binding.param_index >= len(args):
+                    return None
+                arg = args[binding.param_index]
+                if arg.kind == "nil" or (arg.kind == "literal" and arg.data == "nil"):
+                    continue
+                res = self.resolve(arg, depth + 1)
+                if res.kind not in {"node", "missing_child"}:
+                    return None
+                found_any = True
+                if converged is None:
+                    converged = res
+                elif converged.kind == res.kind and converged.value == res.value:
+                    continue
+                else:
+                    return None
+            return converged if found_any else None
+        finally:
+            self._resolving_bindings.discard(binding)
 
     def _get_table_field_expr(self, table_expr, name):
         """Return the unique static RHS Expr for `table_expr[name]` if never overwritten, else None."""
@@ -122,9 +251,40 @@ class Resolver:
         follow = lambda item: self.resolve(item, depth + 1)
         if kind in {"string", "literal"}:
             return Resolved(kind, data)
+        if kind == "binop":
+            op, left_expr, right_expr = data
+            if op == "and":
+                left = follow(left_expr)
+                if left.kind == "literal" and left.value in {"false", "nil"}:
+                    return Resolved("unknown", reason="Short-circuit falsy 'and' operand")
+                right = follow(right_expr)
+                if right.kind in {"node", "missing_child", "module", "table", "event", "inferred_event", "string"}:
+                    return right
+                return Resolved("unknown", reason=right.reason or "Computed/dynamic expression")
+            if op == "or":
+                left = follow(left_expr)
+                if left.kind in {"node", "module", "event", "string"}:
+                    return left
+                right = follow(right_expr)
+                if right.kind in {"node", "missing_child", "module", "event", "string"}:
+                    return right
+                if left.kind == "missing_child":
+                    return left
+                return Resolved("unknown", reason=right.reason or left.reason or "Computed/dynamic expression")
+            return Resolved("unknown", reason="Computed/dynamic expression")
         if kind == "binding":
             if data.mutated:
+                conv = self._resolve_converged_binding(data, depth + 1)
+                if conv is not None:
+                    return conv
                 return Resolved("unknown", reason=f"Variable {data.name!r} is reassigned; runtime value is not proven")
+            if data.child_of is not None and data.name_guards:
+                tok_pos = expr.token.start
+                for g_start, g_end, child_name in data.name_guards:
+                    if g_start <= tok_pos <= g_end:
+                        parent_res = follow(data.child_of)
+                        if parent_res.kind in {"node", "game", "missing_child"}:
+                            return self.child(parent_res, child_name)
             if data.refinements:
                 chosen = None
                 for ref_end, ref_expr in data.refinements:
@@ -135,6 +295,9 @@ class Resolver:
                 if chosen is not None:
                     return follow(chosen)
             if data.value is None:
+                hp = self._resolve_helper_param(data, depth + 1)
+                if hp is not None:
+                    return hp
                 return Resolved("unknown", reason=f"Variable/parameter {data.name!r} has no statically known value")
             return follow(data.value)
         if kind == "global":
@@ -191,6 +354,15 @@ class Resolver:
                     resolved_field = follow(field_expr)
                     if resolved_field.kind in {"string", "literal", "node", "missing_child", "table", "module", "event", "inferred_event", "local_bindable"}:
                         return resolved_field
+                if owner.value is self._get_self_return_table():
+                    remote_folder = getattr(self.export, "module_remote_folders", {}).get(self.script.id)
+                    if remote_folder is not None:
+                        res = self.child(Resolved("node", remote_folder), name)
+                        if res.kind in {"node", "missing_child"}:
+                            return Resolved(res.kind, res.value, reason="proxy-remote-registry")
+                    autoload = getattr(self.export, "module_autoload_children", {}).get(self.script.id)
+                    if autoload and name in autoload:
+                        return Resolved("module", autoload[name])
                 return Resolved("unknown", reason="Member owner is not a known Instance/table")
             if owner.kind == "module":
                 mod_exports = self.export.module_exports.get(owner.value)

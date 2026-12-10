@@ -7,10 +7,55 @@ from pathlib import Path
 import re
 from urllib.parse import quote
 from .analyzer import _clean_inline
+from .data_schemas import render_data_schemas_markdown, render_ui_tree_markdown, render_world_tree_markdown
 from .diagrams import build_graphs_markdown
 from .graph import _is_library_node, _subsystem_name
-from .model import FORMAT, HEADER_LINES, PAGE_BYTES, VERSION, RefError, digest, json_bytes, md, safe_name, shorten, shorten_path, utf16_len
+from .model import FORMAT, HEADER_LINES, PAGE_BYTES, VERSION, RefError, digest, json_bytes, md, normalize_logical_path, safe_name, shorten, shorten_path, utf16_len
 from .ui_map import render_ui_map_markdown
+
+
+def _format_inferred_tuple(sends):
+    """Synthesize a concise C->S inferred argument tuple signature across callsites (marking optional trailing args with `?`)."""
+    if not sends:
+        return ""
+    api = sends[0].get("api", "FireServer")
+    counts = [int(s.get("argCount") or 0) for s in sends]
+    min_c, max_c = min(counts), max(counts)
+    richest = max(sends, key=lambda s: len(s.get("argShapes") or []))
+    shapes = list(richest.get("argShapes") or [])
+    if not shapes and max_c == 0:
+        return f":{api}()"
+    labeled = []
+    for idx, sh in enumerate(shapes[:8]):
+        opt = "?" if idx >= min_c else ""
+        labeled.append(f"{_clean_inline(sh, 18)}{opt}")
+    if max_c > len(shapes):
+        labeled.append("...")
+    return f":{api}(" + ", ".join(labeled) + ")"
+
+
+def _format_listener_sig(listeners, observed):
+    """Synthesize a concise S->C listener parameter signature from static listeners or live OnClientInvoke."""
+    for li in listeners:
+        params = li.get("params")
+        api = li.get("api", "OnClientEvent").split(":")[0]
+        if params:
+            ps = ", ".join(_clean_inline(p, 16) for p in params[:6])
+            return f".{api}({ps})"
+    for ob in observed or []:
+        if "OnClientInvoke" in str(ob.get("api", "")):
+            return f".OnClientInvoke -> {shorten_path(str(ob.get('caller') or 'live'), 36)}"
+    return ""
+
+
+def _label_with_collision_hint(logical_path, readable_file, limit=64):
+    """Tail-preserving path label; adds `[Parent]` hint when readableFile has a `~2` duplicate suffix."""
+    lbl = shorten_path(logical_path, limit)
+    if readable_file and "~" in Path(readable_file).stem:
+        parts = [p for p in normalize_logical_path(logical_path).split("/") if p]
+        if len(parts) >= 2 and f"[{parts[-2]}]" not in lbl:
+            lbl = f"{lbl} [{parts[-2]}]"
+    return lbl
 
 
 def _disambiguate_remote_labels(paths, limit=28):
@@ -166,6 +211,22 @@ def render(directory, export, graph, hashes):
     message = "Không có thay đổi đã xác định." if graph["comparisonProvided"] else "Chưa cung cấp snapshot cũ. Lần này tạo baseline; không diễn giải tất cả file thành mới thêm."
     change_doc = f"# Changes\n\n{message if not graph['changes'] else str(len(graph['changes'])) + ' thay đổi; watchlist được xếp trước.'}\n\n[Chi tiết đầy đủ]({quote(change_pages[0])}).\n\n"
     change_preview = []
+    if graph["comparisonProvided"] and graph["changes"]:
+        rem_added = [c["path"] for c in graph["changes"] if c["collection"] == "remotes" and c["kind"] == "added"]
+        rem_removed = [c["path"] for c in graph["changes"] if c["collection"] == "remotes" and c["kind"] == "removed"]
+        rem_users = [c["path"] for c in graph["changes"] if c["collection"] == "remotes" and c["kind"] == "remote-users"]
+        exp_chg = [c for c in graph["changes"] if c["collection"] == "scripts" and c["kind"] == "exports"]
+        if any((rem_added, rem_removed, rem_users, exp_chg)):
+            change_preview.append("## Breaking / Gameplay Diff Summary\n")
+            if rem_added:
+                change_preview.append(f"- **Remotes Added ({len(rem_added)})**: " + ", ".join(f"`{md(shorten_path(p, 48))}`" for p in rem_added[:8]))
+            if rem_removed:
+                change_preview.append(f"- **Remotes Removed ({len(rem_removed)})**: " + ", ".join(f"`{md(shorten_path(p, 48))}`" for p in rem_removed[:8]))
+            if rem_users:
+                change_preview.append(f"- **Remote Caller/Listener Changes ({len(rem_users)})**: " + ", ".join(f"`{md(shorten_path(p, 48))}`" for p in rem_users[:8]))
+            if exp_chg:
+                change_preview.append(f"- **Module Export API Changes ({len(exp_chg)})**: " + ", ".join(f"`{md(shorten_path(c['path'], 48))}`" for c in exp_chg[:8]))
+            change_preview.append("\n> For full Balance/Data Table value diffs & State Bus diffs, run `potassium-rojo-tui.exe --diff <old-ws> <new-ws> --md` or MCP `get_update_diff`.\n")
     for item in graph["changes"][:20]:
         detail = json.dumps(item["detail"], ensure_ascii=False, sort_keys=True) if not isinstance(item["detail"], str) else item["detail"]
         change_preview.append(f"- {'**CẢNH BÁO WATCH** ' if item['watch'] else ''}{md(shorten(item['path'], 160))}: {item['kind']} — {md(detail[:300])}")
@@ -227,14 +288,22 @@ def render(directory, export, graph, hashes):
     )
     proto_preview = []
     for pitem in graph["protocol"][:25]:
+        cs_sig = _format_inferred_tuple(pitem["sends"])
+        sc_sig = _format_listener_sig(pitem["listeners"], pitem.get("observedSamples"))
+        dir_bits = []
+        if cs_sig:
+            dir_bits.append(f"`C->S {md(cs_sig)}`")
+        if sc_sig:
+            dir_bits.append(f"`S->C {md(sc_sig)}`")
+        dir_note = " · " + " · ".join(dir_bits) if dir_bits else ""
         cmd_note = ""
         if pitem["commands"]:
-            shown = ", ".join(_clean_inline(c, 28) for c in pitem["commands"][:5])
-            more = f" +{len(pitem['commands']) - 5}" if len(pitem["commands"]) > 5 else ""
-            cmd_note = f"; commands: `{md(shown)}{more}`"
+            shown = ", ".join(_clean_inline(c, 26) for c in pitem["commands"][:4])
+            more = f" +{len(pitem['commands']) - 4}" if len(pitem["commands"]) > 4 else ""
+            cmd_note = f"; cmds: `{md(shown)}{more}`"
         proto_preview.append(
-            f"- **{md(shorten_path(pitem['logicalPath'], 110))}** ({md(pitem['className'])}) — "
-            f"{len(pitem['sends'])} send, {len(pitem['listeners'])} listen{cmd_note}"
+            f"- **{md(shorten_path(pitem['logicalPath'], 85))}** ({md(pitem['className'])}, "
+            f"{len(pitem['sends'])}S/{len(pitem['listeners'])}L){dir_note}{cmd_note}"
         )
     if not proto_preview:
         proto_preview.append("- No statically linked remote protocol contracts detected in this export.")
@@ -311,29 +380,55 @@ def render(directory, export, graph, hashes):
     if live_ctx:
         live_tags = live_ctx.get("collectionTags") if isinstance(live_ctx.get("collectionTags"), list) else []
         live_attrs = live_ctx.get("playerAttributes") if isinstance(live_ctx.get("playerAttributes"), dict) else {}
+        live_rs_attrs = live_ctx.get("replicatedStorageAttributes") if isinstance(live_ctx.get("replicatedStorageAttributes"), dict) else {}
+        live_ws_attrs = live_ctx.get("workspaceAttributes") if isinstance(live_ctx.get("workspaceAttributes"), dict) else {}
+        live_pl_attrs = live_ctx.get("playersAttributes") if isinstance(live_ctx.get("playersAttributes"), dict) else {}
+        live_ch_attrs = live_ctx.get("characterAttributes") if isinstance(live_ctx.get("characterAttributes"), dict) else {}
         live_ls = live_ctx.get("leaderstats") if isinstance(live_ctx.get("leaderstats"), list) else []
         live_conns = live_ctx.get("runtimeConnections") if isinstance(live_ctx.get("runtimeConnections"), list) else []
+        live_binds = live_ctx.get("runtimeRemoteBindings") if isinstance(live_ctx.get("runtimeRemoteBindings"), list) else []
         live_mods = live_ctx.get("loadedModules") if isinstance(live_ctx.get("loadedModules"), list) else []
         live_runs = live_ctx.get("runningScripts") if isinstance(live_ctx.get("runningScripts"), list) else []
         live_vals = live_ctx.get("configValues") if isinstance(live_ctx.get("configValues"), list) else []
         live_prompts = live_ctx.get("proximityPrompts") if isinstance(live_ctx.get("proximityPrompts"), list) else []
         live_btns = live_ctx.get("uiButtons") if isinstance(live_ctx.get("uiButtons"), list) else []
-        if any((live_tags, live_attrs, live_ls, live_conns, live_mods, live_runs, live_vals, live_prompts, live_btns)):
+        if any((live_tags, live_attrs, live_rs_attrs, live_ws_attrs, live_pl_attrs, live_ch_attrs, live_ls, live_conns, live_binds, live_mods, live_runs, live_vals, live_prompts, live_btns)):
             mech_preview.append("## Live Export Context Snapshot\n")
             if live_ls:
                 ls_s = ", ".join(f"{md(_clean_inline(x.get('name', '?'), 32))} ({md(str(x.get('className', '?')))})" for x in live_ls[:15] if isinstance(x, dict))
                 mech_preview.append(f"- **leaderstats**: {ls_s}")
-            if live_attrs:
-                at_s = ", ".join(f"{md(_clean_inline(k, 32))}:{md(str(v.get('type', '?')))}" for k, v in sorted(live_attrs.items())[:15] if isinstance(v, dict))
-                mech_preview.append(f"- **LocalPlayer attributes ({len(live_attrs)})**: {at_s}")
+            def _fmt_attr_map(amap):
+                parts = []
+                for k, v in sorted(amap.items())[:14]:
+                    if isinstance(v, dict):
+                        parts.append(f"`{md(_clean_inline(k, 28))}:{md(str(v.get('type', '?')))}`")
+                    else:
+                        parts.append(f"`{md(_clean_inline(k, 28))}={md(_clean_inline(str(v), 18))}`")
+                return ", ".join(parts)
+            for label, amap in (
+                ("ReplicatedStorage attributes", live_rs_attrs),
+                ("Workspace attributes", live_ws_attrs),
+                ("Players attributes", live_pl_attrs),
+                ("LocalPlayer attributes", live_attrs),
+                ("Character attributes", live_ch_attrs),
+            ):
+                if amap:
+                    mech_preview.append(f"- **{label} ({len(amap)})**: {_fmt_attr_map(amap)}")
             if live_tags:
                 tg_s = ", ".join(f"{md(_clean_inline(t.get('tag', '?'), 32))} ({t.get('count', 0)})" for t in live_tags[:15] if isinstance(t, dict))
                 mech_preview.append(f"- **Live CollectionService tags ({len(live_tags)})**: {tg_s}")
-            if live_conns or live_mods or live_runs:
+            if live_conns or live_binds or live_mods or live_runs:
+                invoke_cbs = [c for c in live_conns if isinstance(c, dict) and "OnClientInvoke" in str(c.get("signal", ""))]
                 mech_preview.append(
-                    f"- **Live runtime telemetry**: {len(live_conns)} active remote/bindable connections (`getconnections`), "
-                    f"{len(live_mods)} loaded modules, {len(live_runs)} running scripts"
+                    f"- **Live runtime telemetry**: {len(live_conns)} active connections (`getconnections`), "
+                    f"{len(live_binds)} GC upvalue remote bindings, {len(live_mods)} loaded modules, {len(live_runs)} running scripts"
                 )
+                if invoke_cbs:
+                    inv_s = ", ".join(
+                        f"`{md(shorten_path(str(c.get('remotePath', '')).replace('.', '/'), 36))}` <- `{md(shorten_path(str(c.get('script') or c.get('source') or '?').replace('.', '/'), 36))}`"
+                        for c in invoke_cbs[:8]
+                    )
+                    mech_preview.append(f"- **Active `OnClientInvoke` bindings ({len(invoke_cbs)})**: {inv_s}")
             if live_vals:
                 val_s = ", ".join(
                     f"{md(_clean_inline(str(v.get('path', '')).split('.')[-1], 24))}={md(_clean_inline(str(v.get('value', 'cfg')), 20))}"
@@ -341,11 +436,32 @@ def render(directory, export, graph, hashes):
                 )
                 mech_preview.append(f"- **Live ValueBase/Config tuning ({len(live_vals)})**: {val_s}")
             if live_prompts:
-                pr_s = ", ".join(
-                    f"`{md(_clean_inline(str(p.get('actionText') or p.get('objectText') or p.get('path', '?')), 28))}`"
-                    for p in live_prompts[:10] if isinstance(p, dict)
-                )
-                mech_preview.append(f"- **World ProximityPrompts ({len(live_prompts)})**: {pr_s}")
+                # Group duplicate prompts by (parent_stem, actionText, objectText) and show rich fields without truncation
+                grouped_p = collections.OrderedDict()
+                for p in live_prompts:
+                    if not isinstance(p, dict):
+                        continue
+                    fp = str(p.get("path") or "?")
+                    act = str(p.get("actionText") or "")
+                    obj = str(p.get("objectText") or "")
+                    gk = (re.sub(r"\d+", "#", fp), act, obj)
+                    if gk not in grouped_p:
+                        grouped_p[gk] = {"sample": p, "count": 0}
+                    grouped_p[gk]["count"] += 1
+                mech_preview.append(f"- **World ProximityPrompts ({len(live_prompts)} total, {len(grouped_p)} unique groups)**:")
+                for gval in list(grouped_p.values())[:10]:
+                    sp = gval["sample"]
+                    cnt_s = f" (x{gval['count']})" if gval["count"] > 1 else ""
+                    attr_s = ""
+                    if isinstance(sp.get("attributes"), dict) and sp["attributes"]:
+                        attr_s = " | attrs={" + ", ".join(f"{k}={_clean_inline(v, 14)}" for k, v in list(sp["attributes"].items())[:4]) + "}"
+                    mech_preview.append(
+                        f"  - `{md(_clean_inline(sp.get('path', '?'), 88))}`{cnt_s} | "
+                        f"Action=`{md(_clean_inline(sp.get('actionText', ''), 24))}` | "
+                        f"Obj=`{md(_clean_inline(sp.get('objectText', ''), 24))}` | "
+                        f"Hold={sp.get('holdDuration', 0)}s | Dist={sp.get('maxDistance', 0)} | "
+                        f"LOS={sp.get('requiresLineOfSight', True)} | En={sp.get('enabled', True)}{md(attr_s)}"
+                    )
             if live_btns:
                 labeled = [b for b in live_btns if isinstance(b, dict) and b.get("text")]
                 bt_s = ", ".join(f"`{md(_clean_inline(str(b.get('text')), 22))}`" for b in labeled[:12])
@@ -433,9 +549,9 @@ def render(directory, export, graph, hashes):
         "2. [GRAPHS.md](GRAPHS.md) — Verified Mermaid architecture graphs (Subsystems, Remote Network Topology, State Bus Dataflow).\n"
         "3. [FLOWS.md](FLOWS.md) — End-to-end Input/UI/Loop -> Remote chains, cross-module call graph hotspots, and combat/physics signals.\n"
         "4. [PROTOCOL.md](PROTOCOL.md) — Client/server remote contracts, literal command strings, payload shapes, and handler signatures.\n"
-        "5. [STATE-BUS.md](STATE-BUS.md) · [CLASSES.md](CLASSES.md) · [UI-MAP.md](UI-MAP.md) — Attribute/Tag XREFs, OOP classes & ScreenGui->Remote map.\n"
-        "6. [MECHANICS.md](MECHANICS.md) — CollectionService tags, runtime attributes, controls/keybinds, RunService loops, and config tables.\n"
-        "7. [AGENT-QUICKSTART.md](AGENT-QUICKSTART.md) — 20-tool MCP server (`--mcp`) & sub-second CLI (`--query`, `--polish`, `--inspect-bytecode`, `--diff`).\n"
+        "5. [STATE-BUS.md](STATE-BUS.md) · [CLASSES.md](CLASSES.md) · [UI-MAP.md](UI-MAP.md) · [DATA-SCHEMAS.md](DATA-SCHEMAS.md) — Attribute/Tag XREFs (with Owner+Type), OOP classes, ScreenGui->Remote map & data table schemas.\n"
+        "6. [WORLD-TREE.md](WORLD-TREE.md) · [UI-TREE.md](UI-TREE.md) · [MECHANICS.md](MECHANICS.md) — Live Workspace archetypes, PlayerGui tree, attributes, prompts, keybinds & RunService loops.\n"
+        "7. [AGENT-QUICKSTART.md](AGENT-QUICKSTART.md) — 20-tool MCP server (`--mcp`), ready-to-copy `mcp-snippet.json`, & sub-second CLI (`--query`, `--polish`, `--inspect-bytecode`, `--diff`).\n"
         "8. [REMOTES.md](REMOTES.md) · [INDEX.md](INDEX.md) · [CHANGES.md](CHANGES.md) · [UNRESOLVED.md](UNRESOLVED.md).\n\n"
     )
     brain_lines = []
@@ -476,7 +592,7 @@ def render(directory, export, graph, hashes):
             more_e = f" +{hub['exportCount'] - 5}" if hub["exportCount"] > 5 else ""
             exp_txt = f" — exports: `{md(exps)}{more_e}`" if exps else ""
             brain_lines.append(
-                f"- [{md(shorten_path(hub['logicalPath'], 85))}]({quote(hub['readableFile'])}) "
+                f"- [{md(_label_with_collision_hint(hub['logicalPath'], hub['readableFile'], 80))}]({quote(hub['readableFile'])}) "
                 f"(used by **{hub['requiredByCount']}**, req {hub['requiresCount']}){exp_txt}"
             )
         if gameplay_hubs and library_hubs:
@@ -520,6 +636,23 @@ def render(directory, export, graph, hashes):
             brain_lines.append("## Live World & Service Layout\n")
             brain_lines.extend(svc_lines)
             brain_lines.append("")
+    pitfalls = graph.get("pitfalls") or []
+    if pitfalls:
+        brain_lines.append("## Static Pitfalls (External-Caller Hazards)\n")
+        for pf in pitfalls[:8]:
+            tags = []
+            if pf.get("inPlaceMutations"):
+                muts = ", ".join(f"{m['param']}.{m['field']}" for m in pf["inPlaceMutations"][:2])
+                tags.append(f"mutates-param({muts})")
+            if pf.get("frozenTables"):
+                tags.append(f"table.freeze(x{len(pf['frozenTables'])})")
+            if pf.get("antiTamper"):
+                kinds = sorted({a["kind"] for a in pf["antiTamper"]})
+                tags.append("/".join(kinds))
+            brain_lines.append(
+                f"- [{md(shorten_path(pf['logicalPath'], 64))}]({quote(pf['readableFile'])}) — `{md(', '.join(tags))}`"
+            )
+        brain_lines.append("")
     write_file(directory, "GAME-BRAIN.md", bounded_preview(brain, brain_lines))
 
     # --- AI-Agent Suite: FLOWS.md + flows/list*.md ---
@@ -633,27 +766,59 @@ def render(directory, export, graph, hashes):
             flows_preview.append(f"- `{md(sig)}` — {len(uses)} reference(s)")
     write_file(directory, "FLOWS.md", bounded_preview(flows_doc, flows_preview))
 
-    # --- AI-Agent Suite: STATE-BUS.md (Writer -> Reader/Listener XREFs for Attributes & Tags) ---
+    # --- AI-Agent Suite: STATE-BUS.md + statebus/list*.md (Owner + Type + Full XREF List) ---
     sbus = graph.get("stateBus") or {"attributes": [], "tags": []}
     attr_bus = sbus.get("attributes") or []
     tag_bus = sbus.get("tags") or []
     cross_attrs = sum(1 for a in attr_bus if a.get("crossScriptBus"))
     cross_tags = sum(1 for t in tag_bus if t.get("crossScriptBus"))
+
+    def _fmt_attr_head(item):
+        ow = item.get("owner") or "Instance"
+        ty = item.get("valueType")
+        base = f"{ow}.{_clean_inline(item['key'], 38)}"
+        return f"{base}: {ty}" if ty else base
+
+    bus_full_entries = []
+    if attr_bus:
+        lines_a = ["## All Attributes (Owner.Name: Type — Writers -> Readers / Listeners)\n"]
+        for item in attr_bus:
+            badge = " `[BUS]`" if item.get("crossScriptBus") else ""
+            w_s = ", ".join(shorten_path(x["logicalPath"], 34) + f":{x['line']}" for x in item["writers"][:5]) or "none"
+            r_s = ", ".join(shorten_path(x["logicalPath"], 34) + f":{x['line']}" for x in (item["listeners"] + item["readers"])[:5]) or "none"
+            lines_a.append(
+                f"- `{md(_fmt_attr_head(item))}`{badge} ({item['writerCount']}W/{item['readerCount']}R/{item['listenerCount']}L) "
+                f"— writes: `{md(w_s)}` -> reads/listens: `{md(r_s)}`"
+            )
+        bus_full_entries.append("\n".join(lines_a))
+    if tag_bus:
+        lines_t = ["## All CollectionService Tags\n"]
+        for item in tag_bus:
+            badge = " `[BUS]`" if item.get("crossScriptBus") else ""
+            w_s = ", ".join(shorten_path(x["logicalPath"], 34) + f":{x['line']}" for x in item["writers"][:5]) or "none"
+            r_s = ", ".join(shorten_path(x["logicalPath"], 34) + f":{x['line']}" for x in (item["listeners"] + item["readers"])[:5]) or "none"
+            lines_t.append(
+                f"- `{md(_clean_inline(item['key'], 42))}`{badge} ({item['writerCount']}W/{item['readerCount']}R/{item['listenerCount']}L) "
+                f"— writes: `{md(w_s)}` -> reads/listens: `{md(r_s)}`"
+            )
+        bus_full_entries.append("\n".join(lines_t))
+    bus_pages = pages(directory, "statebus/list", "Full Reactive State Bus XREFs", bus_full_entries, "Complete list of Attributes (with inferred Owner + Type) and CollectionService Tags.")
     bus_doc = (
         "# Reactive State Bus XREFs (Attributes & CollectionService Tags)\n\n"
         f"**{len(attr_bus)}** attributes (**{cross_attrs}** cross-script buses with writers + readers/listeners) · "
         f"**{len(tag_bus)}** CollectionService tags (**{cross_tags}** cross-script buses).\n\n"
+        f"[Full state bus list]({quote(bus_pages[0])}) ({len(bus_pages)} page(s)) · "
         "[Game Brain](GAME-BRAIN.md) · [Classes](CLASSES.md) · [Protocol](PROTOCOL.md) · [Mechanics](MECHANICS.md).\n\n"
     )
     bus_preview = []
     if attr_bus:
-        bus_preview.append("## Attribute State Bus (Writers -> Readers / Listeners)\n")
-        for item in attr_bus[:22]:
+        bus_preview.append("## Attribute State Bus (Owner.Name: Type — Writers -> Readers / Listeners)\n")
+        for item in attr_bus[:26]:
             badge = " `[BUS]`" if item.get("crossScriptBus") else ""
             w_s = ", ".join(shorten(x["logicalPath"].split("/")[-1], 24) + f":{x['line']}" for x in item["writers"][:3]) or "none"
             r_s = ", ".join(shorten(x["logicalPath"].split("/")[-1], 24) + f":{x['line']}" for x in (item["listeners"] + item["readers"])[:3]) or "none"
             bus_preview.append(
-                f"- `{md(_clean_inline(item['key'], 42))}`{badge} ({item['writerCount']}W / {item['readerCount']}R / {item['listenerCount']}L) "
+                f"- `{md(_fmt_attr_head(item))}`{badge} ({item['writerCount']}W / {item['readerCount']}R / {item['listenerCount']}L) "
                 f"— writes: `{md(w_s)}` -> reads/listens: `{md(r_s)}`"
             )
         bus_preview.append("")
@@ -671,13 +836,16 @@ def render(directory, export, graph, hashes):
         bus_preview.append("- No Attribute or CollectionService Tag state buses detected.")
     write_file(directory, "STATE-BUS.md", bounded_preview(bus_doc, bus_preview))
 
-    # --- AI-Agent Suite: CLASSES.md (Il2CppDumper-style OOP Metatable Catalog) ---
+    # --- AI-Agent Suite: CLASSES.md (Gameplay OOP Catalog; Roblox Core & Libraries collapsed) ---
     all_classes = graph.get("classes") or []
-    gameplay_classes = [c for c in all_classes if not c.get("isLibrary")]
-    lib_classes = [c for c in all_classes if c.get("isLibrary")]
+    gameplay_classes = [c for c in all_classes if not c.get("isLibrary") and not c.get("isRobloxCore")]
+    core_classes = [c for c in all_classes if c.get("isRobloxCore")]
+    lib_classes = [c for c in all_classes if c.get("isLibrary") and not c.get("isRobloxCore")]
     cls_doc = (
         "# OOP Class & Metatable Catalog\n\n"
-        f"**{len(gameplay_classes)}** gameplay classes (plus {len(lib_classes)} library classes) recovered from `.__index` / `setmetatable` patterns.\n\n"
+        f"**{len(gameplay_classes)}** gameplay classes "
+        f"(plus {len(core_classes)} Roblox Core/PlayerModule & {len(lib_classes)} library classes collapsed below) "
+        "recovered from `.__index` / `setmetatable` patterns.\n\n"
         "[Game Brain](GAME-BRAIN.md) · [State Bus](STATE-BUS.md) · [Flows](FLOWS.md) · [Protocol](PROTOCOL.md).\n\n"
     )
     cls_preview = []
@@ -688,7 +856,7 @@ def render(directory, export, graph, hashes):
         more_m = f" +{len(c.get('methods', [])) - 6}" if len(c.get("methods", [])) > 6 else ""
         fld_s = ", ".join(c.get("fields", [])[:5])
         inh_s = f" extends `{md(c['inherits'])}`" if c.get("inherits") else ""
-        parts = [f"- **{md(_clean_inline(c['name'], 36))}**{inh_s} in [{md(shorten_path(c['logicalPath'], 64))}]({quote(c['readableFile'])}) (used by {c.get('requiredByCount', 0)})"]
+        parts = [f"- **{md(_clean_inline(c['name'], 36))}**{inh_s} in [{md(_label_with_collision_hint(c['logicalPath'], c['readableFile'], 64))}]({quote(c['readableFile'])}) (used by {c.get('requiredByCount', 0)})"]
         if ctor_s:
             parts.append(f"ctor: `{md(_clean_inline(ctor_s, 60))}`")
         if meth_s:
@@ -696,6 +864,9 @@ def render(directory, export, graph, hashes):
         if fld_s:
             parts.append(f"fields: `{md(_clean_inline(fld_s, 60))}`")
         cls_preview.append(" — ".join(parts))
+    if gameplay_classes and (core_classes or lib_classes):
+        sup_names = ", ".join(f"`{md(_clean_inline(c['name'], 24))}`" for c in (core_classes + lib_classes)[:8])
+        cls_preview.append(f"\n> Roblox Core / Default PlayerModule ({len(core_classes)}) & Library ({len(lib_classes)}) classes separated: {sup_names}")
     if not cls_preview:
         cls_preview.append("- No `.__index` OOP metatable classes detected in this export.")
     write_file(directory, "CLASSES.md", bounded_preview(cls_doc, cls_preview))
@@ -722,7 +893,24 @@ def render(directory, export, graph, hashes):
         ),
     )
 
-    # --- AI-Agent Suite: mcp-config.json & AGENT-QUICKSTART.md ---
+    # --- AI-Agent Suite: DATA-SCHEMAS.md, WORLD-TREE.md, UI-TREE.md ---
+    write_file(
+        directory,
+        "DATA-SCHEMAS.md",
+        render_data_schemas_markdown(graph.get("dataSchemas") or [], md, quote, shorten_path, _clean_inline, bounded_preview),
+    )
+    write_file(
+        directory,
+        "WORLD-TREE.md",
+        render_world_tree_markdown(live_ctx, md, _clean_inline, bounded_preview),
+    )
+    write_file(
+        directory,
+        "UI-TREE.md",
+        render_ui_tree_markdown(live_ctx, md, _clean_inline, bounded_preview),
+    )
+
+    # --- AI-Agent Suite: mcp-config.json, mcp-snippet.json & AGENT-QUICKSTART.md ---
     exe_cmd = str(getattr(export, "tui_exe", None) or "potassium-rojo-tui.exe").replace("\\", "/")
     ws_path = str(export.root.resolve()).replace("\\", "/")
     if ws_path.startswith("//?/"):
@@ -736,6 +924,7 @@ def render(directory, export, graph, hashes):
         }
     }
     write_file(directory, "mcp-config.json", json.dumps(mcp_cfg, ensure_ascii=False, indent=2) + "\n")
+    write_file(directory, "mcp-snippet.json", json.dumps(mcp_cfg, ensure_ascii=False, indent=2) + "\n")
 
     quickstart = (
         "# AI Agent Quickstart (20-Tool MCP, Verified Graphs, UI Map & Semantic Diff)\n\n"
@@ -794,7 +983,7 @@ def render(directory, export, graph, hashes):
                   "-- REQUIRED BY: " + brief([export.nodes[ident].logical for ident in item["requiredBy"]]),
                   "-- REMOTES: " + brief([export.nodes[edge["target"]].logical + " [" + edge["api"] + "]" for edge in item["remotes"]]),
                   "-- EXPORTS: " + brief([fn["name"] for fn in item["exports"]]),
-                  f"-- STATUS: {'missing source' if node.missing else 'source available'}; parse={item['parseStatus']}; exports={item['exportsStatus']}",
+                  f"-- STATUS: {'missing source' if node.missing else 'source available'}; parse={item['parseStatus']}; exports={item['exportsStatus']}; context={item.get('executionContext', 'client-only')}",
                   "-- DETAILS: " + relative_detail,
                   f"-- Original line = this file line - {HEADER_LINES}; full lists: {detail}"]
         assert len(header) == HEADER_LINES and all("\n" not in line and "\r" not in line for line in header)
@@ -804,7 +993,7 @@ def render(directory, export, graph, hashes):
         write_file(directory, node.readable, body)
     write_file(directory, "graph.json", json_bytes(graph))
     write_file(directory, "hashes.json", json_bytes(hashes))
-    for name in ("INDEX.md", "REMOTES.md", "CHANGES.md", "GAME-BRAIN.md", "GRAPHS.md", "UI-MAP.md", "PROTOCOL.md", "MECHANICS.md", "FLOWS.md", "STATE-BUS.md", "CLASSES.md", "AGENT-QUICKSTART.md"):
+    for name in ("INDEX.md", "REMOTES.md", "CHANGES.md", "GAME-BRAIN.md", "GRAPHS.md", "UI-MAP.md", "DATA-SCHEMAS.md", "WORLD-TREE.md", "UI-TREE.md", "PROTOCOL.md", "MECHANICS.md", "FLOWS.md", "STATE-BUS.md", "CLASSES.md", "AGENT-QUICKSTART.md"):
         if (directory / name).stat().st_size > PAGE_BYTES:
             raise RefError(f"Summary {name} exceeds the 10000-byte document budget")
     actual = sum(1 for path in (directory / "readable").rglob("*.luau") if path.is_file()) if export.scripts else 0

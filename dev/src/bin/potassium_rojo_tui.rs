@@ -350,7 +350,10 @@ fn main() {
             }
         }
     }
-    if raw_args.first().is_some_and(|a| a == "--setup-mcp") {
+    if raw_args
+        .first()
+        .is_some_and(|a| a == "--setup-mcp" || a == "--register-mcp")
+    {
         if raw_args.len() != 2 {
             eprintln!("--setup-mcp requires <converted-workspace>");
             std::process::exit(2);
@@ -363,6 +366,19 @@ fn main() {
                     report.exe_path,
                     report.written_files.join(", ")
                 );
+                let snippet = serde_json::json!({
+                    "mcpServers": {
+                        "roblox-game-ref": {
+                            "command": report.exe_path,
+                            "args": ["--mcp", report.workspace_path],
+                        }
+                    }
+                });
+                if let Ok(pretty) = serde_json::to_string_pretty(&snippet) {
+                    println!(
+                        "\nReady-to-paste MCP snippet (also saved in mcp-snippet.json):\n{pretty}"
+                    );
+                }
                 return;
             }
             Err(err) => {
