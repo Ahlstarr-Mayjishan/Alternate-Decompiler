@@ -104,7 +104,8 @@ pub(crate) fn spawn_export(params: ExportParams) -> (Receiver<JobUpdate>, Cancel
                         &tovek_opts,
                         Some(&mut on_stage),
                     )
-                    .map_err(|e| e.to_string());
+                    .map_err(|e| e.to_string())
+                    .map(|msg| polish_output(&destination, msg));
                 }
 
                 let summary = rbxl_script_extractor::inspect_with_cancel(
@@ -125,7 +126,8 @@ pub(crate) fn spawn_export(params: ExportParams) -> (Receiver<JobUpdate>, Cancel
                         &tovek_opts,
                         None,
                     )
-                    .map_err(|e| e.to_string());
+                    .map_err(|e| e.to_string())
+                    .map(|msg| polish_output(&destination, msg));
                 }
 
                 let converter = converter.ok_or(
@@ -366,5 +368,25 @@ pub(crate) fn run_cli_convert(
             eprintln!("{error}");
             std::process::exit(1);
         }
+    }
+}
+
+/// Default-path readability: polish the converted workspace in place unless the user opted out
+/// with `POTASSIUM_RAW=1` (exact-diff mode). Failures never fail the conversion.
+fn polish_output(destination: &Path, message: String) -> String {
+    if std::env::var_os("POTASSIUM_RAW").is_some_and(|v| v == "1") {
+        return message;
+    }
+    match rbxl_script_extractor::decompile_polish::polish_path_with_options(
+        destination, None, true, false,
+    ) {
+        Ok(summary) => format!(
+            "{message}\nPolished {}/{} scripts, renamed {} names (avg readability {:.1}/100). Set POTASSIUM_RAW=1 for raw output.",
+            summary.files_modified,
+            summary.files_scanned,
+            summary.total_renames,
+            summary.average_readability_score
+        ),
+        Err(err) => format!("{message}\nPolish skipped: {err}"),
     }
 }

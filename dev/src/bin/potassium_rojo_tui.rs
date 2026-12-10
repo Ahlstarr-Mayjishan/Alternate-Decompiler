@@ -63,8 +63,8 @@ fn main() {
              potassium-rojo-tui --inspect-bytecode <file.bin|file.luac> [--cfg] [--json]\n\
              potassium-rojo-tui --polish <file-or-workspace> [--in-place | --out <dir>] [--annotate-types] [--json]\n\
              potassium-rojo-tui --diff <old-workspace> <new-workspace> [--compact | --md]\n\
-             potassium-rojo-tui --convert [--no-tovek] [--no-tovek-update] [--polish] [--annotate-types] <input> <empty-output-folder> [project-name]\n\
-             potassium-rojo-tui --convert-native [--no-tovek] [--no-tovek-update] [--polish] [--annotate-types] <native-export-dir> <empty-output-folder> [project-name]\n\
+             potassium-rojo-tui --convert [--no-tovek] [--no-tovek-update] [--polish|--no-polish] [--annotate-types] <input> <empty-output-folder> [project-name]\n\
+             potassium-rojo-tui --convert-native [--no-tovek] [--no-tovek-update] [--polish|--no-polish] [--annotate-types] <native-export-dir> <empty-output-folder> [project-name]\n\
              potassium-rojo-tui --reindex <converted-workspace> [--spy-log <log.jsonl>] [--previous <old-ws>] [--watch <file>]\n\
              potassium-rojo-tui --query <converted-workspace> <overview|surface|clusters|graph|path|impact|uimap|diff|remote|callers|trace|symbol|table|mechanic|flows|statebus|classes|dossier|health|search|slice> [args...] [--compact]\n\
              potassium-rojo-tui --mcp <converted-workspace>\n\
@@ -416,7 +416,7 @@ fn main() {
 
     let mut tovek_enabled = true;
     let mut tovek_auto_update = true;
-    let mut polish_enabled = false;
+    let mut polish_enabled = true;
     let mut annotate_types = false;
     let mut args = Vec::new();
     for arg in raw_args {
@@ -426,6 +426,8 @@ fn main() {
             tovek_auto_update = false;
         } else if arg == "--polish" {
             polish_enabled = true;
+        } else if arg == "--no-polish" {
+            polish_enabled = false;
         } else if arg == "--annotate-types" {
             annotate_types = true;
         } else {

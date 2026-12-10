@@ -136,7 +136,7 @@ fn sanitize_ident(raw: &str, camel: bool) -> Option<String> {
 }
 
 /// Non-whitespace, non-comment token index list.
-fn significant_indices(tokens: &[Token]) -> Vec<usize> {
+pub(super) fn significant_indices(tokens: &[Token]) -> Vec<usize> {
     tokens
         .iter()
         .enumerate()
@@ -145,11 +145,11 @@ fn significant_indices(tokens: &[Token]) -> Vec<usize> {
         .collect()
 }
 
-fn tok_str<'a>(src: &'a str, tokens: &[Token], sig: &[usize], pos: usize) -> Option<&'a str> {
+pub(super) fn tok_str<'a>(src: &'a str, tokens: &[Token], sig: &[usize], pos: usize) -> Option<&'a str> {
     sig.get(pos).map(|&idx| tokens[idx].slice(src))
 }
 
-fn tok_kind(tokens: &[Token], sig: &[usize], pos: usize) -> Option<TokenKind> {
+pub(super) fn tok_kind(tokens: &[Token], sig: &[usize], pos: usize) -> Option<TokenKind> {
     sig.get(pos).map(|&idx| tokens[idx].kind)
 }
 

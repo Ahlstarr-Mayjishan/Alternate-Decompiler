@@ -8,6 +8,7 @@
 pub mod cleanup;
 pub mod deobf;
 pub mod lexer;
+pub mod params;
 pub mod renamer;
 pub mod types;
 
@@ -76,8 +77,13 @@ pub fn polish_luau_source_with_options(source: &str, annotate_types: bool) -> Po
     } else {
         tokenize(&renamed.source)
     };
-    let (after_sc, decoded_string_chars) =
-        annotate_string_char_calls(&renamed.source, &tokens_after);
+    let (param_src, renamed_params) = params::rename_parameters(&renamed.source, &tokens_after);
+    let tokens_after = if renamed_params > 0 {
+        tokenize(&param_src)
+    } else {
+        tokens_after
+    };
+    let (after_sc, decoded_string_chars) = annotate_string_char_calls(&param_src, &tokens_after);
     let tokens_after_sc = if decoded_string_chars > 0 {
         tokenize(&after_sc)
     } else {
@@ -113,7 +119,7 @@ pub fn polish_luau_source_with_options(source: &str, annotate_types: bool) -> Po
             provenance: provenance.to_owned(),
             total_lines,
             anon_local_decls: renamed.anon_local_decls,
-            renamed_count: renamed.renames.len(),
+            renamed_count: renamed.renames.len() + renamed_params,
             decoded_string_chars,
             readability_score,
         },
