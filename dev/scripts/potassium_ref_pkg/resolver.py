@@ -131,7 +131,7 @@ class Resolver:
                 res = self._resolve_created_remote(binding, cand, depth + 1)
                 if res is None:
                     res = self.resolve(cand, depth + 1)
-                if res.kind not in {"node", "missing_child", "table"}:
+                if res.kind not in {"node", "missing_child", "table", "module", "service_rpc", "oop_remote_handle"}:
                     return None
                 if converged is None:
                     converged = res
@@ -169,7 +169,7 @@ class Resolver:
                 if arg.kind == "nil" or (arg.kind == "literal" and arg.data == "nil"):
                     continue
                 res = self.resolve(arg, depth + 1)
-                if res.kind not in {"node", "missing_child"}:
+                if res.kind not in {"node", "missing_child", "service_rpc", "oop_remote_handle"}:
                     self._helper_param_cache[binding] = None
                     return None
                 found_any = True
@@ -300,15 +300,15 @@ class Resolver:
                 if left.kind == "literal" and left.value in {"false", "nil"}:
                     return Resolved("unknown", reason="Short-circuit falsy 'and' operand")
                 right = follow(right_expr)
-                if right.kind in {"node", "missing_child", "module", "table", "event", "inferred_event", "string"}:
+                if right.kind in {"node", "missing_child", "module", "table", "event", "inferred_event", "string", "service_rpc", "oop_remote_handle"}:
                     return right
                 return Resolved("unknown", reason=right.reason or "Computed/dynamic expression")
             if op == "or":
                 left = follow(left_expr)
-                if left.kind in {"node", "module", "event", "string"}:
+                if left.kind in {"node", "module", "event", "string", "service_rpc", "oop_remote_handle"}:
                     return left
                 right = follow(right_expr)
-                if right.kind in {"node", "missing_child", "module", "event", "string"}:
+                if right.kind in {"node", "missing_child", "module", "event", "string", "service_rpc", "oop_remote_handle"}:
                     return right
                 if left.kind == "missing_child":
                     return left
@@ -473,8 +473,8 @@ class Resolver:
                         if len(candidates) == 1:
                             return Resolved("node", candidates[0])
                         return Resolved("unknown", reason=f"Service {service.value!r} absent or ambiguous in export")
-                # Family #5A: Knit / Aero Service-Proxy RPC (`Knit.GetService("ShopService")`)
-                if name == "GetService" and owner.kind != "game" and len(args) == 1:
+                # Family #5A: Knit / Aero Service-Proxy RPC (`Knit.GetService("ShopService")`, `ctrl:GetToolService("DomainService")`)
+                if name.endswith("Service") and name.startswith(("Get", "Fetch", "Load")) and owner.kind != "game" and len(args) == 1:
                     svc_arg = follow(args[0])
                     if svc_arg.kind == "string" and svc_arg.value in getattr(self.export, "service_rpc_map", {}):
                         return Resolved("service_rpc", svc_arg.value)

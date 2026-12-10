@@ -1582,8 +1582,12 @@ return {}
             'local Knit = require(game:GetService("ReplicatedStorage").Knit)\n'
             'local BridgeNet2 = require(game:GetService("ReplicatedStorage").BridgeNet2)\n'
             'local ShopService = Knit.GetService("ShopService")\n'
+            'local DeferredShop = nil\n'
+            'local function KnitStart()\n'
+            '    DeferredShop = Knit.GetService("ShopService")\n'
+            'end\n'
             'ShopService:BuyItem("Katana", 1)\n'
-            'ShopService.StockUpdated:Connect(function(itemId, stock) return itemId, stock end)\n'
+            'DeferredShop.StockUpdated:Connect(function(itemId, stock) return itemId, stock end)\n'
             'local BulletBridge = BridgeNet2.ReferenceBridge("FireBullet")\n'
             'BulletBridge:Fire("Headshot", Vector3.new(1, 2, 3))\n'
             'BulletBridge:Connect(function(hitPos) return hitPos end)\n',
