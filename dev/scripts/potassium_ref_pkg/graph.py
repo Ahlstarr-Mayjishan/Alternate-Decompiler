@@ -8,6 +8,7 @@ from .analyzer import _clean_inline, _extract_module_proxy_behaviors, _extract_m
 from .data_schemas import build_data_schemas
 from .model import FORMAT, HEADER_LINES, REMOTES, SCRIPTS, VERSION, RefError, is_roblox_core_segments, no_links, normalize_player_segments, read_bytes, read_json, regular
 from .semantics import aggregate_semantics
+from .surface import build_interaction_surface
 from .ui_map import build_ui_map
 
 def logical_key(node):
@@ -296,6 +297,28 @@ def load_spy_log(path):
         api = str(item.get("api") or item.get("method") or "FireServer").strip()
         direction = str(item.get("direction") or ("server->client" if "Client" in api else "client->server")).strip()
         args = item.get("args")
+        raw_arg_types = item.get("argTypes")
+        arg_types = []
+        if isinstance(raw_arg_types, list):
+            arg_types = [_clean_inline(str(t), 24) for t in raw_arg_types[:8]]
+        elif isinstance(args, list):
+            for a in args[:8]:
+                if isinstance(a, bool):
+                    arg_types.append("boolean")
+                elif isinstance(a, (int, float)):
+                    arg_types.append("number")
+                elif isinstance(a, dict):
+                    arg_types.append("table")
+                elif isinstance(a, list):
+                    arg_types.append("array")
+                elif a is None:
+                    arg_types.append("nil")
+                else:
+                    s_a = str(a)
+                    if s_a.startswith(("Vector3(", "CFrame(", "Instance<", "Color3(", "UDim2(", "Vector2(")):
+                        arg_types.append(s_a.split("(", 1)[0].split("<", 1)[0])
+                    else:
+                        arg_types.append("string")
         if isinstance(args, list):
             arg_summary = ", ".join(_clean_inline(json.dumps(a, ensure_ascii=False) if not isinstance(a, str) else a, 40) for a in args[:6])
             if len(args) > 6:
@@ -311,6 +334,7 @@ def load_spy_log(path):
             "api": _clean_inline(api, 32),
             "direction": _clean_inline(direction, 24),
             "args": arg_summary,
+            "argTypes": arg_types,
             "caller": caller,
         })
     return normalized
@@ -423,6 +447,7 @@ def build_graph(export, watch, previous, spy_events=None):
                         "api": ev["api"],
                         "direction": ev["direction"],
                         "args": ev["args"],
+                        "argTypes": ev.get("argTypes", []),
                         "caller": ev["caller"],
                         "evidence": "observed-runtime",
                     })
@@ -548,6 +573,19 @@ def build_graph(export, watch, previous, spy_events=None):
                 entry_proto["inferred"] = True
             if obs:
                 entry_proto["observedSamples"] = obs
+                cs_obs = [o for o in obs if o.get("direction") == "client->server"]
+                sc_obs = [o for o in obs if o.get("direction") == "server->client"]
+                richest_types = max((o.get("argTypes") or [] for o in (cs_obs or obs)), key=len, default=[])
+                sample_args = next((o.get("args") for o in (cs_obs or obs) if o.get("args")), "")
+                spy_callers = sorted({o["caller"] for o in obs if o.get("caller")})[:6]
+                entry_proto["liveSpy"] = {
+                    "count": len(obs),
+                    "clientToServerCount": len(cs_obs),
+                    "serverToClientCount": len(sc_obs),
+                    "observedArgTypes": richest_types,
+                    "sampleArgs": sample_args,
+                    "callers": spy_callers,
+                }
             protocol.append(entry_proto)
     protocol.sort(key=lambda p: (-(len(p["sends"]) + len(p["listeners"]) + len(p.get("observedSamples", []))), p["logicalPath"], p["id"]))
 
@@ -676,11 +714,23 @@ def build_graph(export, watch, previous, spy_events=None):
         "dataTables": mech_tables,
         "gameContext": export.manifest.get("gameContext") if isinstance(export.manifest, dict) else None,
     }
+    interaction_surface = build_interaction_surface(
+        export,
+        protocol,
+        mechanics,
+        sem_bundle["stateBus"],
+        pitfalls_list[:80],
+        sem_bundle.get("physicsMutators") or [],
+        scripts,
+        clone_set,
+    )
     graph = {"format": FORMAT, "formatVersion": 1, "analyzerVersion": VERSION, "sourceSchemaVersion": 2,
              "headerLines": HEADER_LINES, "nodes": nodes, "scripts": scripts, "edges": edges,
              "remotes": remotes, "protocol": protocol, "hubs": hubs, "mechanics": mechanics,
              "stateBus": sem_bundle["stateBus"], "classes": sem_bundle["classes"],
              "assetXrefs": sem_bundle["assetXrefs"], "decompileHealth": sem_bundle["decompileHealth"],
+             "physicsMutators": sem_bundle.get("physicsMutators") or [],
+             "interactionSurface": interaction_surface,
              "uiMap": ui_map, "dataSchemas": data_schemas, "pitfalls": pitfalls_list[:80],
              "moduleCalls": all_module_calls, "flows": flows,
              "dedup": {"runtimeClones": len(clone_to_canonical), "canonicalMap": clone_to_canonical},

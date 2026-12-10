@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 from .diff_engine import format_diff_markdown, semantic_diff_workspaces
 from .graph_ops import TypedGraph
 import stat
@@ -31,35 +32,161 @@ def _resolve_ref_dir(workspace: str | Path) -> Path:
 
 
 class GameRefIndex:
-    """In-memory read-only index over _ref/graph.json and _ref/readable/."""
+    """Read-only index over _ref/graph.json + _ref/query.sqlite and _ref/readable/."""
 
-    def __init__(self, workspace: str | Path):
+    def __init__(self, workspace: str | Path, fast: bool = False):
         self.ref = _resolve_ref_dir(workspace)
         self.workspace = self.ref.parent
+        self._db: sqlite3.Connection | None = None
+        self._meta_cache: dict[str, object] = {}
+        self._full_loaded = False
+        self._graph: dict = {}
+        self._nodes: dict = {}
+        self._scripts: dict = {}
+        self._protocol: list = []
+        self._hubs: list = []
+        self._mechanics: dict = {}
+        self._flows: list = []
+        self._module_calls: list = []
+        self._remotes: list = []
+        self._edges_by_remote = collections.defaultdict(list)
+        self._calls_by_source = collections.defaultdict(list)
+        self._calls_by_target = collections.defaultdict(list)
+        self._calls_by_symbol = collections.defaultdict(list)
+        self.header_lines = HEADER_LINES
+
+        if fast and self._try_open_sqlite():
+            return
+        self._ensure_full_graph()
+
+    def _try_open_sqlite(self) -> bool:
+        db_path = self.ref / "query.sqlite"
+        if not db_path.is_file():
+            return False
+        try:
+            graph_size = (self.ref / "graph.json").stat().st_size
+            uri = db_path.resolve().as_uri() + "?mode=ro"
+            conn = sqlite3.connect(uri, uri=True)
+            row = conn.execute("SELECT v FROM meta WHERE k = 'graphSize'").fetchone()
+            if not row or int(row[0]) != graph_size:
+                conn.close()
+                return False
+            hl = conn.execute("SELECT v FROM meta WHERE k = 'headerLines'").fetchone()
+            if hl:
+                self.header_lines = int(hl[0])
+            self._db = conn
+            return True
+        except Exception:
+            return False
+
+    def _meta(self, key: str, default=None):
+        if self._full_loaded:
+            return self._graph.get(key, default)
+        if key in self._meta_cache:
+            return self._meta_cache[key]
+        if self._db is not None:
+            row = self._db.execute("SELECT v FROM meta WHERE k = ?", (key,)).fetchone()
+            if row is not None:
+                val = json.loads(row[0])
+                self._meta_cache[key] = val
+                return val
+            return default
+        self._ensure_full_graph()
+        return self._graph.get(key, default)
+
+    def _ensure_full_graph(self) -> None:
+        if self._full_loaded:
+            return
         raw = (self.ref / "graph.json").read_text(encoding="utf-8")
-        self.graph = json.loads(raw)
-        self.header_lines = int(self.graph.get("headerLines", HEADER_LINES))
-        self.nodes = {n["id"]: n for n in self.graph.get("nodes", [])}
-        self.scripts = self.graph.get("scripts", {})
-        self.protocol = self.graph.get("protocol", [])
-        self.hubs = self.graph.get("hubs", [])
-        self.mechanics = self.graph.get("mechanics", {})
-        self.flows = self.graph.get("flows", [])
-        self.module_calls = self.graph.get("moduleCalls", [])
-        self.remotes = self.graph.get("remotes", [])
+        self._graph = json.loads(raw)
+        self.header_lines = int(self._graph.get("headerLines", HEADER_LINES))
+        self._nodes = {n["id"]: n for n in self._graph.get("nodes", [])}
+        self._scripts = self._graph.get("scripts", {})
+        self._protocol = self._graph.get("protocol", [])
+        self._hubs = self._graph.get("hubs", [])
+        self._mechanics = self._graph.get("mechanics", {})
+        self._flows = self._graph.get("flows", [])
+        self._module_calls = self._graph.get("moduleCalls", [])
+        self._remotes = self._graph.get("remotes", [])
 
-        self.edges_by_remote = collections.defaultdict(list)
-        for edge in self.graph.get("edges", []):
+        self._edges_by_remote = collections.defaultdict(list)
+        for edge in self._graph.get("edges", []):
             if edge.get("kind") == "remote":
-                self.edges_by_remote[edge["target"]].append(edge)
+                self._edges_by_remote[edge["target"]].append(edge)
 
-        self.calls_by_source = collections.defaultdict(list)
-        self.calls_by_target = collections.defaultdict(list)
-        self.calls_by_symbol = collections.defaultdict(list)
-        for mc in self.module_calls:
-            self.calls_by_source[mc["source"]].append(mc)
-            self.calls_by_target[mc["target"]].append(mc)
-            self.calls_by_symbol[mc["symbol"].lower()].append(mc)
+        self._calls_by_source = collections.defaultdict(list)
+        self._calls_by_target = collections.defaultdict(list)
+        self._calls_by_symbol = collections.defaultdict(list)
+        for mc in self._module_calls:
+            self._calls_by_source[mc["source"]].append(mc)
+            self._calls_by_target[mc["target"]].append(mc)
+            self._calls_by_symbol[mc["symbol"].lower()].append(mc)
+        self._full_loaded = True
+
+    @property
+    def graph(self) -> dict:
+        self._ensure_full_graph()
+        return self._graph
+
+    @property
+    def nodes(self) -> dict:
+        self._ensure_full_graph()
+        return self._nodes
+
+    @property
+    def scripts(self) -> dict:
+        self._ensure_full_graph()
+        return self._scripts
+
+    @property
+    def protocol(self) -> list:
+        self._ensure_full_graph()
+        return self._protocol
+
+    @property
+    def hubs(self) -> list:
+        self._ensure_full_graph()
+        return self._hubs
+
+    @property
+    def mechanics(self) -> dict:
+        self._ensure_full_graph()
+        return self._mechanics
+
+    @property
+    def flows(self) -> list:
+        self._ensure_full_graph()
+        return self._flows
+
+    @property
+    def module_calls(self) -> list:
+        self._ensure_full_graph()
+        return self._module_calls
+
+    @property
+    def remotes(self) -> list:
+        self._ensure_full_graph()
+        return self._remotes
+
+    @property
+    def edges_by_remote(self):
+        self._ensure_full_graph()
+        return self._edges_by_remote
+
+    @property
+    def calls_by_source(self):
+        self._ensure_full_graph()
+        return self._calls_by_source
+
+    @property
+    def calls_by_target(self):
+        self._ensure_full_graph()
+        return self._calls_by_target
+
+    @property
+    def calls_by_symbol(self):
+        self._ensure_full_graph()
+        return self._calls_by_symbol
 
     def _safe_readable_path(self, rel: str | None) -> Path | None:
         if not rel:
@@ -73,6 +200,23 @@ class GameRefIndex:
         q = query.strip().lower()
         if not q:
             return []
+        if self._db is not None and not self._full_loaded:
+            like = f"%{q}%"
+            rows = self._db.execute(
+                "SELECT id, name_lower, logical_lower, node_json FROM scripts "
+                "WHERE id = ? OR name_lower = ? OR logical_lower LIKE ?",
+                (query.strip(), q, like),
+            ).fetchall()
+            exact, suffix, contains = [], [], []
+            for sid, nm, lp, njson in rows:
+                node = json.loads(njson)
+                if lp == q or sid.lower() == q:
+                    exact.append(node)
+                elif nm == q or lp.endswith("/" + q):
+                    suffix.append(node)
+                elif q in lp:
+                    contains.append(node)
+            return (exact + suffix + contains)[:limit]
         exact, suffix, contains = [], [], []
         for sid in self.scripts:
             node = self.nodes.get(sid)
@@ -142,21 +286,46 @@ class GameRefIndex:
             "gameContext": self.mechanics.get("gameContext"),
         }
 
+    def _node_lookup(self, sid: str) -> dict:
+        if self._full_loaded:
+            return self._nodes.get(sid, {})
+        if self._db is not None:
+            row = self._db.execute("SELECT node_json FROM scripts WHERE id = ?", (sid,)).fetchone()
+            if row:
+                return json.loads(row[0])
+            row = self._db.execute("SELECT remote_json FROM remotes WHERE id = ?", (sid,)).fetchone()
+            if row:
+                return json.loads(row[0])
+            return {}
+        return self.nodes.get(sid, {})
+
+    def _remote_edges_for(self, rid: str) -> list[dict]:
+        if self._full_loaded:
+            return self._edges_by_remote.get(rid, [])
+        if self._db is not None:
+            rows = self._db.execute(
+                "SELECT edge_json FROM edges WHERE kind = 'remote' AND target = ?",
+                (rid,),
+            ).fetchall()
+            return [json.loads(r[0]) for r in rows]
+        return self.edges_by_remote.get(rid, [])
+
     def get_remote_protocol(self, query: str = "", limit: int = 10) -> dict:
         q = query.strip().lower()
+        proto_list = self._meta("protocol", []) or []
         matches = []
-        for p in self.protocol:
+        for p in proto_list:
             lp = p["logicalPath"].lower()
             cmds = " ".join(p.get("commands", [])).lower()
             if not q or q in lp or q in cmds:
                 item = dict(p)
                 # Enrich sender/listener script IDs with readable logical paths & code lines.
-                edge_lines = {(e["source"], e["line"], e.get("api")): e.get("code", "") for e in self.edges_by_remote.get(p["id"], [])}
+                edge_lines = {(e["source"], e["line"], e.get("api")): e.get("code", "") for e in self._remote_edges_for(p["id"])}
                 item["sends"] = [
                     {
                         **s,
-                        "scriptPath": self.nodes.get(s["script"], {}).get("logicalPath", s["script"]),
-                        "readableFile": self.nodes.get(s["script"], {}).get("readableFile"),
+                        "scriptPath": self._node_lookup(s["script"]).get("logicalPath", s["script"]),
+                        "readableFile": self._node_lookup(s["script"]).get("readableFile"),
                         "code": edge_lines.get((s["script"], s["line"], s["api"]), "").strip(),
                     }
                     for s in p.get("sends", [])[:25]
@@ -164,8 +333,8 @@ class GameRefIndex:
                 item["listeners"] = [
                     {
                         **l,
-                        "scriptPath": self.nodes.get(l["script"], {}).get("logicalPath", l["script"]),
-                        "readableFile": self.nodes.get(l["script"], {}).get("readableFile"),
+                        "scriptPath": self._node_lookup(l["script"]).get("logicalPath", l["script"]),
+                        "readableFile": self._node_lookup(l["script"]).get("readableFile"),
                         "code": edge_lines.get((l["script"], l["line"], l["api"]), "").strip(),
                     }
                     for l in p.get("listeners", [])[:25]
@@ -175,20 +344,37 @@ class GameRefIndex:
                     break
         # Also include matched remotes that have zero linked protocol entries so caller sees them.
         if q and not matches:
-            for r in self.remotes:
-                node = self.nodes.get(r["id"])
-                if node and q in node["logicalPath"].lower():
+            if self._db is not None and not self._full_loaded:
+                rows = self._db.execute(
+                    "SELECT id, logical_path, cls, remote_json FROM remotes WHERE logical_lower LIKE ? LIMIT ?",
+                    (f"%{q}%", limit),
+                ).fetchall()
+                for rid, lp, cls, rjson in rows:
+                    r = json.loads(rjson)
                     matches.append({
-                        "id": r["id"],
-                        "logicalPath": node["logicalPath"],
-                        "className": node["className"],
-                        "server": r["server"],
+                        "id": rid,
+                        "logicalPath": lp,
+                        "className": cls,
+                        "server": r.get("server", ""),
                         "commands": [],
                         "sends": [],
                         "listeners": [],
                     })
-                    if len(matches) >= limit:
-                        break
+            else:
+                for r in self.remotes:
+                    node = self.nodes.get(r["id"])
+                    if node and q in node["logicalPath"].lower():
+                        matches.append({
+                            "id": r["id"],
+                            "logicalPath": node["logicalPath"],
+                            "className": node["className"],
+                            "server": r["server"],
+                            "commands": [],
+                            "sends": [],
+                            "listeners": [],
+                        })
+                        if len(matches) >= limit:
+                            break
         return {"query": query, "count": len(matches), "remotes": matches}
 
     def trace_dependencies(self, query: str, depth: int = 2) -> dict:
@@ -602,7 +788,7 @@ class GameRefIndex:
                     if len(entries) >= lim:
                         break
             i += 1
-        schema_rec = next((s for s in (self.graph.get("dataSchemas") or []) if s.get("id") == node["id"]), None)
+        schema_rec = next((s for s in (self._meta("dataSchemas", []) or []) if s.get("id") == node["id"]), None)
         return {
             "found": True,
             "logicalPath": node["logicalPath"],
@@ -616,7 +802,7 @@ class GameRefIndex:
 
     def get_state_bus(self, query: str = "", limit: int = 30) -> dict:
         """Query reactive Attribute & CollectionService Tag Writer -> Reader/Listener XREFs."""
-        sbus = self.graph.get("stateBus") or {"attributes": [], "tags": []}
+        sbus = self._meta("stateBus", None) or {"attributes": [], "tags": []}
         q = query.strip().lower()
         lim = max(1, min(int(limit), 80))
 
@@ -650,7 +836,7 @@ class GameRefIndex:
 
     def get_classes(self, query: str = "", limit: int = 30) -> dict:
         """Query OOP Metatable Class Catalog (constructors, methods, fields, inheritance, callers)."""
-        classes = self.graph.get("classes") or []
+        classes = self._meta("classes", []) or []
         q = query.strip().lower()
         lim = max(1, min(int(limit), 80))
         matched = []
@@ -676,7 +862,7 @@ class GameRefIndex:
 
     def get_decompile_health(self, query: str = "", limit: int = 30) -> dict:
         """Audit decompilation coverage, provenance, and critical low-readability / fallback scripts."""
-        health = self.graph.get("decompileHealth") or {}
+        health = self._meta("decompileHealth", {}) or {}
         q = query.strip().lower()
         lim = max(1, min(int(limit), 80))
         missing = health.get("missingOrFallback") or []
@@ -823,7 +1009,7 @@ class GameRefIndex:
 
     def get_ui_map(self, query: str = "", limit: int = 30) -> dict:
         """Query ScreenGui -> Button -> Script -> Remote hierarchy."""
-        ui_map = self.graph.get("uiMap") or []
+        ui_map = self._meta("uiMap", []) or []
         q = query.strip().lower()
         lim = max(1, min(int(limit), 80))
         matched = []
@@ -844,6 +1030,45 @@ class GameRefIndex:
             "screenGuiTotal": len(ui_map),
             "count": len(matched[:lim]),
             "screenGuis": matched[:lim],
+        }
+
+    def get_interaction_surface(self, domain: str = "", query: str = "", limit: int = 30) -> dict:
+        """Query the AI Action & Control Surface (C->S entrypoints by domain + pitfalls, keybinds, loops, physics mutators)."""
+        surf = self._meta("interactionSurface", {}) or {}
+        dom_q = domain.strip().lower()
+        q = query.strip().lower()
+        lim = max(1, min(int(limit), 80))
+
+        eps = surf.get("entrypoints") or []
+        if dom_q and dom_q != "all":
+            eps = [e for e in eps if dom_q in e.get("domain", "").lower()]
+        if q:
+            eps = [
+                e for e in eps
+                if q in e.get("name", "").lower()
+                or q in e.get("logicalPath", "").lower()
+                or q in e.get("callExpr", "").lower()
+                or any(q in c.lower() for c in e.get("commands", []))
+                or any(q in pf.lower() for pf in e.get("pitfalls", []))
+            ]
+
+        kbs = surf.get("keybinds") or []
+        loops = surf.get("loops") or []
+        phys = surf.get("physicsMutators") or []
+        if q:
+            kbs = [k for k in kbs if q in k.get("key", "").lower() or any(q in h.get("logicalPath", "").lower() for h in k.get("handlers", []))]
+            loops = [l for l in loops if q in l.get("kind", "").lower() or q in l.get("logicalPath", "").lower() or any(q in p.lower() for p in l.get("physicsWrites", []))]
+            phys = [p for p in phys if q in p.get("property", "").lower() or any(q in w.get("logicalPath", "").lower() for w in p.get("writes", []))]
+
+        return {
+            "domain": domain,
+            "query": query,
+            "entrypointTotal": surf.get("entrypointCount", len(eps)),
+            "domains": surf.get("domains") or {},
+            "entrypoints": eps[:lim],
+            "keybinds": kbs[:lim],
+            "loops": loops[:lim],
+            "physicsMutators": phys[:lim],
         }
 
     def get_update_diff(self, old_workspace: str = "", as_markdown: bool = False) -> dict:

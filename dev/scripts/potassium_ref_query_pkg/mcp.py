@@ -243,6 +243,18 @@ MCP_TOOLS = [
             },
         },
     },
+    {
+        "name": "get_interaction_surface",
+        "description": "Query the AI Action & Control Surface: ready-to-call C->S remote entrypoints grouped by gameplay domain (Combat, Loot, Shop, Quest, Movement, Inventory) with live spy payloads and pitfall warnings, plus Input Keybinds -> Remotes, Frame/Tick loops, and Character/Humanoid/Camera physics mutators.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "domain": {"type": "string", "description": "Optional domain filter (Combat, Loot, Shop, Quest, Movement, Inventory, UI, General, or all).", "default": ""},
+                "query": {"type": "string", "description": "Optional remote, keybind, physics property, or script substring filter.", "default": ""},
+                "limit": {"type": "integer", "description": "Max items per section (default 30, max 80).", "default": 30},
+            },
+        },
+    },
 ]
 
 
@@ -303,6 +315,8 @@ def _dispatch_tool(index: GameRefIndex, name: str, args: dict) -> dict:
         return index.get_ui_map(str(args.get("query", "")), int(args.get("limit", 30)))
     if name == "get_update_diff":
         return index.get_update_diff(str(args.get("old_workspace", "")), bool(args.get("as_markdown", False)))
+    if name == "get_interaction_surface":
+        return index.get_interaction_surface(str(args.get("domain", "")), str(args.get("query", "")), int(args.get("limit", 30)))
     raise QueryError(f"Unknown tool: {name}")
 
 
@@ -347,7 +361,7 @@ def serve_mcp(workspace: str | Path) -> int:
     index = GameRefIndex(workspace)
     stdin = sys.stdin.buffer
     stdout = sys.stdout.buffer
-    doc_names = ("GAME-BRAIN.md", "GRAPHS.md", "UI-MAP.md", "DATA-SCHEMAS.md", "WORLD-TREE.md", "UI-TREE.md", "FLOWS.md", "PROTOCOL.md", "STATE-BUS.md", "CLASSES.md", "MECHANICS.md", "REMOTES.md", "INDEX.md", "AGENT-QUICKSTART.md")
+    doc_names = ("GAME-BRAIN.md", "INTERACTION-SURFACE.md", "GRAPHS.md", "UI-MAP.md", "DATA-SCHEMAS.md", "WORLD-TREE.md", "UI-TREE.md", "FLOWS.md", "PROTOCOL.md", "STATE-BUS.md", "CLASSES.md", "MECHANICS.md", "REMOTES.md", "INDEX.md", "AGENT-QUICKSTART.md")
 
     while True:
         try:

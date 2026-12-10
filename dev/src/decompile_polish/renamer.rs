@@ -18,19 +18,58 @@ pub struct RenameOutcome {
     pub anon_local_decls: usize,
 }
 
-/// Returns true if `name` matches an anonymous decompiler-generated local identifier.
+/// Returns true if `name` looks like an MD5/SHA/hex-hashed obfuscated identifier
+/// (e.g. `_6fd18d0bbba9a233f86971a6c37d16d5`, `F08cd6dc91a691dccdebaa138ead8ae84`).
+pub fn is_hex_hash_ident(name: &str) -> bool {
+    let body = name.strip_prefix('_').unwrap_or(name);
+    let body = if body.len() >= 18 && body.as_bytes().get(1) == Some(&b'_') {
+        &body[2..]
+    } else {
+        body
+    };
+    if body.len() < 16 || !body.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let digits = body.bytes().filter(|b| b.is_ascii_digit()).count();
+    let letters = body.len() - digits;
+    digits >= 3 && letters >= 3
+}
+
+/// Returns true if `name` matches an anonymous decompiler-generated or hex-hashed local identifier.
 pub fn is_anonymous_var(name: &str) -> bool {
+    if is_hex_hash_ident(name) {
+        return true;
+    }
+    // L_12_ style obfuscator/decompiler locals
+    if let Some(inner) = name.strip_prefix("L_").and_then(|s| s.strip_suffix('_'))
+        && !inner.is_empty()
+        && inner.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
     let rest = if let Some(r) = name.strip_prefix("v_u_") {
         r
     } else if let Some(r) = name.strip_prefix("p_u_") {
+        r
+    } else if let Some(r) = name.strip_prefix("upval_") {
+        r
+    } else if let Some(r) = name.strip_prefix("upval") {
         r
     } else if let Some(r) = name.strip_prefix("var_") {
         r
     } else if let Some(r) = name.strip_prefix("var") {
         r
+    } else if let Some(r) = name.strip_prefix("arg_") {
+        r
+    } else if let Some(r) = name.strip_prefix("arg") {
+        r
+    } else if let Some(r) = name.strip_prefix("l_") {
+        r
     } else if let Some(r) = name.strip_prefix('v') {
         r
     } else if let Some(r) = name.strip_prefix('u') {
+        r
+    } else if let Some(r) = name.strip_prefix('p') {
         r
     } else {
         return false;
@@ -238,11 +277,48 @@ fn infer_name_from_rhs(
         return sanitize_ident(&base, true);
     }
 
-    // 7. Well-known Roblox singleton property tails: `.LocalPlayer`, `.CurrentCamera`
+    // 6b. Direct `game.<ServiceName>` property access
+    if len == 3
+        && tok_str(src, tokens, sig, rhs_start) == Some("game")
+        && tok_str(src, tokens, sig, rhs_start + 1) == Some(".")
+        && let Some(svc) = tok_str(src, tokens, sig, rhs_start + 2)
+        && matches!(
+            svc,
+            "ReplicatedStorage"
+                | "Players"
+                | "RunService"
+                | "UserInputService"
+                | "TweenService"
+                | "CollectionService"
+                | "Workspace"
+                | "Lighting"
+                | "HttpService"
+                | "StarterGui"
+                | "StarterPlayer"
+                | "Debris"
+                | "SoundService"
+                | "ContextActionService"
+                | "ReplicatedFirst"
+                | "MarketplaceService"
+                | "GuiService"
+                | "ProximityPromptService"
+        )
+    {
+        return Some(svc.to_owned());
+    }
+
+    // 7. Well-known Roblox singleton/player/character property tails
     if len >= 3 && tok_str(src, tokens, sig, rhs_end - 2) == Some(".") {
         match tok_str(src, tokens, sig, rhs_end - 1) {
             Some("LocalPlayer") => return Some("localPlayer".to_owned()),
             Some("CurrentCamera") => return Some("camera".to_owned()),
+            Some("Character") => return Some("character".to_owned()),
+            Some("PlayerGui") => return Some("playerGui".to_owned()),
+            Some("PlayerScripts") => return Some("playerScripts".to_owned()),
+            Some("Backpack") => return Some("backpack".to_owned()),
+            Some("Humanoid") => return Some("humanoid".to_owned()),
+            Some("HumanoidRootPart") => return Some("humanoidRootPart".to_owned()),
+            Some("PrimaryPart") => return Some("primaryPart".to_owned()),
             _ => {}
         }
     }
@@ -289,6 +365,10 @@ fn infer_child_name_from_chain(
                         | "FindFirstChild"
                         | "FindFirstChildOfClass"
                         | "FindFirstChildWhichIsA"
+                        | "FindFirstAncestor"
+                        | "FindFirstAncestorOfClass"
+                        | "FindFirstAncestorWhichIsA"
+                        | "GetAttribute"
                 )
             )
             && tok_kind(tokens, sig, op + 1) == Some(TokenKind::String)

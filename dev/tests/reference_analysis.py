@@ -784,7 +784,7 @@ return {}
         proc = subprocess.run([sys.executable, str(query_script), "mcp", str(self.fixture.root)], input=stdin_jsonl, capture_output=True, text=True, check=True)
         responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
         self.assertEqual([r["id"] for r in responses], [1, 2, 3, 4, 5])
-        self.assertEqual(len(responses[1]["result"]["tools"]), 20)
+        self.assertEqual(len(responses[1]["result"]["tools"]), 21)
         self.assertIn("DoSwing", responses[2]["result"]["content"][0]["text"])
         self.assertIn("Game Brain", responses[4]["result"]["contents"][0]["text"])
 
@@ -1394,6 +1394,96 @@ return {}
         # Dead Luau-inlined helper skipped cleanly -> 100% network resolution
         self.assertEqual(graph["stats"]["remoteBreakdown"]["deadInlinedHelperSites"], 1)
         self.assertEqual(graph["stats"]["remoteBreakdown"]["network"]["percent"], 100.0)
+
+    def test_wave10_surface_sqlite_dehash_and_live_spy_fusion(self):
+        self.fixture.nodes.append({"id": "shoot_rem", "parentId": "remotes", "name": "ShootWeapon", "className": "RemoteEvent", "rojoFile": None, "status": "remote", "error": None})
+        self.fixture.add(
+            "peodiz_mod",
+            "PeodizService",
+            "specials",
+            'local F08cd6dc91a691dccdebaa138ead8ae84 = {}\n'
+            'F08cd6dc91a691dccdebaa138ead8ae84.__index = F08cd6dc91a691dccdebaa138ead8ae84\n'
+            'function F08cd6dc91a691dccdebaa138ead8ae84.new() return setmetatable({Speed = 16}, F08cd6dc91a691dccdebaa138ead8ae84) end\n'
+            'function F08cd6dc91a691dccdebaa138ead8ae84:Dash(hum, cam)\n'
+            '    hum.WalkSpeed = 32\n'
+            '    cam.CFrame = CFrame.new(0, 5, 0)\n'
+            'end\n'
+            'return F08cd6dc91a691dccdebaa138ead8ae84\n',
+        )
+        self.fixture.add(
+            "combat_cli",
+            "CombatClient",
+            "specials",
+            'local UIS = game:GetService("UserInputService")\n'
+            'local RS = game:GetService("RunService")\n'
+            'local ReplicatedStorage = game:GetService("ReplicatedStorage")\n'
+            'local Shoot = ReplicatedStorage.Remotes.ShootWeapon\n'
+            'local lastShot = 0\n'
+            'UIS.InputBegan:Connect(function(inp)\n'
+            '    if inp.KeyCode == Enum.KeyCode.F then\n'
+            '        if os.clock() - lastShot < 0.2 then return end\n'
+            '        lastShot = os.clock()\n'
+            '        Shoot:FireServer("Primary", Vector3.new(1, 2, 3), 42)\n'
+            '    end\n'
+            'end)\n'
+            'RS.RenderStepped:Connect(function()\n'
+            '    workspace.CurrentCamera.FieldOfView = 78\n'
+            'end)\n',
+            cls="LocalScript",
+        )
+        self.fixture.write()
+        spy_file = self.fixture.root / "spy_wave10.jsonl"
+        spy_file.write_text(
+            json.dumps({
+                "path": "ReplicatedStorage/Remotes/ShootWeapon",
+                "name": "ShootWeapon",
+                "api": "FireServer",
+                "direction": "client->server",
+                "args": ["Primary", "Vector3(1.00, 2.00, 3.00)", 42],
+                "argTypes": ["string", "Vector3", "number"],
+                "caller": "ReplicatedStorage/Movement/Specials/CombatClient",
+            }) + "\n",
+            encoding="utf-8",
+        )
+        ref.run(self.fixture.root, spy_log=spy_file)
+        ref_dir = self.fixture.root / "_ref"
+        # 1. De-hashed class name in CLASSES.md (no raw MD5 hash)
+        cls_md = (ref_dir / "CLASSES.md").read_text(encoding="utf-8")
+        self.assertIn("**PeodizService**", cls_md)
+        self.assertNotIn("**F08cd6dc91a691dccdebaa138ead8ae84**", cls_md)
+        # 2. INTERACTION-SURFACE.md rendered cleanly with Combat, physics mutators, keybinds, loops
+        surf_md = (ref_dir / "INTERACTION-SURFACE.md").read_text(encoding="utf-8")
+        self.assertIn("### Combat", surf_md)
+        self.assertIn("ShootWeapon:FireServer(", surf_md)
+        self.assertIn("[LIVE]", surf_md)
+        self.assertIn("WalkSpeed", surf_md)
+        self.assertIn("FieldOfView", surf_md)
+        self.assertIn("KeyCode.F", surf_md)
+        # 3. PROTOCOL.md shows [LIVE-VERIFIED] spy payload types & sample
+        proto_md = (ref_dir / "PROTOCOL.md").read_text(encoding="utf-8")
+        self.assertIn("LIVE-VERIFIED", proto_md)
+        self.assertIn("string, Vector3, number", proto_md)
+        # 4. Deterministic SQLite fast index answers queries WITHOUT loading graph.json
+        self.assertTrue((ref_dir / "query.sqlite").is_file())
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_query_pkg.index import GameRefIndex
+        from potassium_ref_query_pkg.mcp import MCP_TOOLS
+        fast_idx = GameRefIndex(self.fixture.root, fast=True)
+        self.assertFalse(fast_idx._full_loaded)
+        surf_res = fast_idx.get_interaction_surface("Combat")
+        self.assertGreaterEqual(len(surf_res["entrypoints"]), 1)
+        self.assertEqual(surf_res["entrypoints"][0]["name"], "ShootWeapon")
+        self.assertTrue(surf_res["entrypoints"][0]["liveVerified"])
+        proto_res = fast_idx.get_remote_protocol("ShootWeapon")
+        self.assertEqual(proto_res["count"], 1)
+        self.assertEqual(proto_res["remotes"][0]["liveSpy"]["observedArgTypes"], ["string", "Vector3", "number"])
+        cls_res = fast_idx.get_classes("PeodizService")
+        self.assertEqual(cls_res["count"], 1)
+        # Still never needed to deserialize graph.json!
+        self.assertFalse(fast_idx._full_loaded)
+        self.assertEqual(len(MCP_TOOLS), 21)
+        if fast_idx._db:
+            fast_idx._db.close()
 
 
 def benchmark(directory, count):

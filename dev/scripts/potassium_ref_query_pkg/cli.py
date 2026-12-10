@@ -21,7 +21,7 @@ def run_cli_query(workspace: str | Path, subargs: list[str]) -> int:
     subargs = filtered
     if not subargs or subargs[0] in {"-h", "--help", "help"}:
         print(
-            "Commands: overview | clusters [limit] | graph <target> [depth] [compact|mermaid|json] [max_nodes] | "
+            "Commands: overview | surface [domain] [filter] [limit] | clusters [limit] | graph <target> [depth] [compact|mermaid|json] [max_nodes] | "
             "path <from> <to> [max_hops] | impact <target> [depth] [both|upstream|downstream] | "
             "uimap [filter] [limit] | diff <old-workspace> [--md] | "
             "remote [filter] | callers <remote> [depth] | trace <script> [depth] | symbol <name> | "
@@ -30,11 +30,16 @@ def run_cli_query(workspace: str | Path, subargs: list[str]) -> int:
             "slice <script> [start] [end] [--compact]"
         )
         return 0
-    index = GameRefIndex(workspace)
+    index = GameRefIndex(workspace, fast=True)
     cmd = subargs[0].lower()
     rest = subargs[1:]
     if cmd in {"overview", "brain", "game-brain"}:
         out = index.get_game_brain()
+    elif cmd in {"surface", "action", "actions", "controls"}:
+        dom = rest[0] if rest else ""
+        flt = rest[1] if len(rest) > 1 else ""
+        lim = int(rest[2]) if len(rest) > 2 else 30
+        out = index.get_interaction_surface(dom, flt, lim)
     elif cmd in {"cluster", "clusters", "features"}:
         out = index.get_feature_clusters(int(rest[0]) if rest else 16)
     elif cmd in {"graph", "subgraph", "mermaid"}:

@@ -23,32 +23,64 @@ local MAX_EVENTS = 2500
 local MAX_TABLE_KEYS = 20
 local MAX_DEPTH = 3
 
+local spyOpts = if type(getgenv) == "function" and type(getgenv().POTASSIUM_SPY_OPTIONS) == "table"
+	then getgenv().POTASSIUM_SPY_OPTIONS
+	else {}
+
 local state = {
 	recording = true,
 	events = {},
-	outputFile = ("remote_spy_log_%d.jsonl"):format(game.PlaceId),
+	outputFile = if type(spyOpts.OutputFile) == "string" and spyOpts.OutputFile ~= ""
+		then spyOpts.OutputFile
+		else ("remote_spy_log_%d.jsonl"):format(game.PlaceId),
 	hookInstalled = false,
 	connections = {},
 	originalNamecall = nil,
 }
 
+local function validUtf8(value)
+	local ok, length = pcall(utf8.len, value)
+	return ok and length ~= nil
+end
+
+local function safeJsonString(value, maxBytes)
+	local text = tostring(value or "")
+	if maxBytes and #text > maxBytes then
+		local cut = math.max(1, maxBytes - 3)
+		while cut > 0 and not validUtf8(text:sub(1, cut)) do
+			cut -= 1
+		end
+		text = text:sub(1, cut) .. "..."
+	end
+	if not validUtf8(text) then
+		text = text:gsub("[^\32-\126\r\n\t]", "?")
+	end
+	return text
+end
+
+local function safeJsonNumber(value)
+	if value ~= value or value == math.huge or value == -math.huge then
+		return tostring(value)
+	end
+	return value
+end
+
 local function fullPath(inst)
 	local ok, path = pcall(function()
 		return inst:GetFullName():gsub("%.", "/")
 	end)
-	return if ok and type(path) == "string" then path else tostring(inst)
+	return safeJsonString(if ok and type(path) == "string" then path else tostring(inst))
 end
 
 local function serializeValue(value, depth)
 	depth = depth or 0
 	local kind = typeof(value)
-	if kind == "nil" or kind == "boolean" or kind == "number" then
+	if kind == "nil" or kind == "boolean" then
 		return value
+	elseif kind == "number" then
+		return safeJsonNumber(value)
 	elseif kind == "string" then
-		if #value <= 120 then
-			return value
-		end
-		return value:sub(1, 117) .. "..."
+		return safeJsonString(value, 120)
 	elseif kind == "Instance" then
 		return ("Instance<%s:%s>"):format(value.ClassName, fullPath(value))
 	elseif kind == "Vector3" then
@@ -67,7 +99,7 @@ local function serializeValue(value, depth)
 	elseif kind == "UDim2" then
 		return ("UDim2(%.2f,%d,%.2f,%d)"):format(value.X.Scale, value.X.Offset, value.Y.Scale, value.Y.Offset)
 	elseif kind == "EnumItem" then
-		return tostring(value)
+		return safeJsonString(tostring(value), 64)
 	elseif kind == "table" then
 		if depth >= MAX_DEPTH then
 			return "{...}"
@@ -80,28 +112,40 @@ local function serializeValue(value, depth)
 				out["__truncated"] = true
 				break
 			end
-			out[tostring(k)] = serializeValue(v, depth + 1)
+			out[safeJsonString(k, 48)] = serializeValue(v, depth + 1)
 		end
 		return out
 	end
 	return ("<%s>"):format(kind)
 end
 
+local function describeType(value)
+	local kind = typeof(value)
+	if kind == "Instance" then
+		return "Instance<" .. tostring(value.ClassName) .. ">"
+	end
+	return kind
+end
+
 local function recordEvent(remote, method, direction, args, caller)
 	if not state.recording or #state.events >= MAX_EVENTS then
 		return
 	end
+	local count = math.min(if type(args.n) == "number" then args.n else #args, 8)
 	local serialized = {}
-	for i = 1, math.min(#args, 8) do
+	local argTypes = {}
+	for i = 1, count do
 		serialized[i] = serializeValue(args[i], 0)
+		argTypes[i] = describeType(args[i])
 	end
 	local entry = {
 		path = fullPath(remote),
-		name = remote.Name,
+		name = safeJsonString(remote.Name, 80),
 		className = remote.ClassName,
 		api = method,
 		direction = direction,
 		args = serialized,
+		argTypes = argTypes,
 		caller = if caller then fullPath(caller) else "",
 		timestamp = os.time(),
 	}
@@ -248,10 +292,12 @@ pcall(function()
 	table.insert(state.connections, rs.DescendantAdded:Connect(watchInbound))
 end)
 
--- Minimal floating status HUD
-local uiRoot = (type(api.gethui) == "function" and pcall(api.gethui) and api.gethui())
-	or (Players.LocalPlayer and Players.LocalPlayer:FindFirstChildOfClass("PlayerGui"))
-	or CoreGui
+-- Minimal floating status HUD (can be hidden via getgenv().POTASSIUM_SPY_OPTIONS = { ShowUi = false })
+local uiRoot = if spyOpts.ShowUi == false
+	then nil
+	else (type(api.gethui) == "function" and pcall(api.gethui) and api.gethui())
+		or (Players.LocalPlayer and Players.LocalPlayer:FindFirstChildOfClass("PlayerGui"))
+		or CoreGui
 
 if uiRoot then
 	local gui = Instance.new("ScreenGui")

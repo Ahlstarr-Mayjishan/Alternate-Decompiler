@@ -11,7 +11,32 @@ from collections import defaultdict
 import re
 from .model import is_roblox_core_segments
 
-_ANON_LOCAL_RE = re.compile(r"\blocal\s+(?:v_u_\d+|p_u_\d+|var_?\d+|v\d+|u\d+)\b")
+_ANON_LOCAL_RE = re.compile(r"\blocal\s+(?:v_u_\d+|p_u_\d+|var_?\d+|arg_?\d+|upval_?\d+|L_\d+_|l_\d+|v\d+|u\d+|p\d+)\b")
+_LOCAL_IDENT_RE = re.compile(r"\blocal\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+_PHYSICS_PROP_WRITE_RE = re.compile(
+    r"([A-Za-z_][A-Za-z0-9_.]*)\.(WalkSpeed|JumpPower|JumpHeight|HipHeight|AutoRotate|PlatformStand|FieldOfView|CameraType|CameraSubject|AssemblyLinearVelocity|AssemblyAngularVelocity)\s*(?:\+|-|\*|/)?="
+)
+_PHYSICS_CFRAME_WRITE_RE = re.compile(
+    r"([A-Za-z_][A-Za-z0-9_.]*(?:Camera|CurrentCamera|HumanoidRootPart|PrimaryPart|RootPart|Torso))\.(CFrame)\s*="
+)
+_PHYSICS_PROP_READ_RE = re.compile(
+    r"([A-Za-z_][A-Za-z0-9_.]*)\.(WalkSpeed|JumpPower|JumpHeight|HipHeight|AutoRotate|PlatformStand|FieldOfView|CameraType|AssemblyLinearVelocity)\b(?!\s*(?:\+|-|\*|/)?=)"
+)
+
+
+def _is_hex_hash_ident(name: str) -> bool:
+    body = name[1:] if name.startswith("_") else name
+    if len(body) >= 18 and body[1] == "_":
+        body = body[2:]
+    if len(body) < 16 or not all(ch in "0123456789abcdefABCDEF" for ch in body):
+        return False
+    digits = sum(1 for ch in body if ch.isdigit())
+    letters = len(body) - digits
+    return digits >= 3 and letters >= 3
+
+
+def _is_anon_or_hashed_ident(name: str) -> bool:
+    return bool(_ANON_LOCAL_RE.match(f"local {name}")) or _is_hex_hash_ident(name)
 
 _ATTR_CALL_RE = re.compile(
     r"([A-Za-z_][A-Za-z0-9_.]*)\s*:\s*(SetAttribute|GetAttribute|GetAttributeChangedSignal)\s*\(\s*[\"']([^\"'\r\n]{1,64})[\"'](?:\s*,\s*([^)\r\n]{1,48}))?"
@@ -182,13 +207,19 @@ def extract_script_semantics(node) -> dict:
     lines = text.splitlines()
     line_count = len(lines)
     provenance = detect_provenance(text, node.missing)
-    anon_locals = len(_ANON_LOCAL_RE.findall(text)) if text else 0
+    anon_locals = 0
+    if text:
+        for lm in _LOCAL_IDENT_RE.finditer(text):
+            if _is_anon_or_hashed_ident(lm.group(1)):
+                anon_locals += 1
     readability = compute_readability(provenance, line_count, anon_locals)
     is_stub = node.missing or provenance == "missing-source" or (line_count <= 3 and "return {}" in text)
 
     attr_ops = []
     tag_ops = []
     asset_refs = []
+    physics_ops = []
+    _PHYS_KEYWORDS = ("WalkSpeed", "JumpPower", "JumpHeight", "HipHeight", "AutoRotate", "PlatformStand", "FieldOfView", "CameraType", "CameraSubject", "AssemblyLinearVelocity", "AssemblyAngularVelocity", "CFrame")
     if not node.missing and text:
         for lineno, line in enumerate(lines, 1):
             if "Attribute" in line:
@@ -216,6 +247,15 @@ def extract_script_semantics(node) -> dict:
                     aid = m.group(2) or m.group(3)
                     if aid:
                         asset_refs.append({"assetId": aid, "line": lineno, "context": ctx})
+            if len(physics_ops) < 80 and any(k in line for k in _PHYS_KEYWORDS):
+                for m in _PHYSICS_PROP_WRITE_RE.finditer(line):
+                    physics_ops.append({"prop": m.group(2), "target": m.group(1).split(".")[-1], "role": "write", "line": lineno})
+                for m in _PHYSICS_CFRAME_WRITE_RE.finditer(line):
+                    owner_leaf = m.group(1).split(".")[-1]
+                    prop_label = "Camera.CFrame" if "Camera" in owner_leaf else "RootPart.CFrame"
+                    physics_ops.append({"prop": prop_label, "target": owner_leaf, "role": "write", "line": lineno})
+                for m in _PHYSICS_PROP_READ_RE.finditer(line):
+                    physics_ops.append({"prop": m.group(2), "target": m.group(1).split(".")[-1], "role": "read", "line": lineno})
 
     # OOP Class extraction
     classes = []
@@ -253,10 +293,12 @@ def extract_script_semantics(node) -> dict:
                         class_vars[owner]["methods"].append(entry)
             _extract_setmetatable_fields(text, class_vars)
             for cvar, info in sorted(class_vars.items(), key=lambda kv: kv[1]["line"]):
-                display = info["typeName"] or (node.name if _ANON_LOCAL_RE.match(f"local {cvar}") else cvar)
+                is_anon = _is_anon_or_hashed_ident(cvar)
+                display = info["typeName"] or (node.name if is_anon else cvar)
                 classes.append({
                     "name": display,
                     "varName": cvar,
+                    "isHashedVar": is_anon,
                     "typeName": info["typeName"],
                     "line": info["line"],
                     "inherits": info["inherits"],
@@ -276,6 +318,7 @@ def extract_script_semantics(node) -> dict:
         "attrOps": attr_ops,
         "tagOps": tag_ops,
         "assetRefs": asset_refs,
+        "physicsOps": physics_ops,
         "classes": classes,
     }
 
@@ -288,6 +331,7 @@ def aggregate_semantics(export, scripts_map, hubs, clone_to_canonical, is_librar
     sem_cache = {}
     attr_bus = defaultdict(lambda: {"writers": [], "readers": [], "listeners": [], "owners": defaultdict(int), "valueTypes": defaultdict(int)})
     tag_bus = defaultdict(lambda: {"writers": [], "readers": [], "listeners": []})
+    physics_bus = defaultdict(lambda: {"writes": [], "reads": []})
     all_classes = []
     asset_xrefs = defaultdict(list)
 
@@ -407,9 +451,28 @@ def aggregate_semantics(export, scripts_map, hubs, clone_to_canonical, is_librar
         req_by = scripts_map.get(node.id, {}).get("requiredBy", [])
         instantiators = [export.nodes[rid].logical for rid in req_by if rid not in clone_set][:12]
         is_core = is_roblox_core_segments(node.segments)
+        seen_phys = set()
+        for pop in sem.get("physicsOps", []):
+            psig = (pop["prop"], pop["role"], pop["line"])
+            if psig in seen_phys:
+                continue
+            seen_phys.add(psig)
+            bucket = physics_bus[pop["prop"]]["writes" if pop["role"] == "write" else "reads"]
+            bucket.append({
+                "script": node.id,
+                "logicalPath": node.logical,
+                "readableFile": node.readable,
+                "line": pop["line"],
+                "target": pop["target"],
+                "context": ctx,
+                "isRobloxCore": is_core,
+                "isLibrary": is_lib,
+            })
         for cls in sem["classes"]:
+            display_name = cls["typeName"] or (node.name if cls.get("isHashedVar") else cls["name"])
             all_classes.append({
                 **cls,
+                "name": display_name,
                 "script": node.id,
                 "logicalPath": node.logical,
                 "readableFile": node.readable,
@@ -484,9 +547,27 @@ def aggregate_semantics(export, scripts_map, hubs, clone_to_canonical, is_librar
         "lowReadabilityCritical": low_readability[:40],
         "perScript": per_script_health,
     }
+    physics_mutators = []
+    for prop, roles in sorted(physics_bus.items()):
+        for r in ("writes", "reads"):
+            roles[r].sort(key=lambda x: (x["isRobloxCore"] or x["isLibrary"], x["logicalPath"], x["line"]))
+        gameplay_writes = [x for x in roles["writes"] if not x["isRobloxCore"] and not x["isLibrary"]]
+        if not roles["writes"] and not roles["reads"]:
+            continue
+        physics_mutators.append({
+            "property": prop,
+            "writeCount": len(roles["writes"]),
+            "gameplayWriteCount": len(gameplay_writes),
+            "readCount": len(roles["reads"]),
+            "writes": roles["writes"][:24],
+            "reads": roles["reads"][:16],
+        })
+    physics_mutators.sort(key=lambda x: (-x["gameplayWriteCount"], -x["writeCount"], x["property"]))
+
     return {
         "stateBus": state_bus,
         "classes": all_classes,
         "assetXrefs": top_assets,
         "decompileHealth": decompile_health,
+        "physicsMutators": physics_mutators,
     }

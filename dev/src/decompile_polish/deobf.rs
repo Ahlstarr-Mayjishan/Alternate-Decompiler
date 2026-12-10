@@ -8,7 +8,7 @@
 //!   and constant `bit32.bxor(a, b)` calls without modifying runtime semantics.
 
 use super::cleanup::floor_char_boundary;
-use super::lexer::{Token, TokenKind};
+use super::lexer::{Token, TokenKind, unquote_simple_string};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
@@ -220,6 +220,95 @@ pub fn annotate_obfuscated_literals(src: &str, tokens: &[Token]) -> (String, usi
             }
             i += 8;
             continue;
+        }
+        // Static `table.concat({"a", "b", "c"})` folding annotation
+        if i + 6 < sig.len()
+            && tokens[sig[i]].slice(src) == "table"
+            && tokens[sig[i + 1]].slice(src) == "."
+            && tokens[sig[i + 2]].slice(src) == "concat"
+            && tokens[sig[i + 3]].slice(src) == "("
+            && tokens[sig[i + 4]].slice(src) == "{"
+        {
+            let mut p = i + 5;
+            let mut parts: Vec<String> = Vec::new();
+            let mut ok = true;
+            while p < sig.len() && tokens[sig[p]].slice(src) != "}" {
+                if tokens[sig[p]].kind == TokenKind::String
+                    && let Some(part) = unquote_simple_string(tokens[sig[p]].slice(src))
+                {
+                    parts.push(part);
+                    p += 1;
+                    if p < sig.len() && matches!(tokens[sig[p]].slice(src), "," | ";") {
+                        p += 1;
+                    }
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok
+                && parts.len() >= 2
+                && p + 1 < sig.len()
+                && tokens[sig[p]].slice(src) == "}"
+                && tokens[sig[p + 1]].slice(src) == ")"
+            {
+                let joined = parts.concat();
+                if joined.len() >= 3
+                    && joined.len() <= 96
+                    && joined.bytes().all(|b| (32..=126).contains(&b))
+                {
+                    let end_pos = tokens[sig[p + 1]].end;
+                    let trailing = &src[end_pos..floor_char_boundary(src, end_pos + 12)];
+                    if !trailing.trim_start().starts_with("--[[") {
+                        let safe = joined.replace("]]", "] ]").replace('"', "\\\"");
+                        insertions.push((end_pos, format!(" --[[ \"{safe}\" ]]")));
+                    }
+                }
+                i = p + 2;
+                continue;
+            }
+        }
+        // Multi-piece string literal concatenation `"Re" .. "mo" .. "tes"` (3+ pieces or obfuscated split)
+        if tok.kind == TokenKind::String
+            && i + 2 < sig.len()
+            && tokens[sig[i + 1]].slice(src) == ".."
+            && tokens[sig[i + 2]].kind == TokenKind::String
+        {
+            let mut p = i;
+            let mut parts: Vec<String> = Vec::new();
+            let mut last_idx = i;
+            while p < sig.len() && tokens[sig[p]].kind == TokenKind::String {
+                if let Some(part) = unquote_simple_string(tokens[sig[p]].slice(src)) {
+                    parts.push(part);
+                    last_idx = p;
+                } else {
+                    break;
+                }
+                if p + 2 < sig.len()
+                    && tokens[sig[p + 1]].slice(src) == ".."
+                    && tokens[sig[p + 2]].kind == TokenKind::String
+                {
+                    p += 2;
+                } else {
+                    break;
+                }
+            }
+            if parts.len() >= 3 {
+                let joined = parts.concat();
+                if joined.len() >= 3
+                    && joined.len() <= 96
+                    && joined.bytes().all(|b| (32..=126).contains(&b))
+                {
+                    let end_pos = tokens[sig[last_idx]].end;
+                    let trailing = &src[end_pos..floor_char_boundary(src, end_pos + 12)];
+                    if !trailing.trim_start().starts_with("--[[") {
+                        let safe = joined.replace("]]", "] ]").replace('"', "\\\"");
+                        insertions.push((end_pos, format!(" --[[ \"{safe}\" ]]")));
+                    }
+                }
+                i = last_idx + 1;
+                continue;
+            }
         }
         i += 1;
     }

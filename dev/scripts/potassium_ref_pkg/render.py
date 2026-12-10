@@ -9,8 +9,10 @@ from urllib.parse import quote
 from .analyzer import _clean_inline
 from .data_schemas import render_data_schemas_markdown, render_ui_tree_markdown, render_world_tree_markdown
 from .diagrams import build_graphs_markdown
+from .fast_index import write_query_sqlite
 from .graph import _is_library_node, _subsystem_name
 from .model import FORMAT, HEADER_LINES, PAGE_BYTES, VERSION, RefError, digest, json_bytes, md, normalize_logical_path, safe_name, shorten, shorten_path, utf16_len
+from .surface import render_interaction_surface_md
 from .ui_map import render_ui_map_markdown
 
 
@@ -301,9 +303,21 @@ def render(directory, export, graph, hashes):
             shown = ", ".join(_clean_inline(c, 26) for c in pitem["commands"][:4])
             more = f" +{len(pitem['commands']) - 4}" if len(pitem["commands"]) > 4 else ""
             cmd_note = f"; cmds: `{md(shown)}{more}`"
+        spy_note = ""
+        lspy = pitem.get("liveSpy")
+        if lspy and lspy.get("count"):
+            t_str = ", ".join(lspy.get("observedArgTypes") or [])
+            s_str = _clean_inline(lspy.get("sampleArgs") or "", 48)
+            parts = []
+            if t_str:
+                parts.append(f"({md(t_str)})")
+            if s_str:
+                parts.append(md(s_str))
+            detail = ": " + " | ".join(parts) if parts else ""
+            spy_note = f" `[LIVE-VERIFIED x{lspy['count']}{detail}]`"
         proto_preview.append(
             f"- **{md(shorten_path(pitem['logicalPath'], 85))}** ({md(pitem['className'])}, "
-            f"{len(pitem['sends'])}S/{len(pitem['listeners'])}L){dir_note}{cmd_note}"
+            f"{len(pitem['sends'])}S/{len(pitem['listeners'])}L){dir_note}{cmd_note}{spy_note}"
         )
     if not proto_preview:
         proto_preview.append("- No statically linked remote protocol contracts detected in this export.")
@@ -547,11 +561,11 @@ def render(directory, export, graph, hashes):
         "\n## Start Here (Recommended Agent Reading Order)\n\n"
         "1. [GAME-BRAIN.md](GAME-BRAIN.md) — Core hub modules, subsystem map, top remotes, and data tables (this file).\n"
         "2. [GRAPHS.md](GRAPHS.md) — Verified Mermaid architecture graphs (Subsystems, Remote Network Topology, State Bus Dataflow).\n"
-        "3. [FLOWS.md](FLOWS.md) — End-to-end Input/UI/Loop -> Remote chains, cross-module call graph hotspots, and combat/physics signals.\n"
-        "4. [PROTOCOL.md](PROTOCOL.md) — Client/server remote contracts, literal command strings, payload shapes, and handler signatures.\n"
-        "5. [STATE-BUS.md](STATE-BUS.md) · [CLASSES.md](CLASSES.md) · [UI-MAP.md](UI-MAP.md) · [DATA-SCHEMAS.md](DATA-SCHEMAS.md) — Attribute/Tag XREFs (with Owner+Type), OOP classes, ScreenGui->Remote map & data table schemas.\n"
+        "3. [INTERACTION-SURFACE.md](INTERACTION-SURFACE.md) — Actionable C->S remote calls (by domain + pitfalls), Keybinds -> Remotes, Frame loops & Character/Camera physics mutators.\n"
+        "4. [FLOWS.md](FLOWS.md) · [PROTOCOL.md](PROTOCOL.md) — Input/UI/Loop -> Remote chains, client/server contracts, literal commands, live spy payloads & handler signatures.\n"
+        "5. [STATE-BUS.md](STATE-BUS.md) · [CLASSES.md](CLASSES.md) · [UI-MAP.md](UI-MAP.md) · [DATA-SCHEMAS.md](DATA-SCHEMAS.md) — Attribute/Tag XREFs (Owner+Type), de-hashed OOP classes, ScreenGui->Remote map & data table schemas.\n"
         "6. [WORLD-TREE.md](WORLD-TREE.md) · [UI-TREE.md](UI-TREE.md) · [MECHANICS.md](MECHANICS.md) — Live Workspace archetypes, PlayerGui tree, attributes, prompts, keybinds & RunService loops.\n"
-        "7. [AGENT-QUICKSTART.md](AGENT-QUICKSTART.md) — 20-tool MCP server (`--mcp`), ready-to-copy `mcp-snippet.json`, & sub-second CLI (`--query`, `--polish`, `--inspect-bytecode`, `--diff`).\n"
+        "7. [AGENT-QUICKSTART.md](AGENT-QUICKSTART.md) — 21-tool MCP server (`--mcp`), ready-to-copy `mcp-snippet.json`, & sub-150ms SQLite CLI (`--query`, `--polish`, `--inspect-bytecode`, `--diff`).\n"
         "8. [REMOTES.md](REMOTES.md) · [INDEX.md](INDEX.md) · [CHANGES.md](CHANGES.md) · [UNRESOLVED.md](UNRESOLVED.md).\n\n"
     )
     brain_lines = []
@@ -927,7 +941,7 @@ def render(directory, export, graph, hashes):
     write_file(directory, "mcp-snippet.json", json.dumps(mcp_cfg, ensure_ascii=False, indent=2) + "\n")
 
     quickstart = (
-        "# AI Agent Quickstart (20-Tool MCP, Verified Graphs, UI Map & Semantic Diff)\n\n"
+        "# AI Agent Quickstart (21-Tool MCP, Fast SQLite CLI, Action Surface & Verified Graphs)\n\n"
         "This workspace includes an indexed static knowledge graph (`graph.json`), verified Mermaid diagrams (`GRAPHS.md`), "
         "and auto-provisioned MCP configs for all major AI agents.\n\n"
         "## 1. Auto-Configured MCP Files (Zero Setup)\n\n"
@@ -943,7 +957,7 @@ def render(directory, export, graph, hashes):
         "```json\n"
         + json.dumps(mcp_cfg, ensure_ascii=False, indent=2)
         + "\n```\n\n"
-        "Exposed MCP tools (20): `get_game_brain`, `get_feature_clusters`, `render_subgraph`, `find_shortest_path`, "
+        "Exposed MCP tools (21): `get_game_brain`, `get_interaction_surface`, `get_feature_clusters`, `render_subgraph`, `find_shortest_path`, "
         "`analyze_impact`, `get_ui_map`, `get_update_diff`, `get_remote_protocol`, `find_remote_callers_deep`, "
         "`trace_dependencies`, `get_mechanics`, `get_execution_flows`, `get_state_bus`, `get_classes`, "
         "`get_script_dossier`, `get_decompile_health`, `find_symbol`, `inspect_data_table`, `search_scripts`, `read_script_lines`.\n\n"
@@ -991,9 +1005,12 @@ def render(directory, export, graph, hashes):
         bom = b"\xef\xbb\xbf"
         body = bom + prefix + node.raw[3:] if node.raw.startswith(bom) else prefix + node.raw
         write_file(directory, node.readable, body)
-    write_file(directory, "graph.json", json_bytes(graph))
+    write_file(directory, "INTERACTION-SURFACE.md", render_interaction_surface_md(graph.get("interactionSurface") or {}, max_bytes=PAGE_BYTES - 256))
+    graph_raw = json_bytes(graph)
+    write_file(directory, "graph.json", graph_raw)
+    write_query_sqlite(directory, graph, graph_raw)
     write_file(directory, "hashes.json", json_bytes(hashes))
-    for name in ("INDEX.md", "REMOTES.md", "CHANGES.md", "GAME-BRAIN.md", "GRAPHS.md", "UI-MAP.md", "DATA-SCHEMAS.md", "WORLD-TREE.md", "UI-TREE.md", "PROTOCOL.md", "MECHANICS.md", "FLOWS.md", "STATE-BUS.md", "CLASSES.md", "AGENT-QUICKSTART.md"):
+    for name in ("INDEX.md", "REMOTES.md", "CHANGES.md", "GAME-BRAIN.md", "INTERACTION-SURFACE.md", "GRAPHS.md", "UI-MAP.md", "DATA-SCHEMAS.md", "WORLD-TREE.md", "UI-TREE.md", "PROTOCOL.md", "MECHANICS.md", "FLOWS.md", "STATE-BUS.md", "CLASSES.md", "AGENT-QUICKSTART.md"):
         if (directory / name).stat().st_size > PAGE_BYTES:
             raise RefError(f"Summary {name} exceeds the 10000-byte document budget")
     actual = sum(1 for path in (directory / "readable").rglob("*.luau") if path.is_file()) if export.scripts else 0

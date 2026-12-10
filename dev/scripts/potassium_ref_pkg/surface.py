@@ -1,0 +1,345 @@
+"""AI Action & Control Surface synthesizer (`_ref/INTERACTION-SURFACE.md`).
+
+Correlates static protocol, live spy/GC evidence, static pitfalls, input keybinds,
+frame/tick loops, and character/camera physics mutators into one actionable map.
+"""
+from __future__ import annotations
+from collections import defaultdict
+from .model import is_roblox_core_segments
+
+_DOMAIN_RULES = (
+    ("Combat", ("shoot", "fire", "attack", "hit", "damage", "dmg", "weapon", "gun", "sword", "melee", "skill", "combat", "reload", "bullet", "slash", "punch", "cast", "ability", "strike", "parry", "block")),
+    ("Loot & Interact", ("loot", "pickup", "pick", "grab", "collect", "interact", "prompt", "open", "chest", "drop", "harvest", "mine", "chop", "fish", "useitem", "consume")),
+    ("Shop & Economy", ("shop", "store", "buy", "sell", "purchase", "trade", "craft", "upgrade", "redeem", "code", "coin", "cash", "money", "spin", "roll", "gacha", "unlock", "rebirth")),
+    ("Quest & NPC", ("quest", "npc", "dialog", "dialogue", "talk", "mission", "bounty", "accept", "complete", "claim", "reward")),
+    ("Movement & Teleport", ("dash", "dodge", "sprint", "jump", "fly", "teleport", "tp", "warp", "spawn", "respawn", "sit", "climb", "mount", "vehicle", "boat", "ship", "move")),
+    ("Inventory & Equip", ("equip", "unequip", "inv", "inventory", "hotbar", "slot", "loadout", "item", "tool", "skin", "emote", "pet", "fruit", "gear", "armor")),
+    ("UI & Social", ("chat", "party", "clan", "guild", "crew", "friend", "setting", "option", "menu", "ui", "gui", "tab", "notify", "ping", "vote", "ready", "skip")),
+)
+
+
+def _classify_domain(name: str, logical_path: str) -> str:
+    hay = f"{name} {logical_path}".lower()
+    for domain, keywords in _DOMAIN_RULES:
+        if any(k in hay for k in keywords):
+            return domain
+    return "General"
+
+
+def _luau_path_expr(logical_path: str) -> str:
+    parts = [p for p in logical_path.split("/") if p]
+    if not parts:
+        return logical_path
+    out = parts[0]
+    for seg in parts[1:]:
+        if seg.isidentifier():
+            out += f".{seg}"
+        else:
+            escaped = seg.replace("\\", "\\\\").replace('"', '\\"')
+            out += f'["{escaped}"]'
+    return out
+
+
+def _infer_arg_tuple_from_sends(sends: list[dict]) -> list[str]:
+    cs = [s for s in sends if s.get("direction") == "client->server" and s.get("argShapes")]
+    if not cs:
+        return []
+    max_len = min(8, max(len(s["argShapes"]) for s in cs))
+    out = []
+    for pos in range(max_len):
+        present = [s["argShapes"][pos] for s in cs if len(s["argShapes"]) > pos]
+        if not present:
+            continue
+        counts: dict[str, int] = defaultdict(int)
+        for val in present:
+            counts[val] += 1
+        top = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+        optional = len(present) < len(cs)
+        out.append(f"{top}?" if optional else top)
+    return out
+
+
+def build_interaction_surface(
+    export,
+    protocol: list[dict],
+    mechanics: dict,
+    state_bus: dict,
+    pitfalls: list[dict],
+    physics_mutators: list[dict],
+    scripts_map: dict,
+    clone_set: set[str],
+) -> dict:
+    """Synthesize the cross-referenced AI Action & Control Surface."""
+    pitfalls_by_script: dict[str, set[str]] = defaultdict(set)
+    for pf in pitfalls or []:
+        sid = pf.get("id")
+        if not sid:
+            continue
+        if pf.get("inPlaceMutations"):
+            pitfalls_by_script[sid].add("mutates-param")
+        if pf.get("frozenTables"):
+            pitfalls_by_script[sid].add("table.freeze")
+        for at in pf.get("antiTamper", []):
+            kind = at.get("kind")
+            if kind:
+                pitfalls_by_script[sid].add(kind)
+
+    remotes_by_script: dict[str, list[str]] = defaultdict(list)
+    attrs_written_by_script: dict[str, list[str]] = defaultdict(list)
+    physics_by_script: dict[str, list[str]] = defaultdict(list)
+
+    for attr in (state_bus or {}).get("attributes", []):
+        owner = attr.get("owner") or "Instance"
+        label = f"{owner}.{attr['key']}"
+        for w in attr.get("writers", []):
+            sid = w.get("script")
+            if sid and label not in attrs_written_by_script[sid]:
+                attrs_written_by_script[sid].append(label)
+
+    for pm in physics_mutators or []:
+        prop = pm["property"]
+        for w in pm.get("writes", []):
+            sid = w.get("script")
+            if sid and prop not in physics_by_script[sid]:
+                physics_by_script[sid].append(prop)
+
+    entrypoints = []
+    by_domain: dict[str, list[dict]] = defaultdict(list)
+    for item in protocol or []:
+        cls = item.get("className", "")
+        if cls not in {"RemoteEvent", "UnreliableRemoteEvent", "RemoteFunction"}:
+            continue
+        sends = item.get("sends") or []
+        listeners = item.get("listeners") or []
+        cs_sends = [s for s in sends if s.get("direction") == "client->server"]
+        live_spy = item.get("liveSpy") or {}
+        if not cs_sends and not live_spy.get("clientToServerCount"):
+            continue
+        rname = item["logicalPath"].split("/")[-1]
+        callers = []
+        caller_pitfalls = set()
+        seen_callers = set()
+        for c in cs_sends:
+            sid = c.get("script")
+            if not sid or sid in clone_set:
+                continue
+            if sid not in seen_callers:
+                seen_callers.add(sid)
+                node = export.nodes.get(sid)
+                if node:
+                    callers.append({
+                        "script": sid,
+                        "logicalPath": node.logical,
+                        "readableFile": node.readable,
+                        "line": c.get("line", 0),
+                    })
+                    if rname not in remotes_by_script[sid]:
+                        remotes_by_script[sid].append(rname)
+            for pk in pitfalls_by_script.get(sid, ()):
+                caller_pitfalls.add(pk)
+
+        method = "InvokeServer" if cls == "RemoteFunction" else "FireServer"
+        inferred_args = _infer_arg_tuple_from_sends(cs_sends)
+        spy_types = live_spy.get("observedArgTypes") or []
+        arg_sig = ", ".join(spy_types) if spy_types else (", ".join(inferred_args) if inferred_args else "...")
+        call_expr = f"{_luau_path_expr(item['logicalPath'])}:{method}({arg_sig})"
+        domain = _classify_domain(rname, item["logicalPath"])
+        entry = {
+            "id": item["id"],
+            "name": rname,
+            "className": cls,
+            "logicalPath": item["logicalPath"],
+            "domain": domain,
+            "callExpr": call_expr,
+            "clientToServer": len(cs_sends),
+            "serverToClient": len(listeners),
+            "commands": (item.get("commands") or [])[:6],
+            "inferredArgTuple": inferred_args,
+            "liveVerified": bool(live_spy.get("count") or item.get("observedSamples")),
+            "liveSpy": live_spy if live_spy else None,
+            "pitfalls": sorted(caller_pitfalls),
+            "callers": callers[:6],
+        }
+        entrypoints.append(entry)
+        by_domain[domain].append(entry)
+
+    entrypoints.sort(key=lambda e: (not e["liveVerified"], -e["clientToServer"], -len(e["callers"]), e["logicalPath"]))
+    for dom in by_domain:
+        by_domain[dom].sort(key=lambda e: (not e["liveVerified"], -e["clientToServer"], -len(e["callers"]), e["name"]))
+
+    # Keybinds -> Handler -> Downstream Remotes & State Bus
+    keybind_surface = []
+    for key_name, hits in sorted((mechanics or {}).get("keybinds", {}).items()):
+        handlers = []
+        seen_s = set()
+        for h in hits:
+            sid = h.get("script")
+            if not sid or sid in clone_set or sid in seen_s:
+                continue
+            node = export.nodes.get(sid)
+            if not node or is_roblox_core_segments(node.segments):
+                continue
+            seen_s.add(sid)
+            handlers.append({
+                "script": sid,
+                "logicalPath": node.logical,
+                "readableFile": node.readable,
+                "line": h.get("line", 0),
+                "remotes": remotes_by_script.get(sid, [])[:5],
+                "writesAttrs": attrs_written_by_script.get(sid, [])[:5],
+                "physicsWrites": physics_by_script.get(sid, [])[:4],
+            })
+        if handlers:
+            keybind_surface.append({"key": key_name, "handlers": handlers[:8]})
+    keybind_surface.sort(key=lambda x: (-len(x["handlers"]), x["key"]))
+
+    # Frame / Tick Loops -> Downstream Remotes / State / Physics
+    loop_surface = []
+    seen_loop = set()
+    for lp in (mechanics or {}).get("loops", []):
+        sid = lp.get("script")
+        if not sid or sid in clone_set:
+            continue
+        node = export.nodes.get(sid)
+        if not node or is_roblox_core_segments(node.segments):
+            continue
+        kind = lp.get("api") or lp.get("kind") or "loop"
+        sig = (sid, kind, lp.get("line"))
+        if sig in seen_loop:
+            continue
+        seen_loop.add(sig)
+        loop_surface.append({
+            "kind": kind,
+            "script": sid,
+            "logicalPath": node.logical,
+            "readableFile": node.readable,
+            "line": lp.get("line", 0),
+            "remotes": remotes_by_script.get(sid, [])[:5],
+            "writesAttrs": attrs_written_by_script.get(sid, [])[:5],
+            "physicsWrites": physics_by_script.get(sid, [])[:5],
+            "pitfalls": sorted(pitfalls_by_script.get(sid, ())),
+        })
+    loop_surface.sort(key=lambda x: (-(len(x["physicsWrites"]) + len(x["remotes"]) + len(x["writesAttrs"])), x["kind"], x["logicalPath"], x["line"]))
+
+    return {
+        "entrypointCount": len(entrypoints),
+        "domains": {dom: len(items) for dom, items in sorted(by_domain.items())},
+        "entrypoints": entrypoints[:120],
+        "keybinds": keybind_surface[:40],
+        "loops": loop_surface[:50],
+        "physicsMutators": (physics_mutators or [])[:20],
+    }
+
+
+def render_interaction_surface_md(surface: dict, max_bytes: int = 9600) -> str:
+    """Render budget-safe `_ref/INTERACTION-SURFACE.md` (strictly <= PAGE_BYTES)."""
+    eps = surface.get("entrypoints", [])
+    kbs = surface.get("keybinds", [])
+    loops = surface.get("loops", [])
+    phys = surface.get("physicsMutators", [])
+
+    header = (
+        "# AI Action & Control Surface\n\n"
+        f"**{surface.get('entrypointCount', 0)}** C->S actionable remotes · **{len(kbs)}** gameplay keybinds · "
+        f"**{len(loops)}** frame/tick loops · **{len(phys)}** character/camera physics properties.\n\n"
+        "[Game Brain](GAME-BRAIN.md) · [Protocol](PROTOCOL.md) · [State Bus](STATE-BUS.md) · "
+        "[World Tree](WORLD-TREE.md) · [UI Tree](UI-TREE.md).\n\n"
+    )
+
+    sections: list[tuple[str, list[str]]] = []
+
+    # 1. Actionable C->S Entrypoints by Domain
+    ep_lines: list[str] = []
+    if not eps:
+        ep_lines.append("- None detected.")
+    else:
+        grouped: dict[str, list[dict]] = defaultdict(list)
+        for e in eps:
+            grouped[e["domain"]].append(e)
+        domain_order = ["Combat", "Loot & Interact", "Shop & Economy", "Quest & NPC", "Movement & Teleport", "Inventory & Equip", "UI & Social", "General"]
+        for dom in domain_order:
+            items = grouped.get(dom)
+            if not items:
+                continue
+            ep_lines.append(f"### {dom} ({len(items)})")
+            for e in items[:6]:
+                badges = []
+                if e.get("liveVerified"):
+                    badges.append("`[LIVE]`")
+                for pf in e.get("pitfalls", [])[:2]:
+                    badges.append(f"`[{pf}]`")
+                badge_str = (" " + " ".join(badges)) if badges else ""
+                caller_str = ", ".join(f"`{c['logicalPath'].split('/')[-1]}:{c['line']}`" for c in e.get("callers", [])[:2]) or "`none`"
+                cmd_str = ""
+                if e.get("commands"):
+                    cmd_str = " · cmds: " + ", ".join(f"`{c[:20]}`" for c in e["commands"][:3])
+                ls = e.get("liveSpy")
+                spy_str = f" · spy: `{ls['sampleArgs'][:60]}`" if (ls and ls.get("sampleArgs")) else ""
+                ep_lines.append(f"- `{e['callExpr'][:90]}`{badge_str} — {caller_str}{cmd_str}{spy_str}")
+    sections.append(("## Actionable C->S Remote Entrypoints", ep_lines))
+
+    # 2. Physics Mutators
+    phys_lines: list[str] = []
+    if not phys:
+        phys_lines.append("- None detected.")
+    else:
+        for pm in phys[:10]:
+            gp_writes = [w for w in pm.get("writes", []) if not w.get("isRobloxCore") and not w.get("isLibrary")]
+            shown = gp_writes[:4] if gp_writes else pm.get("writes", [])[:3]
+            w_str = ", ".join(f"[{w['logicalPath'].split('/')[-1]}:{w['line']}]({w['readableFile']})" for w in shown) or "none"
+            core_note = f" (+{pm['writeCount'] - len(gp_writes)} core)" if len(gp_writes) < pm["writeCount"] else ""
+            phys_lines.append(f"- **`{pm['property']}`** ({pm['gameplayWriteCount']}W{core_note}, {pm['readCount']}R) — {w_str}")
+    sections.append(("## Character, Humanoid & Camera Physics Mutators", phys_lines))
+
+    # 3. Keybinds
+    kb_lines: list[str] = []
+    if not kbs:
+        kb_lines.append("- None detected.")
+    else:
+        for kb in kbs[:12]:
+            parts = []
+            for h in kb["handlers"][:2]:
+                extras = []
+                if h["remotes"]:
+                    extras.append("rem=" + "/".join(h["remotes"][:2]))
+                if h["writesAttrs"]:
+                    extras.append("attr=" + "/".join(h["writesAttrs"][:2]))
+                if h["physicsWrites"]:
+                    extras.append("phys=" + "/".join(h["physicsWrites"][:2]))
+                ext = f" ({'; '.join(extras)})" if extras else ""
+                parts.append(f"[{h['logicalPath'].split('/')[-1]}:{h['line']}]({h['readableFile']}){ext}")
+            kb_lines.append(f"- **`{kb['key']}`** -> " + ", ".join(parts))
+    sections.append(("## Input Keybinds -> Downstream Actions", kb_lines))
+
+    # 4. Frame / Tick Loops
+    lp_lines: list[str] = []
+    if not loops:
+        lp_lines.append("- None detected.")
+    else:
+        for lp in loops[:12]:
+            touches = []
+            if lp["physicsWrites"]:
+                touches.append("phys: " + ", ".join(f"`{p}`" for p in lp["physicsWrites"][:3]))
+            if lp["writesAttrs"]:
+                touches.append("attrs: " + ", ".join(f"`{a}`" for a in lp["writesAttrs"][:2]))
+            if lp["remotes"]:
+                touches.append("rem: " + ", ".join(f"`{r}`" for r in lp["remotes"][:2]))
+            touch_str = (" — " + " · ".join(touches)) if touches else ""
+            lp_lines.append(f"- `{lp['kind']}` [{lp['logicalPath'].split('/')[-1]}:{lp['line']}]({lp['readableFile']}){touch_str}")
+    sections.append(("## Client Frame / Tick Loops", lp_lines))
+
+    # Assemble within strict byte budget
+    out = header
+    for title, items in sections:
+        sec_head = f"{title}\n\n"
+        if len((out + sec_head).encode("utf-8")) > max_bytes - 64:
+            break
+        out += sec_head
+        for line in items:
+            candidate = line + "\n"
+            if len((out + candidate).encode("utf-8")) > max_bytes - 48:
+                out += "- *(truncated for budget; query via `get_interaction_surface`)*\n"
+                break
+            out += candidate
+        out += "\n"
+    return out

@@ -411,4 +411,30 @@ return s, h, k, dispatch
         let res2 = polish_luau_source(&res.source);
         assert!(!res2.changed);
     }
+
+    #[test]
+    fn dehashes_md5_identifiers_and_folds_table_concat_and_string_concat() {
+        let input = r#"local _6fd18d0bbba9a233f86971a6c37d16d5 = game:GetService("RunService")
+local F08cd6dc91a691dccdebaa138ead8ae84 = game.Players.LocalPlayer
+local p3 = F08cd6dc91a691dccdebaa138ead8ae84.Character
+local a = table.concat({"Re", "mo", "te"})
+local b = "Fi" .. "re" .. "Server"
+return _6fd18d0bbba9a233f86971a6c37d16d5, p3, a, b
+"#;
+        let res = polish_luau_source(input);
+        assert_eq!(
+            res.renames.get("_6fd18d0bbba9a233f86971a6c37d16d5"),
+            Some(&"RunService".to_owned())
+        );
+        assert_eq!(
+            res.renames.get("F08cd6dc91a691dccdebaa138ead8ae84"),
+            Some(&"localPlayer".to_owned())
+        );
+        assert_eq!(res.renames.get("p3"), Some(&"character".to_owned()));
+        assert!(res.source.contains("--[[ \"Remote\" ]]"));
+        assert!(res.source.contains("--[[ \"FireServer\" ]]"));
+        // Idempotent on second pass
+        let res2 = polish_luau_source(&res.source);
+        assert!(!res2.changed);
+    }
 }

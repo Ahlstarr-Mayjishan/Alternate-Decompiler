@@ -66,7 +66,7 @@ fn main() {
              potassium-rojo-tui --convert [--no-tovek] [--no-tovek-update] [--polish] [--annotate-types] <input> <empty-output-folder> [project-name]\n\
              potassium-rojo-tui --convert-native [--no-tovek] [--no-tovek-update] [--polish] [--annotate-types] <native-export-dir> <empty-output-folder> [project-name]\n\
              potassium-rojo-tui --reindex <converted-workspace> [--spy-log <log.jsonl>] [--previous <old-ws>] [--watch <file>]\n\
-             potassium-rojo-tui --query <converted-workspace> <overview|clusters|graph|path|impact|uimap|diff|remote|callers|trace|symbol|table|mechanic|flows|statebus|classes|dossier|health|search|slice> [args...] [--compact]\n\
+             potassium-rojo-tui --query <converted-workspace> <overview|surface|clusters|graph|path|impact|uimap|diff|remote|callers|trace|symbol|table|mechanic|flows|statebus|classes|dossier|health|search|slice> [args...] [--compact]\n\
              potassium-rojo-tui --mcp <converted-workspace>\n\
              potassium-rojo-tui --setup-mcp <converted-workspace>\n\
              potassium-rojo-tui --update-tovek [--check]"
