@@ -784,7 +784,7 @@ return {}
         proc = subprocess.run([sys.executable, str(query_script), "mcp", str(self.fixture.root)], input=stdin_jsonl, capture_output=True, text=True, check=True)
         responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
         self.assertEqual([r["id"] for r in responses], [1, 2, 3, 4, 5])
-        self.assertEqual(len(responses[1]["result"]["tools"]), 21)
+        self.assertEqual(len(responses[1]["result"]["tools"]), 23)
         self.assertIn("DoSwing", responses[2]["result"]["content"][0]["text"])
         self.assertIn("Game Brain", responses[4]["result"]["contents"][0]["text"])
 
@@ -1481,7 +1481,7 @@ return {}
         self.assertEqual(cls_res["count"], 1)
         # Still never needed to deserialize graph.json!
         self.assertFalse(fast_idx._full_loaded)
-        self.assertEqual(len(MCP_TOOLS), 21)
+        self.assertEqual(len(MCP_TOOLS), 23)
         if fast_idx._db:
             fast_idx._db.close()
 
@@ -1864,6 +1864,41 @@ return {}
         self.assertLessEqual(len(md.encode("utf-8")), ref.PAGE_BYTES)
         gb = (self.fixture.root / "_ref/GAME-BRAIN.md").read_text(encoding="utf-8")
         self.assertIn("Execution domains", gb)
+
+
+    def test_every_mcp_tool_runs_fast_and_new_tools_use_sqlite_only(self):
+        import time
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_query_pkg.index import GameRefIndex, QueryError
+        from potassium_ref_query_pkg import mcp as mcp_mod
+        self.fixture.add("ac_client", "Guard", "specials",
+            'hum:GetPropertyChangedSignal("WalkSpeed"):Connect(function() end)\nplayer:Kick("x")\n', "LocalScript")
+        self.fixture.add("codec_client", "ClientNet", "specials",
+            'local function Attack(p1)\n\tbuffer.writeu8(b, 0, 7)\n\tbuffer.writeu16(b, 1, p1.Combo)\n\tremote:FireServer(b)\nend\n', "LocalScript")
+        self.fixture.write()
+        self.fixture.graph()
+        idx = GameRefIndex(self.fixture.root, fast=True)
+        packets = idx.get_packet_protocol("attack", "C->S")
+        self.assertEqual(packets["returned"], 1)
+        self.assertEqual(packets["packets"][0]["id"], 7)
+        ac = idx.get_anti_cheat_map("kick", "client")
+        self.assertEqual(ac["returned"], 1)
+        self.assertTrue(ac["findings"][0]["script"].endswith("Guard"))
+        self.assertFalse(idx._full_loaded, "packet/anti-cheat tools must not load graph.json")
+        names = [t["name"] for t in mcp_mod.MCP_TOOLS]
+        self.assertEqual(len(names), len(set(names)))
+        for tool in mcp_mod.MCP_TOOLS:
+            args = {key: "Guard" for key in tool["inputSchema"].get("required", [])}
+            start = time.perf_counter()
+            try:
+                result = mcp_mod._dispatch_tool(idx, tool["name"], args)
+            except QueryError:
+                result = {}
+            self.assertLess(time.perf_counter() - start, 0.3, tool["name"])
+            json.dumps(result)
+            self.assertTrue(tool["description"] and tool["inputSchema"]["type"] == "object", tool["name"])
+        if idx._db:
+            idx._db.close()
 
 
 def benchmark(directory, count):

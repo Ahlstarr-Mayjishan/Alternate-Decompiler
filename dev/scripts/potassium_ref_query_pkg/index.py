@@ -1078,6 +1078,55 @@ class GameRefIndex:
             "physicsMutators": phys[:lim],
         }
 
+    def _logical(self, ident: str) -> str:
+        if not self._full_loaded and self._db is not None:
+            row = self._db.execute("SELECT logical_path FROM scripts WHERE id = ?", (ident,)).fetchone()
+            return row[0] if row else ident
+        return (self.nodes.get(ident) or {}).get("logicalPath", ident)
+
+    def get_packet_protocol(self, query: str = "", direction: str = "", limit: int = 30) -> dict:
+        """Family #6 binary packets: PacketID -> Event -> Direction -> field schema (from `_ref/PACKETS.md` data)."""
+        packets = self._meta("packets", []) or []
+        q = query.strip().lower()
+        d = direction.strip().upper().replace("->", "->")
+        lim = max(1, min(int(limit), 80))
+        if q:
+            packets = [p for p in packets if q in p.get("name", "").lower() or q in str(p.get("namespace") or "").lower() or str(p.get("id")) == q]
+        if d in {"C->S", "S->C", "BOTH", "UNKNOWN"}:
+            want = d if d in {"C->S", "S->C"} else d.lower()
+            packets = [p for p in packets if p.get("direction") == want]
+        rows = []
+        for p in packets[:lim]:
+            rows.append({
+                "id": p.get("id"), "name": p.get("name"), "namespace": p.get("namespace"), "framework": p.get("framework"),
+                "direction": p.get("direction"), "fields": p.get("fields"), "reliability": p.get("reliability"),
+                "idSource": p.get("idSource"), "scripts": [self._logical(s) for s in p.get("scripts", [])],
+            })
+        return {"total": len(packets), "returned": len(rows), "note": self._meta("packetNote", ""), "packets": rows}
+
+    def get_anti_cheat_map(self, category: str = "", side: str = "", query: str = "", limit: int = 40) -> dict:
+        """Client/server integrity checks (Kick, property watchers, Heartbeat watchdogs, hook traps, nonces)."""
+        table = self._meta("antiCheat", {}) or {}
+        findings = table.get("findings") or []
+        cat, sd, q = category.strip().lower(), side.strip().lower(), query.strip().lower()
+        lim = max(1, min(int(limit), 120))
+        if cat:
+            findings = [f for f in findings if f.get("category") == cat]
+        if sd:
+            findings = [f for f in findings if f.get("side") == sd]
+        if q:
+            findings = [f for f in findings if q in f.get("evidence", "").lower() or q in self._logical(f.get("script", "")).lower()]
+        rows = [
+            {"category": f["category"], "side": f["side"], "script": self._logical(f["script"]), "line": f["line"], "evidence": f["evidence"]}
+            for f in findings[:lim]
+        ]
+        return {
+            "summary": table.get("summary") or {}, "total": len(findings), "returned": len(rows), "findings": rows,
+            "serverValidators": [self._logical(s) for s in (table.get("serverValidators") or [])[:20]],
+            "executionDomains": self._meta("executionDomains", {}) or {},
+            "caveat": "Client-side checks are advisory; authority is server-side validation.",
+        }
+
     def get_update_diff(self, old_workspace: str = "", as_markdown: bool = False) -> dict:
         """Compute semantic game update diff against an older converted workspace."""
         if not old_workspace.strip():

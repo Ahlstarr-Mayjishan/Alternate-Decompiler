@@ -244,6 +244,31 @@ MCP_TOOLS = [
         },
     },
     {
+        "name": "get_packet_protocol",
+        "description": "Binary packet protocol (Family #6: Blink/ByteNet/Zap/custom buffer codecs): PacketID -> event name -> direction C->S / S->C -> typed field schema, with the scripts that read or write it.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Optional packet name, namespace or numeric id.", "default": ""},
+                "direction": {"type": "string", "description": "Optional: C->S, S->C, both.", "default": ""},
+                "limit": {"type": "integer", "description": "Max packets (default 30, max 80).", "default": 30},
+            },
+        },
+    },
+    {
+        "name": "get_anti_cheat_map",
+        "description": "Client/server integrity checks with script:line evidence: Kick, WalkSpeed/CFrame watchers, Heartbeat/dt watchdogs, debug.info/getfenv hook traps, cooldowns and nonces, plus server scripts that re-validate and the per-domain script counts.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "category": {"type": "string", "description": "kick | property-watch | property-compare | movement-delta | heartbeat-watchdog | time-delta | hook-trap | log-watch | instance-watch | rate-limit", "default": ""},
+                "side": {"type": "string", "description": "client | server | shared", "default": ""},
+                "query": {"type": "string", "description": "Optional evidence or script path substring.", "default": ""},
+                "limit": {"type": "integer", "description": "Max findings (default 40, max 120).", "default": 40},
+            },
+        },
+    },
+    {
         "name": "get_interaction_surface",
         "description": "Query the AI Action & Control Surface: ready-to-call C->S remote entrypoints grouped by gameplay domain (Combat, Loot, Shop, Quest, Movement, Inventory) with live spy payloads and pitfall warnings, plus Input Keybinds -> Remotes, Frame/Tick loops, and Character/Humanoid/Camera physics mutators.",
         "inputSchema": {
@@ -317,6 +342,12 @@ def _dispatch_tool(index: GameRefIndex, name: str, args: dict) -> dict:
         return index.get_update_diff(str(args.get("old_workspace", "")), bool(args.get("as_markdown", False)))
     if name == "get_interaction_surface":
         return index.get_interaction_surface(str(args.get("domain", "")), str(args.get("query", "")), int(args.get("limit", 30)))
+    if name == "get_packet_protocol":
+        return index.get_packet_protocol(str(args.get("query", "")), str(args.get("direction", "")), int(args.get("limit", 30)))
+    if name == "get_anti_cheat_map":
+        return index.get_anti_cheat_map(
+            str(args.get("category", "")), str(args.get("side", "")), str(args.get("query", "")), int(args.get("limit", 40))
+        )
     raise QueryError(f"Unknown tool: {name}")
 
 
