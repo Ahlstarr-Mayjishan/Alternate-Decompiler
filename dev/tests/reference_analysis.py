@@ -1590,7 +1590,8 @@ return {}
             'DeferredShop.StockUpdated:Connect(function(itemId, stock) return itemId, stock end)\n'
             'local BulletBridge = BridgeNet2.ReferenceBridge("FireBullet")\n'
             'BulletBridge:Fire("Headshot", Vector3.new(1, 2, 3))\n'
-            'BulletBridge:Connect(function(hitPos) return hitPos end)\n',
+            'BulletBridge:Connect(function(hitPos) return hitPos end)\n'
+            'local dynTbl = {}; local dynKey = "x"; dynTbl[dynKey](1)\n',
             cls="LocalScript",
         )
         self.fixture.write()

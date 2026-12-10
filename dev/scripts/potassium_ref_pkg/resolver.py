@@ -474,7 +474,7 @@ class Resolver:
                             return Resolved("node", candidates[0])
                         return Resolved("unknown", reason=f"Service {service.value!r} absent or ambiguous in export")
                 # Family #5A: Knit / Aero Service-Proxy RPC (`Knit.GetService("ShopService")`, `ctrl:GetToolService("DomainService")`)
-                if name.endswith("Service") and name.startswith(("Get", "Fetch", "Load")) and owner.kind != "game" and len(args) == 1:
+                if isinstance(name, str) and name.endswith("Service") and name.startswith(("Get", "Fetch", "Load")) and owner.kind != "game" and len(args) == 1:
                     svc_arg = follow(args[0])
                     if svc_arg.kind == "string" and svc_arg.value in getattr(self.export, "service_rpc_map", {}):
                         return Resolved("service_rpc", svc_arg.value)
