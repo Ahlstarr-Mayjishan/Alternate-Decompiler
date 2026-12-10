@@ -52,6 +52,52 @@ def script_side(node) -> str:
     return "shared"
 
 
+_LONG_OPEN_RE = re.compile(r"\[(=*)\[")
+
+
+def _mask(text: str) -> str:
+    """Same-length copy of Luau source with string bodies and comments blanked, so bracket matching ignores them."""
+    out = list(text)
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "-" and text.startswith("--", i):
+            lm = _LONG_OPEN_RE.match(text, i + 2)
+            if lm:
+                close = "]" + lm.group(1) + "]"
+                end = text.find(close, lm.end())
+                end = n if end < 0 else end + len(close)
+            else:
+                end = text.find("\n", i)
+                end = n if end < 0 else end
+            for k in range(i, end):
+                if out[k] != "\n":
+                    out[k] = " "
+            i = end
+        elif ch in "\"'":
+            j = i + 1
+            while j < n and text[j] != ch and text[j] != "\n":
+                j += 2 if text[j] == "\\" else 1
+            for k in range(i + 1, min(j, n)):
+                out[k] = " "
+            i = j + 1
+        elif ch == "[" and _LONG_OPEN_RE.match(text, i):
+            lm = _LONG_OPEN_RE.match(text, i)
+            close = "]" + lm.group(1) + "]"
+            end = text.find(close, lm.end())
+            end = n if end < 0 else end + len(close)
+            for k in range(lm.end(), max(lm.end(), end - len(close))):
+                if out[k] != "\n":
+                    out[k] = " "
+            i = end
+        else:
+            i += 1
+    return "".join(out)
+
+
+_SEND_SITE_RE = re.compile(r"\b([A-Za-z_]\w*)\s*\.\s*(send|sendTo\w*|listen)\s*\(")
+
+
 def _balanced(text: str, open_idx: int, opener: str, closer: str) -> int:
     depth = 0
     i = open_idx
@@ -97,34 +143,47 @@ def _bytenet_packets(node) -> list[dict]:
     if "definePacket" not in text or "ByteNet" not in text and "bytenet" not in node.logical.lower():
         return []
     found = []
-    namespaces = [(m.start(), m.group(1)) for m in _NAMESPACE_RE.finditer(text)]
+    original = text
+    text = _mask(text)
+    namespaces = []
+    for m in _NAMESPACE_RE.finditer(original):
+        if text[m.start():m.start() + 13] != "defineNamespa":
+            continue  # inside a comment or string
+        paren = original.find("(", m.start())
+        close_ns = _balanced(text, paren, "(", ")") if paren >= 0 else -1
+        namespaces.append((m.start(), close_ns if close_ns > 0 else len(text), m.group(1)))
     for m in _DEFINE_PACKET_RE.finditer(text):
         open_idx = m.end() - 1
         close = _balanced(text, open_idx, "(", ")")
         if close < 0:
             continue
         arg = text[open_idx + 1:close]
+        arg_original = original[open_idx + 1:close]
         namespace = None
-        for pos, ns in namespaces:
-            if pos < m.start():
+        for pos, end_pos, ns in namespaces:
+            if pos < m.start() < end_pos:
                 namespace = ns
         fields: list[dict] = []
-        struct = re.search(r"struct\s*\(\s*\{", arg)
+        value_expr = None
+        for part in _split_top(arg.strip()[1:-1] if arg.strip().startswith("{") and arg.strip().endswith("}") else arg):
+            vm0 = re.match(r"\s*value\s*=\s*(.+)$", part, re.S)
+            if vm0:
+                value_expr = vm0.group(1).strip()
+        struct = re.match(r"(?:[\w.]*\.)?struct\s*\(\s*\{", value_expr) if value_expr else None
         if struct:
-            brace = arg.index("{", struct.start())
-            end = _balanced(arg, brace, "{", "}")
+            brace = value_expr.index("{")
+            end = _balanced(value_expr, brace, "{", "}")
             if end > 0:
-                for i, part in enumerate(_split_top(arg[brace + 1:end])):
+                for i, part in enumerate(_split_top(value_expr[brace + 1:end])):
                     part = part.strip()
                     if not part:
                         continue
                     km = re.match(r"([A-Za-z_]\w*)\s*=\s*(.+)$", part, re.S)
                     fields.append({"name": km.group(1), "type": _norm_type(km.group(2))} if km else {"name": f"f{i + 1}", "type": _norm_type(part)})
         else:
-            vm = re.search(r"value\s*=\s*([^,}]+(?:\([^)]*\))?)", arg)
-            if vm and _norm_type(vm.group(1)) not in {"nothing", "ByteNet.nothing"}:
-                fields.append({"name": "value", "type": _norm_type(vm.group(1))})
-        rel = re.search(r"reliabilityType\s*=\s*[\"'](\w+)[\"']", arg)
+            if value_expr and _norm_type(value_expr) not in {"nothing", "ByteNet.nothing"}:
+                fields.append({"name": "value", "type": _norm_type(value_expr)})
+        rel = re.search(r"reliabilityType\s*=\s*[\"'](\w+)[\"']", arg_original)
         found.append({
             "name": m.group(1), "namespace": namespace, "framework": "ByteNet", "fields": fields,
             "reliability": rel.group(1) if rel else "reliable", "script": node.id, "evidence": "declaration",
@@ -367,20 +426,22 @@ def extract_packets(export) -> dict:
     by_name: dict[str, list[dict]] = {}
     for pk in declared:
         by_name.setdefault(pk["name"], []).append(pk)
-    for pk in declared:
-        sites = []
+    wanted = {pk["name"] for pk in declared}
+    call_sites: dict[str, set[tuple[str, str]]] = {}
+    if wanted:
         for node in scripts:
-            text = node.text
-            if pk["name"] not in text:
+            if "." not in node.text:
                 continue
             side = script_side(node)
-            if re.search(rf"\b{re.escape(pk['name'])}\s*\.\s*send\s*\(", text):
-                sites.append((side, "send"))
-            if re.search(rf"\b{re.escape(pk['name'])}\s*\.\s*sendTo\w*\s*\(", text):
-                sites.append(("server", "send"))
-            if re.search(rf"\b{re.escape(pk['name'])}\s*\.\s*listen\s*\(", text):
-                sites.append((side, "recv"))
-        pk["direction"] = _direction(sites)
+            for sm in _SEND_SITE_RE.finditer(_mask(node.text)):
+                if sm.group(1) not in wanted:
+                    continue
+                kind = sm.group(2)
+                call_sites.setdefault(sm.group(1), set()).add(
+                    (side, "send") if kind == "send" else (("server", "send") if kind.startswith("sendTo") else (side, "recv"))
+                )
+    for pk in declared:
+        pk["direction"] = _direction(sorted(call_sites.get(pk["name"], ())))
     counter: dict[str | None, int] = {}
     packets: list[dict] = []
     for pk in sorted(declared, key=lambda p: (p["namespace"] or "", p["script"])):

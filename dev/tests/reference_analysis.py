@@ -1974,6 +1974,33 @@ return {}
         names = sorted(p["name"] for p in graph["packets"] if p["framework"] == "buffer-codec")
         self.assertEqual(names, ["SpawnVFX", "Swing"])
 
+    def test_bytenet_review_regressions(self):
+        self.fixture.add("bytenet_defs", "BytenetDefs", "specials", (
+            "local ByteNet = require(script.Parent.ByteNet)\n"
+            "local combat = ByteNet.defineNamespace('combat', function()\n"
+            "    return {\n"
+            "        hit = ByteNet.definePacket({\n"
+            "            value = ByteNet.array(ByteNet.struct({ id = ByteNet.uint16, dmg = ByteNet.uint8 })),\n"
+            "        }),\n"
+            "        attrs = ByteNet.definePacket({\n"
+            "            -- format: '(k,v)' and a stray ) in a comment\n"
+            "            value = ByteNet.map(ByteNet.string, ByteNet.uint16),\n"
+            "        }),\n"
+            "    }\n"
+            "end)\n"
+            "local globalPing = ByteNet.definePacket({ value = ByteNet.nothing })\n"
+            "return combat\n"
+        ), "ModuleScript")
+        self.fixture.add("chat_user", "ChatUser", "specials", "local chat = {}\nchat.send('hi')\nreturn chat\n", "LocalScript")
+        self.fixture.write()
+        graph = self.fixture.graph()
+        by_name = {p["name"]: p for p in graph["packets"] if p["framework"] == "ByteNet"}
+        self.assertEqual(by_name["hit"]["namespace"], "combat")
+        self.assertEqual(by_name["attrs"]["namespace"], "combat")
+        self.assertIsNone(by_name["globalPing"]["namespace"])
+        self.assertEqual([(f["name"], f["type"]) for f in by_name["attrs"]["fields"]], [("value", "map(string, uint16)")])
+        self.assertEqual([f["name"] for f in by_name["hit"]["fields"]], ["value"])
+
     def test_family6_real_zap_compiler_output(self):
         # Fixtures produced by the official Zap compiler (red-blox/zap 0.6.29) from tests/fixtures/zap/net.zap.
         fixtures = ROOT / "tests/fixtures/zap"
