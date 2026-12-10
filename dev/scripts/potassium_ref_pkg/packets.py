@@ -28,6 +28,9 @@ _DISPATCH_RE = re.compile(r"^(\s*)local\s+(\w+)\s*=\s*buffer\.read(u8|u16|u32)\s
 _BRANCH_RE = re.compile(r"^(\s*)(?:if|elseif)\s+(\w+)\s*==\s*(\d+)\s+then\b")
 _DEFINE_PACKET_RE = re.compile(r"([A-Za-z_]\w*)\s*=\s*[\w.]*definePacket\s*\(")
 _NAMESPACE_RE = re.compile(r"defineNamespace\s*\(\s*[\"']([^\"']+)[\"']")
+_END_RE = re.compile(r"(?:end|until)\b")
+_ONE_LINE_END_RE = re.compile(r"\bend\s*[,)]*\s*;?\s*(?:--.*)?$")
+_NET_CALL_RE = re.compile(r"(?:FireServer|FireClient|FireAllClients|OnServerEvent|OnClientEvent|InvokeServer|OnServerInvoke|OnClientInvoke)\b")
 _CALL_RE = re.compile(r"([A-Za-z_][\w.]*)\s*\(")
 _SKIP_CALLS = {"buffer", "if", "local", "return", "print", "warn", "table", "math", "string", "ipairs", "pairs", "elseif", "task", "typeof"}
 
@@ -140,10 +143,11 @@ def _func_blocks(lines: list[str]):
             continue
         indent = len(m.group(1))
         name = (m.group(2) or m.group(3) or "").split(".")[-1].split(":")[-1]
-        j = i + 1
-        while j < n:
+        one_line = bool(_ONE_LINE_END_RE.search(lines[i]))
+        j = i if one_line else i + 1
+        while j < n and not one_line:
             line = lines[j]
-            if line.strip() and len(line) - len(line.lstrip()) <= indent and line.lstrip().startswith(("end", "until")):
+            if line.strip() and len(line) - len(line.lstrip()) <= indent and _END_RE.match(line.lstrip()):
                 break
             j += 1
         yield name, i, min(j, n - 1)
@@ -174,6 +178,11 @@ def _read_fields_from(lines, blocks, fn_name):
         if fields:
             return fields
     return []
+
+
+def _near_net(lines, start, end) -> bool:
+    """True when a Remote send/listen call appears in the given line window (codec evidence, not just a buffer op)."""
+    return any(_NET_CALL_RE.search(lines[k]) for k in range(max(0, start), min(len(lines), end + 1)))
 
 
 def _write_fields(body: list[str], skip_id: bool) -> list[dict]:
@@ -257,6 +266,8 @@ def _zap_packets(node) -> list[dict]:
         sig_end = next((k for k in range(start, min(end, start + 40)) if "}))" in lines[k]), min(end, start + 40))
         sig = [(sm.group(1), sm.group(2)) for sm in _ZAP_SIG_RE.finditer("\n".join(lines[start:sig_end + 1]))]
         fields = [{"name": n, "type": written.get(n) or ("boolean" if t == "boolean" else t)} for n, t in sig]
+        if not fields:
+            fields = [{"name": n, "type": t} for n, t in written.items()]
         found.append({
             "id": int(idm.group(1)), "name": name, "framework": "Zap", "fields": fields, "script": node.id,
             "evidence": "write-site", "side": side, "role": "send", "idSource": "constant",
@@ -279,6 +290,8 @@ def _generic_packets(node) -> list[dict]:
         first = next((_ID_WRITE_RE.search(b) for b in body if "buffer.write" in b), None)
         if not first:
             continue
+        if not _CODEC_FN_RE.match(name or "") and not _near_net(lines, start, end):
+            continue
         found.append({
             "id": int(first.group(2)), "name": _clean_name(name) or None, "framework": "buffer-codec",
             "fields": _write_fields(body, True), "script": node.id, "evidence": "write-site",
@@ -292,6 +305,9 @@ def _generic_packets(node) -> list[dict]:
             i += 1
             continue
         var = dm.group(2)
+        if not _near_net(lines, max(0, i - 40), min(n, i + 120)):
+            i += 1
+            continue
         j = i + 1
         window_end = min(n, i + 400)
         branches = []
@@ -384,9 +400,9 @@ def extract_packets(export) -> dict:
             if pk["framework"] == "Zap":
                 key = ("Zap", pk["name"] or f"#{pk['id']}")
             else:
-                key = ("buffer-codec", pk["id"])
+                key = ("buffer-codec", pk["id"], pk["name"] or "")
             generic.setdefault(key, []).append(pk)
-    for key in sorted(generic, key=lambda kk: (kk[0], str(kk[1]))):
+    for key in sorted(generic, key=lambda kk: (kk[0], str(kk[1]), str(kk[2]) if len(kk) > 2 else "")):
         group = generic[key]
         pid = group[0]["id"]
         names = sorted({g["name"] for g in group if g["name"]})

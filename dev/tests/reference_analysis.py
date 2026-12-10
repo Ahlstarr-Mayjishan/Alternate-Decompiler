@@ -1934,6 +1934,46 @@ return {}
             idx._db.close()
 
 
+    def test_live_exporter_wire_format_gamecontext(self):
+        # tests/fixtures/live_game_context.json is a trimmed slice of gameContext written by the real Luau exporter
+        # on a live Roblox client; every key it carries must be consumed by the Python analyzer without error.
+        live = json.loads((ROOT / "tests/fixtures/live_game_context.json").read_text(encoding="utf-8"))
+        self.fixture.add("wire_probe", "WireProbe", "specials", "return {}\n", "ModuleScript")
+        self.fixture.write()
+        mpath = self.fixture.root / "studio-import-manifest.json"
+        mdata = json.loads(mpath.read_text(encoding="utf-8"))
+        mdata["gameContext"] = live
+        mpath.write_text(json.dumps(mdata), encoding="utf-8")
+        self.fixture.graph()
+        mech = (self.fixture.root / "_ref/MECHANICS.md").read_text(encoding="utf-8")
+        self.assertIn("Runtime module config snapshots (3, read-only, loaded modules only)", mech)
+        self.assertIn(f"{len(live['loadedModules'])} loaded modules", mech)
+        self.assertLessEqual(len(mech.encode("utf-8")), 10000)
+
+    def test_packets_review_regressions(self):
+        # Gameplay buffer use in a script that merely mentions a Remote must not become a packet table.
+        self.fixture.add("pixels", "Pixels", "specials", (
+            "local R = game.ReplicatedStorage.Notify\n"
+            "local function setOpaque(pixels, idx)\n    buffer.writeu8(pixels, idx + 3, 255)\nend\n"
+            "local function decodeTile(chunkBuf, off)\n    local tileType = buffer.readu8(chunkBuf, off)\n"
+            "    if tileType == 1 then renderGrass(off)\n    elseif tileType == 2 then renderWater(off) end\nend\n"
+            + "".join(f"local x{i} = {i}\n" for i in range(160))
+            + "R:FireServer('ready')\n"
+        ), "LocalScript")
+        # Two opposite-direction events that both use constant id 0 must stay two packets.
+        self.fixture.add("swing", "Swing", "specials", (
+            "local function WriteEVENT_Swing(v)\n    buffer.writeu8(b, 0, 0)\n    buffer.writeu16(b, 1, v.target)\nend\n"
+            "Remote:FireServer(b)\n"
+        ), "LocalScript")
+        self.fixture.add("vfx", "Vfx", "specials", (
+            "local function WriteEVENT_SpawnVFX(v)\n    buffer.writeu8(b, 0, 0)\n    buffer.writef32(b, 1, v.x)\nend\n"
+            "Remote:FireClient(p, b)\n"
+        ), "Script")
+        self.fixture.write()
+        graph = self.fixture.graph()
+        names = sorted(p["name"] for p in graph["packets"] if p["framework"] == "buffer-codec")
+        self.assertEqual(names, ["SpawnVFX", "Swing"])
+
     def test_family6_real_zap_compiler_output(self):
         # Fixtures produced by the official Zap compiler (red-blox/zap 0.6.29) from tests/fixtures/zap/net.zap.
         fixtures = ROOT / "tests/fixtures/zap"

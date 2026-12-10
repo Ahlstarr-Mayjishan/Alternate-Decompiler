@@ -1,0 +1,1561 @@
+{
+ "characterAttributes": {
+  "Crouching": false,
+  "DisplayName": "NorikoEllen",
+  "NB_Vulnerability": "Vector2",
+  "OverrideReloadingMovementSpeed": 1,
+  "TFERole": "Survivor"
+ },
+ "collectionTags": [
+  {
+   "count": 508,
+   "tag": "NightboundSpawn"
+  },
+  {
+   "count": 473,
+   "tag": "AlwaysOnLights"
+  },
+  {
+   "count": 444,
+   "tag": "ExtraMapDetails"
+  },
+  {
+   "count": 134,
+   "tag": "GenerationHitbox"
+  },
+  {
+   "count": 109,
+   "tag": "Lights"
+  }
+ ],
+ "configValues": [
+  {
+   "className": "BoolValue",
+   "path": "ReplicatedStorage.Assets.Cosmetics.CharmWeapons.Bat",
+   "value": false
+  },
+  {
+   "className": "BoolValue",
+   "path": "ReplicatedStorage.Assets.Cosmetics.CharmWeapons.Spear",
+   "value": false
+  },
+  {
+   "className": "BoolValue",
+   "path": "ReplicatedStorage.Assets.Cosmetics.CharmWeapons.Trident",
+   "value": false
+  },
+  {
+   "className": "BoolValue",
+   "path": "ReplicatedStorage.Assets.Cosmetics.CharmWeapons.Photon Blades",
+   "value": false
+  },
+  {
+   "className": "BoolValue",
+   "path": "ReplicatedStorage.Assets.Cosmetics.CharmWeapons.Divine Bat",
+   "value": false
+  }
+ ],
+ "leaderstats": [],
+ "loadedModules": [
+  "Main",
+  "Players.Noriko_Ellen.PlayerGui.GunGui.Actions.ActionsCore.Prompts",
+  "Players.Noriko_Ellen.PlayerGui.GunGui.GunGuiLogic.ToolTip",
+  "Players.Noriko_Ellen.PlayerGui.MainGui.Minimap.MinimapCore.Mods.PathHandler",
+  "Players.Noriko_Ellen.PlayerGui.Minigames.MinigameHandler.Minigames"
+ ],
+ "moduleSnapshots": [
+  {
+   "path": "ReplicatedStorage.Packages._Index.jsdotlua_react-reconciler@17.2.1.react-reconciler.ReactFiberContext.new",
+   "value": {
+    "cacheContext": "<function>",
+    "emptyContextObject": [],
+    "findCurrentUnmaskedContext": "<function>",
+    "getMaskedContext": "<function>",
+    "getUnmaskedContext": "<function>",
+    "hasContextChanged": "<function>",
+    "invalidateContextProvider": "<function>",
+    "isContextProvider": "<function>",
+    "popContext": "<function>",
+    "popTopLevelContextObject": "<function>",
+    "processChildContext": "<function>",
+    "pushContextProvider": "<function>",
+    "pushTopLevelContextObject": "<function>"
+   }
+  },
+  {
+   "path": "ReplicatedStorage.Packages._Index.jsdotlua_react-reconciler@17.2.1.react-reconciler.SchedulingProfiler",
+   "value": {
+    "markCommitStarted": "<function>",
+    "markCommitStopped": "<function>",
+    "markComponentSuspended": "<function>",
+    "markForceUpdateScheduled": "<function>",
+    "markLayoutEffectsStarted": "<function>",
+    "markLayoutEffectsStopped": "<function>",
+    "markPassiveEffectsStarted": "<function>",
+    "markPassiveEffectsStopped": "<function>",
+    "markRenderScheduled": "<function>",
+    "markRenderStarted": "<function>",
+    "markRenderStopped": "<function>",
+    "markRenderYielded": "<function>",
+    "markStateUpdateScheduled": "<function>"
+   }
+  },
+  {
+   "path": "ReplicatedStorage.Packages._Index.jsdotlua_react-roblox@17.2.1.react-roblox.ReactReconciler.roblox",
+   "value": {
+    "IsThisRendererActing": {
+     "current": false
+    },
+    "ReactFiberFlags": {
+     "BeforeMutationMask": 778,
+     "Callback": 32,
+     "ContentReset": 16,
+     "Deletion": 8,
+     "DidCapture": 64,
+     "ForceUpdateForLegacySuspense": 16384,
+     "HostEffectMask": 2047,
+     "Hydrating": 1024,
+     "HydratingAndUpdate": 1028,
+     "Incomplete": 2048,
+     "LayoutMask": 164,
+     "LifecycleEffectMask": 932,
+     "MountLayoutDev": 65536,
+     "MountPassiveDev": 131072,
+     "MutationMask": 1182,
+     "NoFlags": 0,
+     "Passive": 512,
+     "PassiveMask": 520,
+     "PassiveStatic": 32768,
+     "PassiveUnmountPendingDev": 8192,
+     "PerformedWork": 1,
+     "Placement": 2,
+     "PlacementAndUpdate": 6,
+     "Ref": 128,
+     "ShouldCapture": 4096,
+     "Snapshot": 256,
+     "StaticMask": 32768,
+     "Update": 4
+    },
+    "ReactRootTags": {
+     "BlockingRoot": 1,
+     "ConcurrentRoot": 2,
+     "LegacyRoot": 0
+    },
+    "ReactTypeOfMode": {
+     "BlockingMode": 2,
+     "ConcurrentMode": 4,
+     "DebugTracingMode": 16,
+     "NoMode": 0,
+     "ProfileMode": 8,
+     "StrictMode": 1
+    },
+    "ReactWorkTags": {
+     "Block": 22,
+     "ClassComponent": 1,
+     "ContextConsumer": 9,
+     "ContextProvider": 10,
+     "DehydratedFragment": 18,
+     "ForwardRef": 11,
+     "Fragment": 7,
+     "FunctionComponent": 0,
+     "FundamentalComponent": 20,
+     "HostComponent": 5,
+     "HostPortal": 4,
+     "HostRoot": 3,
+     "HostText": 6,
+     "IncompleteClassComponent": 17,
+     "IndeterminateComponent": 2,
+     "LazyComponent": 16,
+     "LegacyHiddenComponent": 24,
+     "MemoComponent": 14,
+     "Mode": 8,
+     "OffscreenComponent": 23,
+     "Profiler": 12,
+     "ScopeComponent": 21,
+     "SimpleMemoComponent": 15,
+     "SuspenseComponent": 13,
+     "SuspenseListComponent": 19
+    },
+    "act": "<function>",
+    "attemptContinuousHydration": "<function>",
+    "attemptHydrationAtCurrentPriority": "<function>",
+    "attemptSynchronousHydration": "<function>",
+    "attemptUserBlockingHydration": "<function>",
+    "batchedEventUpdates": "<function>",
+    "batchedUpdates": "<function>",
+    "createContainer": "<function>",
+    "createPortal": "<function>",
+    "deferredUpdates": "<function>",
+    "discreteUpdates": "<function>",
+    "findCurrentFiberUsingSlowPath": "<function>",
+    "findHostInstance": "<function>",
+    "findHostInstanceWithNoPortals": "<function>",
+    "findHostInstanceWithWarning": "<function>",
+    "flushControlled": "<function>",
+    "flushDiscreteUpdates": "<function>",
+    "flushPassiveEffects": "<function>",
+    "flushSync": "<function>",
+    "getCurrentUpdateLanePriority": "<function>",
+    "getNearestMountedFiber": "<function>",
+    "getPublicRootInstance": "<function>",
+    "injectIntoDevTools": "<function>",
+    "robloxReactProfiling": {
+     "endTimerSampling": "<function>",
+     "profileCommitAfter": "<function>",
+     "profileCommitBefore": "<function>",
+     "profileRootAfterYielding": "<function>",
+     "profileRootBeforeUnitOfWork": "<function>",
+     "profileUnitOfWorkAfter": "<function>",
+     "profileUnitOfWorkBefore": "<function>",
+     "startTimerSampling": "<function>"
+    },
+    "runWithPriority": "<function>",
+    "shouldSuspend": "<function>",
+    "unbatchedUpdates": "<function>",
+    "updateContainer": "<function>"
+   }
+  }
+ ],
+ "placeVersion": 151,
+ "playerAttributes": {
+  "Donation_Leaderboard_RequestedLeaderboard": {
+   "preview": true,
+   "type": "boolean"
+  },
+  "MouseLocked": {
+   "preview": false,
+   "type": "boolean"
+  },
+  "NightboundPath": {
+   "preview": "Combat Engineer",
+   "type": "string"
+  },
+  "RequestedItemDatabase": {
+   "preview": true,
+   "type": "boolean"
+  },
+  "VotedRetry": {
+   "preview": false,
+   "type": "boolean"
+  }
+ },
+ "playersAttributes": {
+  "CASH_DROP_RANGE": "NumberRange",
+  "LEVEL_MODIFIER": 3000,
+  "MAX_LEVEL": 50,
+  "MAX_WITHDRAW_LIMIT": 50000,
+  "STASH_BASE_LIMIT": 50
+ },
+ "proximityPrompts": [
+  {
+   "actionText": "$500",
+   "attributes": {
+    "Cost": 500
+   },
+   "enabled": true,
+   "holdDuration": 1,
+   "maxDistance": 5,
+   "objectText": "",
+   "path": "Workspace.Traps.Electricity.PowerBoxTrap.PowerBox.ActivateTrap",
+   "requiresLineOfSight": false
+  },
+  {
+   "actionText": "",
+   "attributes": {
+    "Disabled": true,
+    "Setup": true
+   },
+   "enabled": true,
+   "holdDuration": 1,
+   "maxDistance": 5,
+   "objectText": "",
+   "path": "Workspace.Nightbound.Stations.RadioStation.Base.Attachment.Custom",
+   "requiresLineOfSight": false
+  },
+  {
+   "actionText": "",
+   "attributes": {
+    "Disabled": true,
+    "Setup": true
+   },
+   "enabled": true,
+   "holdDuration": 1,
+   "maxDistance": 5,
+   "objectText": "",
+   "path": "Workspace.Nightbound.Stations.RadioStation.Base.Attachment.Custom",
+   "requiresLineOfSight": false
+  },
+  {
+   "actionText": "",
+   "attributes": {
+    "Disabled": true,
+    "Setup": true
+   },
+   "enabled": true,
+   "holdDuration": 1,
+   "maxDistance": 5,
+   "objectText": "",
+   "path": "Workspace.Nightbound.Stations.RadioStation.Base.Attachment.Custom",
+   "requiresLineOfSight": false
+  },
+  {
+   "actionText": "",
+   "attributes": {
+    "Disabled": true,
+    "Setup": true
+   },
+   "enabled": true,
+   "holdDuration": 1,
+   "maxDistance": 5,
+   "objectText": "",
+   "path": "Workspace.Nightbound.Stations.RadioStation.Base.Attachment.Custom",
+   "requiresLineOfSight": false
+  }
+ ],
+ "replicatedStorageAttributes": {
+  "ChatCommandsEnabled": false,
+  "GenerationAttempt": 2,
+  "PowerOutage": false,
+  "ReturnText": "[ YOU WILL KEEP YOUR POINTS ]",
+  "SkipIntro": false
+ },
+ "runningScripts": [
+  "Main",
+  "Players.Noriko_Ellen.PlayerGui.ClimbDebug.ParkourCore",
+  "Players.Noriko_Ellen.PlayerGui.ClimbDebug.Zipline",
+  "Players.Noriko_Ellen.PlayerGui.DeathGui.DeathLogic",
+  "Players.Noriko_Ellen.PlayerGui.ExtraUI.ContextProducts.ContextProductsCore"
+ ],
+ "runtimeConnections": [
+  {
+   "constants": [
+    "FadeIn",
+    "pairs"
+   ],
+   "funcName": "SetTeleporting",
+   "line": 82,
+   "remoteName": "Show",
+   "remotePath": "Players.Noriko_Ellen.PlayerGui.TeleportGui.Show",
+   "script": "Players.Noriko_Ellen.PlayerGui.TeleportGui.TeleportCore",
+   "signal": "Event",
+   "source": "ReplicatedFirst.TeleportGui.TeleportCore"
+  },
+  {
+   "constants": [
+    "Previous",
+    "Character",
+    "TFEPickDirection",
+    "SetAttribute",
+    "Next",
+    "TakeOver"
+   ],
+   "funcName": "",
+   "line": 124,
+   "remoteName": "NightboundPick",
+   "remotePath": "Players.Noriko_Ellen.NightboundPick",
+   "script": "ReplicatedFirst.PlayerNightboundTakeover",
+   "signal": "Event",
+   "source": "ReplicatedFirst.PlayerNightboundTakeover"
+  },
+  {
+   "constants": [
+    "Parent",
+    "AutoRotate",
+    "SetAttribute",
+    "InPhysics",
+    "Enum",
+    "HumanoidStateType"
+   ],
+   "funcName": "ToggleRagdoll",
+   "line": 255,
+   "remoteName": "Ragdoll",
+   "remotePath": "ReplicatedStorage.Events.Player.Ragdoll",
+   "script": "Workspace.Chars.Noriko_Ellen.RagdollClient",
+   "signal": "OnClientEvent",
+   "source": "Workspace.Noriko_Ellen.RagdollClient"
+  },
+  {
+   "constants": [
+    "task",
+    "spawn"
+   ],
+   "funcName": "MakeProgressBar",
+   "line": 1635,
+   "remoteName": "ProgressGui",
+   "remotePath": "ReplicatedStorage.Events.Player.ProgressGui",
+   "script": "Players.Noriko_Ellen.PlayerGui.MainGui.MainGuiCore",
+   "signal": "OnClientEvent",
+   "source": "Players.Noriko_Ellen.PlayerGui.MainGui.MainGuiCore"
+  },
+  {
+   "constants": [
+    "pairs"
+   ],
+   "funcName": "",
+   "line": 192,
+   "remoteName": "UpdateStates",
+   "remotePath": "ReplicatedStorage.Events.Player.UpdateStates",
+   "script": "Players.Noriko_Ellen.PlayerScripts.CharacterHandler",
+   "signal": "OnClientEvent",
+   "source": "Players.Noriko_Ellen.PlayerScripts.CharacterHandler"
+  }
+ ],
+ "runtimeRemoteBindings": [
+  {
+   "funcName": "",
+   "hasSendApi": false,
+   "line": 273,
+   "remoteClass": "RemoteEvent",
+   "remoteName": "FragmentUpdate",
+   "remotePath": "ReplicatedStorage.Events.NB.FragmentUpdate",
+   "script": "ReplicatedFirst.FragmentCollection"
+  },
+  {
+   "funcName": "Possess",
+   "hasSendApi": false,
+   "line": 119,
+   "remoteClass": "RemoteEvent",
+   "remoteName": "NightboundPossess",
+   "remotePath": "ReplicatedStorage.Events.NB.NightboundPossess",
+   "script": "ReplicatedFirst.PlayerNightboundTakeover"
+  },
+  {
+   "funcName": "",
+   "hasSendApi": false,
+   "line": 323,
+   "remoteClass": "RemoteEvent",
+   "remoteName": "UpdateStates",
+   "remotePath": "ReplicatedStorage.Events.Player.UpdateStates",
+   "script": "Players.Noriko_Ellen.PlayerScripts.CharacterHandler"
+  },
+  {
+   "funcName": "",
+   "hasSendApi": false,
+   "line": 485,
+   "remoteClass": "RemoteEvent",
+   "remoteName": "Parkour",
+   "remotePath": "ReplicatedStorage.Events.Player.Parkour",
+   "script": "Players.Noriko_Ellen.PlayerGui.ClimbDebug.ParkourCore"
+  },
+  {
+   "funcName": "Stop",
+   "hasSendApi": false,
+   "line": 1215,
+   "remoteClass": "RemoteEvent",
+   "remoteName": "Skip",
+   "remotePath": "ReplicatedStorage.Events.Tutorials.Skip",
+   "script": "ReplicatedStorage.Shared.Tutorials.Client"
+  }
+ ],
+ "services": {
+  "Lighting": {
+   "attributes": {
+    "Cycle": "boolean",
+    "RBX_LightingTechnologyUnifiedMigration": "boolean",
+    "Season": "string",
+    "Time": "number",
+    "Weather": "string",
+    "Year": "number"
+   },
+   "childCount": 20,
+   "topChildren": [
+    {
+     "className": "Atmosphere",
+     "name": "Atmosphere"
+    },
+    {
+     "className": "BloomEffect",
+     "name": "Bloom"
+    },
+    {
+     "className": "BlurEffect",
+     "name": "Blur"
+    },
+    {
+     "className": "BlurEffect",
+     "name": "Blur2"
+    },
+    {
+     "className": "ColorCorrectionEffect",
+     "name": "BurningCC"
+    },
+    {
+     "className": "ColorCorrectionEffect",
+     "name": "CC"
+    },
+    {
+     "className": "ColorCorrectionEffect",
+     "name": "CC2"
+    },
+    {
+     "className": "BlurEffect",
+     "name": "ConcussionBlur"
+    },
+    {
+     "className": "ColorCorrectionEffect",
+     "name": "ConcussionCC"
+    },
+    {
+     "className": "DepthOfFieldEffect",
+     "name": "DoF"
+    },
+    {
+     "className": "BlurEffect",
+     "name": "FlashBlur"
+    },
+    {
+     "className": "ColorCorrectionEffect",
+     "name": "FlashCC"
+    },
+    {
+     "className": "ColorCorrectionEffect",
+     "name": "InsanityCC"
+    },
+    {
+     "className": "ColorCorrectionEffect",
+     "name": "LowHealthCC"
+    },
+    {
+     "className": "BlurEffect",
+     "name": "ScopeBlur"
+    },
+    {
+     "className": "BlurEffect",
+     "name": "ShopBlur"
+    },
+    {
+     "className": "Sky",
+     "name": "Sky"
+    },
+    {
+     "className": "SunRaysEffect",
+     "name": "SunRays"
+    },
+    {
+     "className": "ColorCorrectionEffect",
+     "name": "ToxicCC"
+    },
+    {
+     "className": "ColorCorrectionEffect",
+     "name": "ZoneCC"
+    }
+   ]
+  },
+  "ReplicatedStorage": {
+   "attributes": {
+    "ChatCommandsEnabled": "boolean",
+    "CustomRespawn": "boolean",
+    "DisableUI": "boolean",
+    "GameModeLogic": "string",
+    "GameVersion": "string",
+    "GenerationActiveTile": "number",
+    "GenerationAttempt": "number",
+    "GenerationClosedThrough": "number",
+    "GenerationClosingThrough": "number",
+    "GenerationComplete": "boolean",
+    "GenerationFinalArenaIndex": "number",
+    "GenerationGasThrough": "number",
+    "GenerationMaxTiles": "number",
+    "GenerationPlacedTiles": "number",
+    "GenerationPlannedTiles": "number",
+    "GenerationRelayCount": "number",
+    "GenerationRoomIndex": "number",
+    "GenerationRoomState": "string",
+    "GenerationRouteComplete": "boolean",
+    "GenerationSeed": "number",
+    "GenerationState": "string",
+    "HideNonEssentialUI": "boolean",
+    "HideReputation": "boolean",
+    "HiveHardMode": "boolean",
+    "HiveNodesBroken": "number",
+    "HiveNodesTotal": "number",
+    "MenuStateReady": "boolean",
+    "NightboundAct": "number",
+    "NightboundEliteRound": "boolean",
+    "NightboundRoundActive": "boolean",
+    "NoDataSaving": "boolean",
+    "NoFriendlyFire": "boolean",
+    "NoLevelUpRewards": "boolean",
+    "NoPvP": "boolean",
+    "PLAYER_COUNT_SCALE_RANGE": "NumberRange",
+    "PartiesEnabled": "boolean",
+    "PowerOutage": "boolean",
+    "Region": "string",
+    "RegularAirdrops": "boolean",
+    "ReturnText": "string",
+    "ServerName": "string",
+    "ServerStartTime": "number",
+    "SkipIntro": "boolean",
+    "SpectateText": "string"
+   },
+   "childCount": 59,
+   "topChildren": [
+    {
+     "className": "BindableFunction",
+     "name": "AL"
+    },
+    {
+     "className": "BindableFunction",
+     "name": "AddSideTab"
+    },
+    {
+     "className": "Folder",
+     "name": "AnimationPacks"
+    },
+    {
+     "className": "Configuration",
+     "name": "Areas"
+    },
+    {
+     "className": "Folder",
+     "name": "Assets"
+    },
+    {
+     "className": "BindableEvent",
+     "name": "Bar"
+    },
+    {
+     "className": "BindableEvent",
+     "name": "Blood"
+    },
+    {
+     "className": "Folder",
+     "name": "BloodStuff"
+    },
+    {
+     "className": "BindableEvent",
+     "name": "CameraInput"
+    },
+    {
+     "className": "BindableFunction",
+     "name": "CanPurchase"
+    },
+    {
+     "className": "BindableEvent",
+     "name": "CinematicMode"
+    },
+    {
+     "className": "BindableEvent",
+     "name": "DA"
+    },
+    {
+     "className": "BindableEvent",
+     "name": "DamageNumber"
+    },
+    {
+     "className": "Folder",
+     "name": "Events"
+    },
+    {
+     "className": "BindableFunction",
+     "name": "GetArea"
+    },
+    {
+     "className": "RemoteFunction",
+     "name": "GetPerms"
+    },
+    {
+     "className": "BindableFunction",
+     "name": "GetPurchaseInformation"
+    },
+    {
+     "className": "Folder",
+     "name": "GunStorage"
+    },
+    {
+     "className": "BindableEvent",
+     "name": "Haptics"
+    },
+    {
+     "className": "Folder",
+     "name": "HiveBoss"
+    },
+    {
+     "className": "Configuration",
+     "name": "HudStatus"
+    },
+    {
+     "className": "Folder",
+     "name": "Maps"
+    },
+    {
+     "className": "Folder",
+     "name": "MeleeStorage"
+    },
+    {
+     "className": "BindableEvent",
+     "name": "MinigameControls"
+    },
+    {
+     "className": "Folder",
+     "name": "Mods"
+    },
+    {
+     "className": "BindableEvent",
+     "name": "Notify"
+    },
+    {
+     "className": "BindableEvent",
+     "name": "OpenSettings"
+    },
+    {
+     "className": "BindableEvent",
+     "name": "OpenShop"
+    },
+    {
+     "className": "Folder",
+     "name": "Packages"
+    },
+    {
+     "className": "Part",
+     "name": "Particles"
+    },
+    {
+     "className": "BindableEvent",
+     "name": "Ping"
+    },
+    {
+     "className": "BindableEvent",
+     "name": "PreviewCosmetic"
+    },
+    {
+     "className": "BindableFunction",
+     "name": "Prompt"
+    },
+    {
+     "className": "BindableEvent",
+     "name": "PromptPurchase"
+    },
+    {
+     "className": "Model",
+     "name": "Ragdoll"
+    },
+    {
+     "className": "BindableEvent",
+     "name": "RegisterToolTip"
+    },
+    {
+     "className": "BindableEvent",
+     "name": "RequestJump"
+    },
+    {
+     "className": "BindableEvent",
+     "name": "SH"
+    },
+    {
+     "className": "BindableEvent",
+     "name": "SI"
+    },
+    {
+     "className": "BindableEvent",
+     "name": "SIT"
+    }
+   ]
+  },
+  "SoundService": {
+   "attributes": [],
+   "childCount": 4,
+   "topChildren": [
+    {
+     "className": "Folder",
+     "name": "Ambiences"
+    },
+    {
+     "className": "Folder",
+     "name": "Eqs"
+    },
+    {
+     "className": "Folder",
+     "name": "Footsteps"
+    },
+    {
+     "className": "SoundGroup",
+     "name": "GeneralSoundGroup"
+    }
+   ]
+  },
+  "StarterGui": {
+   "attributes": [],
+   "childCount": 15,
+   "topChildren": [
+    {
+     "className": "ScreenGui",
+     "name": "ClimbDebug"
+    },
+    {
+     "className": "ScreenGui",
+     "name": "Cutscene"
+    },
+    {
+     "className": "ScreenGui",
+     "name": "ExtraUI"
+    },
+    {
+     "className": "ScreenGui",
+     "name": "Flashbang"
+    },
+    {
+     "className": "SurfaceGui",
+     "name": "HeartbeatSensor"
+    },
+    {
+     "className": "SurfaceGui",
+     "name": "HeatVision"
+    },
+    {
+     "className": "ScreenGui",
+     "name": "Hint"
+    },
+    {
+     "className": "ScreenGui",
+     "name": "InventoryGui"
+    },
+    {
+     "className": "ScreenGui",
+     "name": "MainGui"
+    },
+    {
+     "className": "ScreenGui",
+     "name": "MainPersistentGui"
+    },
+    {
+     "className": "ScreenGui",
+     "name": "MainStaticGui"
+    },
+    {
+     "className": "ScreenGui",
+     "name": "Minigames"
+    },
+    {
+     "className": "ScreenGui",
+     "name": "MobileGui"
+    },
+    {
+     "className": "ScreenGui",
+     "name": "TargetingGui"
+    },
+    {
+     "className": "ScreenGui",
+     "name": "Utility"
+    }
+   ]
+  },
+  "Workspace": {
+   "attributes": [],
+   "childCount": 23,
+   "topChildren": [
+    {
+     "className": "Folder",
+     "name": "ActiveTasks"
+    },
+    {
+     "className": "Folder",
+     "name": "AirdropSpots"
+    },
+    {
+     "className": "Camera",
+     "name": "Camera"
+    },
+    {
+     "className": "Folder",
+     "name": "CameraPoints"
+    },
+    {
+     "className": "Folder",
+     "name": "Chars"
+    },
+    {
+     "className": "Folder",
+     "name": "CrystalshardFX"
+    },
+    {
+     "className": "Folder",
+     "name": "Debris"
+    },
+    {
+     "className": "Folder",
+     "name": "Entries"
+    },
+    {
+     "className": "Folder",
+     "name": "HiveBossVisuals"
+    },
+    {
+     "className": "Folder",
+     "name": "HiveFight"
+    },
+    {
+     "className": "Folder",
+     "name": "LandingPads"
+    },
+    {
+     "className": "Folder",
+     "name": "LanternFX"
+    },
+    {
+     "className": "Folder",
+     "name": "Map"
+    },
+    {
+     "className": "Folder",
+     "name": "NPCs"
+    },
+    {
+     "className": "Configuration",
+     "name": "Nightbound"
+    },
+    {
+     "className": "Folder",
+     "name": "PlayerNightboundVision"
+    },
+    {
+     "className": "Folder",
+     "name": "PyreblastFX"
+    },
+    {
+     "className": "Folder",
+     "name": "Shops"
+    },
+    {
+     "className": "Folder",
+     "name": "SoundZones"
+    },
+    {
+     "className": "Folder",
+     "name": "Spawns"
+    },
+    {
+     "className": "Terrain",
+     "name": "Terrain"
+    },
+    {
+     "className": "Folder",
+     "name": "Traps"
+    },
+    {
+     "className": "Folder",
+     "name": "ZipLines"
+    }
+   ]
+  }
+ },
+ "uiButtons": [
+  {
+   "className": "TextButton",
+   "path": "StarterGui.ClimbDebug.Zipline.Prompt.Key.Button",
+   "text": ""
+  },
+  {
+   "className": "TextButton",
+   "path": "StarterGui.ExtraUI.ContextProducts.ContextProductsCore.Frames.ProductButton",
+   "text": ""
+  },
+  {
+   "className": "TextButton",
+   "path": "StarterGui.ExtraUI.Rewards.MainFrame.LocalScript.Frames.DailyReward",
+   "text": ""
+  },
+  {
+   "className": "TextButton",
+   "path": "StarterGui.ExtraUI.Rewards.MainFrame.ActionButton",
+   "text": ""
+  },
+  {
+   "className": "TextButton",
+   "path": "StarterGui.ExtraUI.Rewards.MainFrame.WeeklyReward.Button",
+   "text": ""
+  }
+ ],
+ "uiTree": [
+  {
+   "children": [
+    {
+     "children": [
+      {
+       "className": "TextLabel",
+       "name": "Title",
+       "text": "LOADED",
+       "visible": true
+      },
+      {
+       "className": "TextLabel",
+       "name": "TextLabel",
+       "text": "WAITING FOR DATA",
+       "visible": false
+      },
+      {
+       "children": [
+        {
+         "className": "Frame",
+         "name": "1",
+         "visible": true
+        },
+        {
+         "className": "Frame",
+         "name": "2",
+         "visible": true
+        },
+        {
+         "className": "Frame",
+         "name": "4",
+         "visible": true
+        },
+        {
+         "className": "Frame",
+         "name": "3",
+         "visible": true
+        }
+       ],
+       "className": "Frame",
+       "name": "Lines",
+       "visible": true
+      }
+     ],
+     "className": "Frame",
+     "name": "MainFrame",
+     "visible": true
+    }
+   ],
+   "className": "ScreenGui",
+   "enabled": true,
+   "name": "LoadingGui"
+  },
+  {
+   "children": [
+    {
+     "children": [
+      {
+       "className": "TextLabel",
+       "name": "TextLabel",
+       "text": "TAKING LONGER THAN EXPECTED",
+       "visible": true
+      },
+      {
+       "children": [
+        {
+         "className": "Frame",
+         "name": "1",
+         "visible": true
+        },
+        {
+         "className": "Frame",
+         "name": "2",
+         "visible": true
+        },
+        {
+         "className": "Frame",
+         "name": "4",
+         "visible": true
+        },
+        {
+         "className": "Frame",
+         "name": "3",
+         "visible": true
+        }
+       ],
+       "className": "Frame",
+       "name": "Lines",
+       "visible": true
+      },
+      {
+       "className": "TextLabel",
+       "name": "Title",
+       "text": "TELEPORTING",
+       "visible": true
+      }
+     ],
+     "className": "Frame",
+     "name": "MainFrame",
+     "visible": true
+    }
+   ],
+   "className": "ScreenGui",
+   "enabled": false,
+   "name": "TeleportGui"
+  },
+  {
+   "className": "ScreenGui",
+   "enabled": true,
+   "name": "FragmentCollection"
+  },
+  {
+   "className": "ScreenGui",
+   "enabled": true,
+   "name": "PlayerNightboundHUD"
+  },
+  {
+   "children": [
+    {
+     "children": [
+      {
+       "children": [
+        {
+         "className": "CanvasGroup",
+         "name": "Column",
+         "visible": false
+        },
+        {
+         "className": "Frame",
+         "groupCount": 4,
+         "name": "Frame",
+         "visible": true
+        },
+        {
+         "className": "Frame",
+         "name": "HitBox",
+         "visible": true
+        }
+       ],
+       "className": "Frame",
+       "name": "Damage",
+       "visible": true
+      },
+      {
+       "className": "TextLabel",
+       "groupCount": 12,
+       "name": "TextLabel",
+       "text": "+10%",
+       "visible": true
+      },
+      {
+       "children": [
+        {
+         "className": "CanvasGroup",
+         "name": "Column",
+         "visible": false
+        },
+        {
+         "className": "Frame",
+         "groupCount": 4,
+         "name": "Frame",
+         "visible": true
+        },
+        {
+         "className": "Frame",
+         "name": "HitBox",
+         "visible": true
+        }
+       ],
+       "className": "Frame",
+       "name": "Survival",
+       "visible": true
+      },
+      {
+       "children": [
+        {
+         "className": "CanvasGroup",
+         "name": "Column",
+         "visible": false
+        },
+        {
+         "className": "Frame",
+         "groupCount": 4,
+         "name": "Frame",
+         "visible": true
+        },
+        {
+         "className": "Frame",
+         "name": "HitBox",
+         "visible": true
+        }
+       ],
+       "className": "Frame",
+       "name": "Utility",
+       "visible": true
+      }
+     ],
+     "className": "Frame",
+     "name": "Bars",
+     "visible": true
+    }
+   ],
+   "className": "ScreenGui",
+   "enabled": true,
+   "name": "PerkStatBars"
+  }
+ ],
+ "verifiedLiveFlows": [
+  {
+   "constants": [
+    "CFrame",
+    "Value",
+    "Lerp",
+    "workspace",
+    "new"
+   ],
+   "funcName": "",
+   "hasSendApi": false,
+   "line": 1497,
+   "remotes": [],
+   "script": "Players.Noriko_Ellen.PlayerGui.MainGui.MainGuiCore",
+   "trigger": "RunService.RenderStepped",
+   "triggerKind": "Loop"
+  },
+  {
+   "constants": [
+    "MoveDirection",
+    "Lerp",
+    "Unit",
+    "Magnitude",
+    "Enum",
+    "EasingStyle",
+    "Quad",
+    "EasingDirection"
+   ],
+   "funcName": "",
+   "hasSendApi": false,
+   "line": 7,
+   "remotes": [],
+   "script": "Workspace.Chars.Noriko_Ellen.MovementHandler",
+   "trigger": "RunService.RenderStepped",
+   "triggerKind": "Loop"
+  },
+  {
+   "constants": [
+    "_G"
+   ],
+   "funcName": "",
+   "hasSendApi": false,
+   "line": 34,
+   "remotes": [],
+   "script": "Workspace.Chars.Noriko_Ellen.ScreenShake",
+   "trigger": "RunService.RenderStepped",
+   "triggerKind": "Loop"
+  },
+  {
+   "constants": [
+    "Parent",
+    "Health",
+    "Destroy",
+    "Disconnect",
+    "ViewModel",
+    "FindFirstChild",
+    "_G",
+    "pairs"
+   ],
+   "funcName": "",
+   "hasSendApi": false,
+   "line": 348,
+   "remotes": [],
+   "script": "Workspace.Chars.Noriko_Ellen.VmHandler",
+   "trigger": "RunService.RenderStepped",
+   "triggerKind": "Loop"
+  },
+  {
+   "constants": [
+    "math",
+    "min",
+    "Equipped",
+    "Disabled",
+    "Reloading",
+    "Inspecting",
+    "GunStatus",
+    "CurrentSight"
+   ],
+   "funcName": "RenderSteppedUpdate",
+   "hasSendApi": true,
+   "line": 2362,
+   "remotes": [],
+   "script": "Main",
+   "trigger": "RunService.RenderStepped",
+   "triggerKind": "Loop"
+  }
+ ],
+ "workspaceAttributes": [],
+ "worldTree": [
+  {
+   "childCount": 11,
+   "children": [
+    {
+     "childCount": 1500,
+     "children": [
+      {
+       "attributes": {
+        "StickToWall": true
+       },
+       "className": "Part",
+       "groupCount": 60,
+       "name": "Arrow"
+      },
+      {
+       "attributes": {
+        "HitParticles": "Incendiary",
+        "StickToWall": true
+       },
+       "className": "Part",
+       "groupCount": 60,
+       "name": "FireArrow"
+      },
+      {
+       "className": "Part",
+       "groupCount": 60,
+       "name": "Tracking Rounds"
+      },
+      {
+       "className": "Part",
+       "groupCount": 60,
+       "name": "Fire Rounds"
+      },
+      {
+       "className": "Part",
+       "groupCount": 60,
+       "name": "Confetti Rounds"
+      },
+      {
+       "className": "Part",
+       "groupCount": 60,
+       "name": "Red Flare"
+      },
+      {
+       "className": "Part",
+       "groupCount": 60,
+       "name": "Green Flare"
+      },
+      {
+       "className": "Part",
+       "groupCount": 60,
+       "name": "???"
+      },
+      {
+       "attributes": {
+        "HitParticles": "Stun",
+        "StickToWall": true
+       },
+       "className": "Part",
+       "groupCount": 60,
+       "name": "StunArrow"
+      },
+      {
+       "className": "Part",
+       "groupCount": 60,
+       "name": "Electric Rounds"
+      },
+      {
+       "className": "Part",
+       "groupCount": 60,
+       "name": "Photon Blast"
+      },
+      {
+       "className": "Part",
+       "groupCount": 60,
+       "name": "Grenade"
+      },
+      {
+       "className": "Part",
+       "groupCount": 120,
+       "name": "Rpg18"
+      },
+      {
+       "className": "Part",
+       "groupCount": 60,
+       "name": "Vapor"
+      }
+     ],
+     "className": "Folder",
+     "name": "Guns"
+    },
+    {
+     "className": "Folder",
+     "name": "Throwables"
+    },
+    {
+     "className": "Folder",
+     "name": "Boombox"
+    },
+    {
+     "className": "Folder",
+     "name": "Airdrop"
+    },
+    {
+     "childCount": 1,
+     "children": [
+      {
+       "className": "BillboardGui",
+       "name": "Noriko_Ellen"
+      }
+     ],
+     "className": "Folder",
+     "name": "Guis"
+    },
+    {
+     "className": "Folder",
+     "name": "Nav"
+    },
+    {
+     "className": "Folder",
+     "name": "Hitboxes"
+    },
+    {
+     "className": "Folder",
+     "name": "Weather"
+    },
+    {
+     "className": "Folder",
+     "name": "Loot"
+    },
+    {
+     "childCount": 1,
+     "children": [
+      {
+       "attributes": {
+        "Height": 40,
+        "HeightSpeed": 0.5,
+        "Position": "Vector3",
+        "Scale": 25,
+        "ScaleSpeed": 0.5,
+        "Transparency": 0.75,
+        "TransparencySpeed": 0.5
+       },
+       "className": "Part",
+       "name": "Default"
+      }
+     ],
+     "className": "Folder",
+     "name": "Misc"
+    },
+    {
+     "className": "Folder",
+     "name": "Blood"
+    }
+   ],
+   "className": "Folder",
+   "name": "Debris"
+  },
+  {
+   "childCount": 1,
+   "children": [
+    {
+     "attributes": {
+      "AppearanceLoaded": true,
+      "Crouching": false,
+      "GearPrepared": true,
+      "InDanger": true,
+      "NBTraining_DeployableDamage": "Vector2",
+      "NBTraining_FireRate": "Vector2",
+      "NBTraining_MagazineSize": "Vector2",
+      "NBTraining_SlideSpeed": "Vector2",
+      "NBTraining_Vulnerability": "Vector2",
+      "NBTraining_Walkspeed": "Vector2",
+      "NB_Vulnerability": "Vector2",
+      "NightboundTrainingHealthApplied": true,
+      "OverrideReloadingMovementSpeed": 1,
+      "PartyColor": "Color3",
+      "PartyIcon": "rbxassetid://109002904276540",
+      "TFERole": "Survivor"
+     },
+     "childCount": 39,
+     "children": [
+      {
+       "attributes": {
+        "Health": 100
+       },
+       "className": "Part",
+       "name": "Head"
+      },
+      {
+       "attributes": {
+        "Health": 100
+       },
+       "className": "Part",
+       "name": "Torso"
+      },
+      {
+       "attributes": {
+        "Health": 100
+       },
+       "className": "Part",
+       "name": "Left Arm"
+      },
+      {
+       "attributes": {
+        "Health": 100
+       },
+       "className": "Part",
+       "name": "Right Arm"
+      },
+      {
+       "attributes": {
+        "Health": 100
+       },
+       "className": "Part",
+       "name": "Left Leg"
+      },
+      {
+       "attributes": {
+        "Health": 100
+       },
+       "className": "Part",
+       "name": "Right Leg"
+      },
+      {
+       "attributes": {
+        "Name": "Noriko_Ellen"
+       },
+       "className": "Humanoid",
+       "name": "Humanoid"
+      },
+      {
+       "className": "Part",
+       "name": "HumanoidRootPart"
+      },
+      {
+       "className": "Script",
+       "name": "Health"
+      },
+      {
+       "className": "LocalScript",
+       "name": "VmHandler"
+      },
+      {
+       "className": "LocalScript",
+       "name": "Throwables"
+      },
+      {
+       "className": "LocalScript",
+       "name": "ScreenShake"
+      },
+      {
+       "className": "LocalScript",
+       "name": "RagdollClient"
+      },
+      {
+       "className": "LocalScript",
+       "name": "Consumables"
+      }
+     ],
+     "className": "Model",
+     "name": "Noriko_Ellen"
+    }
+   ],
+   "className": "Folder",
+   "name": "Chars"
+  },
+  {
+   "childCount": 3,
+   "children": [
+    {
+     "className": "Folder",
+     "name": "Other"
+    },
+    {
+     "className": "Folder",
+     "name": "Hostile"
+    },
+    {
+     "className": "Folder",
+     "name": "Custom"
+    }
+   ],
+   "className": "Folder",
+   "name": "NPCs"
+  },
+  {
+   "className": "Folder",
+   "name": "ActiveTasks"
+  },
+  {
+   "className": "Folder",
+   "name": "Shops"
+  }
+ ]
+}

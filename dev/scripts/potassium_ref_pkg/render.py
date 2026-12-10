@@ -438,6 +438,21 @@ def render(directory, export, graph, hashes):
             if live_tags:
                 tg_s = ", ".join(f"{md(_clean_inline(t.get('tag', '?'), 32))} ({t.get('count', 0)})" for t in live_tags[:15] if isinstance(t, dict))
                 mech_preview.append(f"- **Live CollectionService tags ({len(live_tags)})**: {tg_s}")
+            live_snaps = live_ctx.get("moduleSnapshots") if isinstance(live_ctx.get("moduleSnapshots"), list) else []
+            if live_snaps:
+                def _snap_score(rec):
+                    val = rec.get("value") if isinstance(rec, dict) else None
+                    if not isinstance(val, dict):
+                        return (0, "")
+                    scalars = sum(1 for v in val.values() if isinstance(v, (int, float, str, bool)) and v != "<function>")
+                    return (-scalars, str(rec.get("path", "")))
+                ranked = sorted((r for r in live_snaps if isinstance(r, dict)), key=_snap_score)
+                parts = []
+                for rec in ranked[:6]:
+                    val = rec.get("value") if isinstance(rec.get("value"), dict) else {}
+                    keys = ", ".join(md(_clean_inline(str(k), 20)) for k in sorted(val)[:6])
+                    parts.append(f"`{md(shorten_path(str(rec.get('path', '?')).replace('.', '/'), 44))}` ({len(val)} keys: {keys})")
+                mech_preview.append(f"- **Runtime module config snapshots ({len(live_snaps)}, read-only, loaded modules only)**: " + "; ".join(parts))
             if live_conns or live_binds or live_mods or live_runs:
                 invoke_cbs = [c for c in live_conns if isinstance(c, dict) and "OnClientInvoke" in str(c.get("signal", ""))]
                 mech_preview.append(
