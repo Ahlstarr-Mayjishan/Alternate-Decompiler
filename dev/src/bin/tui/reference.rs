@@ -48,6 +48,10 @@ const ANALYZER_PKG_FILES: &[(&str, &[u8])] = &[
         include_bytes!("../../../scripts/potassium_ref_pkg/diagrams.py"),
     ),
     (
+        "potassium_ref_pkg/ui_map.py",
+        include_bytes!("../../../scripts/potassium_ref_pkg/ui_map.py"),
+    ),
+    (
         "potassium_ref_pkg/render.py",
         include_bytes!("../../../scripts/potassium_ref_pkg/render.py"),
     ),
@@ -65,6 +69,10 @@ const QUERY_PKG_FILES: &[(&str, &[u8])] = &[
     (
         "potassium_ref_query_pkg/graph_ops.py",
         include_bytes!("../../../scripts/potassium_ref_query_pkg/graph_ops.py"),
+    ),
+    (
+        "potassium_ref_query_pkg/diff_engine.py",
+        include_bytes!("../../../scripts/potassium_ref_query_pkg/diff_engine.py"),
     ),
     (
         "potassium_ref_query_pkg/index.py",

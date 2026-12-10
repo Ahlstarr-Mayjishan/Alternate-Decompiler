@@ -784,7 +784,7 @@ return {}
         proc = subprocess.run([sys.executable, str(query_script), "mcp", str(self.fixture.root)], input=stdin_jsonl, capture_output=True, text=True, check=True)
         responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
         self.assertEqual([r["id"] for r in responses], [1, 2, 3, 4, 5])
-        self.assertEqual(len(responses[1]["result"]["tools"]), 18)
+        self.assertEqual(len(responses[1]["result"]["tools"]), 20)
         self.assertIn("DoSwing", responses[2]["result"]["content"][0]["text"])
         self.assertIn("Game Brain", responses[4]["result"]["contents"][0]["text"])
 
@@ -1044,6 +1044,138 @@ return {}
             "ReplicatedStorage/Events/Map/Ping",
         ])
         self.assertEqual(disambig, ["LootObject", "Combat/Ping", "Map/Ping"])
+
+    def test_wave7_ui_map_and_semantic_update_diff(self):
+        # Build v1 workspace with StarterGui/ShopGui + ItemDatabase (Katana Damage=55)
+        self.fixture.nodes.extend([
+            dict(id="sg_root", name="StarterGui", className="StarterGui", parentId=None),
+            dict(id="shop_gui", name="ShopGui", className="ScreenGui", parentId="sg_root"),
+        ])
+        self.fixture.add(
+            "shop_ctrl",
+            "ShopController",
+            "shop_gui",
+            'local RS = game:GetService("ReplicatedStorage")\n'
+            'local btn = script.Parent:WaitForChild("BuyButton")\n'
+            'btn.MouseButton1Click:Connect(function()\n'
+            '    RS.Remotes.Action:FireServer("BuyItem")\n'
+            'end)\n',
+            cls="LocalScript",
+        )
+        self.fixture.add(
+            "items_db",
+            "ItemDatabase",
+            "specials",
+            'return {\n    ["Katana"] = {\n        Damage = 55,\n        Weight = 2.5,\n    },\n    ["Medkit"] = {\n        Heal = 40,\n    },\n}\n',
+        )
+        self.fixture.write()
+        g1 = self.fixture.graph()
+        self.assertTrue((self.fixture.root / "_ref/UI-MAP.md").is_file())
+        self.assertTrue(any(u["screenGui"] == "ShopGui" for u in g1.get("uiMap", [])))
+        ui_md = (self.fixture.root / "_ref/UI-MAP.md").read_text(encoding="utf-8")
+        self.assertIn("ShopGui", ui_md)
+        self.assertIn("BuyButton", ui_md)
+
+        # Build v2 workspace with Katana Damage nerfed/buffed 55 -> 62 + new LaserSword + new command
+        v2_dir = self.fixture.root.parent / "v2_export"
+        v2 = Fixture(v2_dir)
+        v2.nodes.extend([
+            dict(id="sg_root", name="StarterGui", className="StarterGui", parentId=None),
+            dict(id="shop_gui", name="ShopGui", className="ScreenGui", parentId="sg_root"),
+        ])
+        v2.add(
+            "shop_ctrl",
+            "ShopController",
+            "shop_gui",
+            'local RS = game:GetService("ReplicatedStorage")\n'
+            'local btn = script.Parent:WaitForChild("BuyButton")\n'
+            'btn.MouseButton1Click:Connect(function()\n'
+            '    RS.Remotes.Action:FireServer("BuyItem")\n'
+            '    RS.Remotes.Action:FireServer("BuyBundle")\n'
+            'end)\n',
+            cls="LocalScript",
+        )
+        v2.add(
+            "items_db",
+            "ItemDatabase",
+            "specials",
+            'return {\n    ["Katana"] = {\n        Damage = 62,\n        Weight = 2.5,\n    },\n    ["Medkit"] = {\n        Heal = 40,\n    },\n    ["LaserSword"] = {\n        Damage = 90,\n    },\n}\n',
+        )
+        v2.write().graph()
+
+        query_script = ROOT / "scripts/potassium_ref_query.py"
+        # Verify uimap query
+        proc_ui = subprocess.run(
+            [sys.executable, str(query_script), "query", str(v2_dir), "uimap", "ShopGui"],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertIn("BuyButton", proc_ui.stdout)
+        # Verify semantic update diff query
+        proc_diff = subprocess.run(
+            [sys.executable, str(query_script), "query", str(v2_dir), "diff", str(self.fixture.root)],
+            capture_output=True, text=True, check=True,
+        )
+        diff_obj = json.loads(proc_diff.stdout)
+        self.assertEqual(diff_obj["summary"]["dataTablesChanged"], 1)
+        td = diff_obj["dataTableDiffs"][0]
+        self.assertIn("LaserSword", td["addedEntries"])
+        self.assertTrue(any(fc["entry"] == "Katana" and fc["field"] == "Damage" and fc["old"] == "55" and fc["new"] == "62" for fc in td["fieldChanges"]))
+        self.assertTrue(any("BuyBundle" in rc["addedCommands"] for rc in diff_obj["remotes"]["commandChanges"]))
+
+    def test_metatable_proxy_autoloader_and_remote_registry(self):
+        # Simulates framework games (e.g. Knit / Survive 99 Nights):
+        # Client.__index auto-loads descendant ModuleScripts (Client.Events)
+        # Events.__index wraps ReplicatedStorage.Remotes:FindFirstChild(name)
+        self.fixture.nodes.extend([
+            {"id": "util_dir", "parentId": "specials", "name": "UtilityModules", "className": "Folder", "rojoFile": None, "status": "container", "error": None},
+            {"id": "iface_dir", "parentId": "specials", "name": "Interface", "className": "Folder", "rojoFile": None, "status": "container", "error": None},
+        ])
+        self.fixture.add(
+            "client_hub",
+            "Client",
+            "specials",
+            'local M = {}\n'
+            'local cache = {}\n'
+            'for _, c in pairs(script:GetDescendants()) do\n'
+            '    if c:IsA("ModuleScript") then cache[c.Name] = c end\n'
+            'end\n'
+            'setmetatable(M, { __index = function(_, k) return require(cache[k]) end })\n'
+            'return M\n',
+        )
+        self.fixture.nodes.append(
+            {"id": "util_sub", "parentId": "client_hub", "name": "UtilityModules", "className": "Folder", "rojoFile": None, "status": "container", "error": None}
+        )
+        self.fixture.add(
+            "events_proxy",
+            "Events",
+            "util_sub",
+            'local E = {}\n'
+            'local Remotes = game:GetService("ReplicatedStorage").Remotes\n'
+            'local function AddEvent(name)\n'
+            '    local r = Remotes:FindFirstChild(name)\n'
+            '    return r\n'
+            'end\n'
+            'setmetatable(E, { __index = function(_, k) return AddEvent(k) end })\n'
+            'return E\n',
+        )
+        self.fixture.add(
+            "hud_ctrl",
+            "ShopHUD",
+            "iface_dir",
+            'local Client = require(script.Parent.Parent.Client)\n'
+            'Client.Events.Action:FireServer("Buy")\n'
+            'Client.Events.Action:Connect(function(res) print(res) end)\n'
+            'return {}\n',
+        )
+        self.fixture.write()
+        graph = self.fixture.graph()
+        rems = graph["scripts"]["hud_ctrl"]["remotes"]
+        apis = {(e["target"], e["api"], e["mode"], e["evidence"]) for e in rems}
+        self.assertIn(("remote", "FireServer", "send", "static-proxy-registry"), apis)
+        self.assertIn(("remote", "Proxy:Connect", "listen", "static-proxy-registry"), apis)
+        # Verify framework UI controller appears in uiMap
+        ui_names = {item["screenGui"] for item in graph["uiMap"]}
+        self.assertIn("Interface/ShopHUD", ui_names)
 
 
 def benchmark(directory, count):

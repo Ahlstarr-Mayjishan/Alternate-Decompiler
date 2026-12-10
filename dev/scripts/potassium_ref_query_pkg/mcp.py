@@ -221,6 +221,28 @@ MCP_TOOLS = [
             "required": ["query"],
         },
     },
+    {
+        "name": "get_ui_map",
+        "description": "Query the ScreenGui -> Button -> Handler Script -> Outbound Remote map (fusing static StarterGui/PlayerGui scripts with live captured uiButtons).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Optional ScreenGui, button label, script, or remote substring filter.", "default": ""},
+                "limit": {"type": "integer", "description": "Max ScreenGuis to return (default 30, max 80).", "default": 30},
+            },
+        },
+    },
+    {
+        "name": "get_update_diff",
+        "description": "Compute a semantic game update diff against an older converted workspace: added/removed Remotes & commands, State Bus Attributes/Tags, OOP Class method changes, and Data/Balance Table field diffs (e.g. Damage 55 -> 62).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "old_workspace": {"type": "string", "description": "Path to older converted workspace (leave empty to read embedded CHANGES snapshot).", "default": ""},
+                "as_markdown": {"type": "boolean", "description": "Include formatted Markdown report string (default false).", "default": False},
+            },
+        },
+    },
 ]
 
 
@@ -277,6 +299,10 @@ def _dispatch_tool(index: GameRefIndex, name: str, args: dict) -> dict:
             str(args.get("direction", "both")),
             bool(args.get("include_libraries", False)),
         )
+    if name == "get_ui_map":
+        return index.get_ui_map(str(args.get("query", "")), int(args.get("limit", 30)))
+    if name == "get_update_diff":
+        return index.get_update_diff(str(args.get("old_workspace", "")), bool(args.get("as_markdown", False)))
     raise QueryError(f"Unknown tool: {name}")
 
 
@@ -321,7 +347,7 @@ def serve_mcp(workspace: str | Path) -> int:
     index = GameRefIndex(workspace)
     stdin = sys.stdin.buffer
     stdout = sys.stdout.buffer
-    doc_names = ("GAME-BRAIN.md", "GRAPHS.md", "FLOWS.md", "PROTOCOL.md", "STATE-BUS.md", "CLASSES.md", "MECHANICS.md", "REMOTES.md", "INDEX.md", "AGENT-QUICKSTART.md")
+    doc_names = ("GAME-BRAIN.md", "GRAPHS.md", "UI-MAP.md", "FLOWS.md", "PROTOCOL.md", "STATE-BUS.md", "CLASSES.md", "MECHANICS.md", "REMOTES.md", "INDEX.md", "AGENT-QUICKSTART.md")
 
     while True:
         try:

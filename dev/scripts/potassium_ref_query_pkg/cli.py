@@ -3,15 +3,19 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import sys
+from .diff_engine import format_diff_markdown, semantic_diff_workspaces
 from .index import GameRefIndex, QueryError
 from .mcp import serve_mcp
 
 def run_cli_query(workspace: str | Path, subargs: list[str]) -> int:
     compact = False
+    as_md = False
     filtered = []
     for arg in subargs:
         if arg == "--compact":
             compact = True
+        elif arg == "--md":
+            as_md = True
         else:
             filtered.append(arg)
     subargs = filtered
@@ -19,6 +23,7 @@ def run_cli_query(workspace: str | Path, subargs: list[str]) -> int:
         print(
             "Commands: overview | clusters [limit] | graph <target> [depth] [compact|mermaid|json] [max_nodes] | "
             "path <from> <to> [max_hops] | impact <target> [depth] [both|upstream|downstream] | "
+            "uimap [filter] [limit] | diff <old-workspace> [--md] | "
             "remote [filter] | callers <remote> [depth] | trace <script> [depth] | symbol <name> | "
             "mechanic [category] [filter] | flows [filter] | statebus [filter] [limit] | classes [filter] [limit] | "
             "dossier <script> | health [filter] | table <module> [key-filter] [limit] | search <regex> [limit] | "
@@ -49,6 +54,16 @@ def run_cli_query(workspace: str | Path, subargs: list[str]) -> int:
         depth = int(rest[1]) if len(rest) > 1 else 3
         direction = rest[2] if len(rest) > 2 else "both"
         out = index.analyze_impact(rest[0], depth, direction)
+    elif cmd in {"uimap", "ui", "gui"}:
+        out = index.get_ui_map(rest[0] if rest else "", int(rest[1]) if len(rest) > 1 else 30)
+    elif cmd in {"diff", "update-diff"}:
+        if not rest:
+            out = index.get_update_diff("", as_md)
+        else:
+            out = semantic_diff_workspaces(rest[0], workspace)
+            if as_md:
+                print(format_diff_markdown(out))
+                return 0
     elif cmd in {"remote", "remotes", "protocol"}:
         out = index.get_remote_protocol(rest[0] if rest else "", int(rest[1]) if len(rest) > 1 else 10)
     elif cmd in {"callers", "deep-callers", "chain"}:

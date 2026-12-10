@@ -10,6 +10,7 @@ from .analyzer import _clean_inline
 from .diagrams import build_graphs_markdown
 from .graph import _is_library_node, _subsystem_name
 from .model import FORMAT, HEADER_LINES, PAGE_BYTES, VERSION, RefError, digest, json_bytes, md, safe_name, shorten, shorten_path, utf16_len
+from .ui_map import render_ui_map_markdown
 
 
 def _disambiguate_remote_labels(paths, limit=28):
@@ -155,7 +156,7 @@ def render(directory, export, graph, hashes):
 
     unresolved_entries = [f"## {md(export.nodes[item['script']].logical)}:{item['line']}\n\n{item['kind']}: {md(item['reason'])}\n\n<pre>{html.escape(item['code'])}</pre>" for item in graph["unresolved"]]
     unresolved_pages = pages(directory, "unresolved/list", "Tham chiếu chưa nối được", unresolved_entries)
-    write_file(directory, "UNRESOLVED.md", f"# Unresolved\n\n{len(graph['unresolved'])} mục. [Tất cả, kèm code và dòng gốc]({quote(unresolved_pages[0])}).\n\nKhông đoán đích; không chạy mã để tìm đích.\n")
+    write_file(directory, "UNRESOLVED.md", f"# Unresolved\n\n{len(graph['unresolved'])} items. [All entries with source lines and reasons]({quote(unresolved_pages[0])}).\n\nTargets are never guessed and code is never executed.\n")
 
     change_entries = []
     for item in graph["changes"]:
@@ -432,9 +433,9 @@ def render(directory, export, graph, hashes):
         "2. [GRAPHS.md](GRAPHS.md) — Verified Mermaid architecture graphs (Subsystems, Remote Network Topology, State Bus Dataflow).\n"
         "3. [FLOWS.md](FLOWS.md) — End-to-end Input/UI/Loop -> Remote chains, cross-module call graph hotspots, and combat/physics signals.\n"
         "4. [PROTOCOL.md](PROTOCOL.md) — Client/server remote contracts, literal command strings, payload shapes, and handler signatures.\n"
-        "5. [STATE-BUS.md](STATE-BUS.md) · [CLASSES.md](CLASSES.md) — Reactive Attribute/Tag Writer->Reader XREFs & OOP metatable class catalog.\n"
+        "5. [STATE-BUS.md](STATE-BUS.md) · [CLASSES.md](CLASSES.md) · [UI-MAP.md](UI-MAP.md) — Attribute/Tag XREFs, OOP classes & ScreenGui->Remote map.\n"
         "6. [MECHANICS.md](MECHANICS.md) — CollectionService tags, runtime attributes, controls/keybinds, RunService loops, and config tables.\n"
-        "7. [AGENT-QUICKSTART.md](AGENT-QUICKSTART.md) — 18-tool MCP server (`--mcp`) & sub-second CLI (`--query`, `--polish`, `--inspect-bytecode`).\n"
+        "7. [AGENT-QUICKSTART.md](AGENT-QUICKSTART.md) — 20-tool MCP server (`--mcp`) & sub-second CLI (`--query`, `--polish`, `--inspect-bytecode`, `--diff`).\n"
         "8. [REMOTES.md](REMOTES.md) · [INDEX.md](INDEX.md) · [CHANGES.md](CHANGES.md) · [UNRESOLVED.md](UNRESOLVED.md).\n\n"
     )
     brain_lines = []
@@ -706,6 +707,21 @@ def render(directory, export, graph, hashes):
         build_graphs_markdown(export, graph, _subsystem_name, _is_library_node, bounded_preview),
     )
 
+    # --- AI-Agent Suite: UI-MAP.md (ScreenGui -> Button -> Script -> Remote Map) ---
+    write_file(
+        directory,
+        "UI-MAP.md",
+        render_ui_map_markdown(
+            graph.get("uiMap") or [],
+            md,
+            quote,
+            shorten_path,
+            _clean_inline,
+            _disambiguate_remote_labels,
+            bounded_preview,
+        ),
+    )
+
     # --- AI-Agent Suite: mcp-config.json & AGENT-QUICKSTART.md ---
     exe_cmd = str(getattr(export, "tui_exe", None) or "potassium-rojo-tui.exe").replace("\\", "/")
     ws_path = str(export.root.resolve()).replace("\\", "/")
@@ -722,7 +738,7 @@ def render(directory, export, graph, hashes):
     write_file(directory, "mcp-config.json", json.dumps(mcp_cfg, ensure_ascii=False, indent=2) + "\n")
 
     quickstart = (
-        "# AI Agent Quickstart (18-Tool MCP, Verified Graphs & Bytecode Intel)\n\n"
+        "# AI Agent Quickstart (20-Tool MCP, Verified Graphs, UI Map & Semantic Diff)\n\n"
         "This workspace includes an indexed static knowledge graph (`graph.json`), verified Mermaid diagrams (`GRAPHS.md`), "
         "and auto-provisioned MCP configs for all major AI agents.\n\n"
         "## 1. Auto-Configured MCP Files (Zero Setup)\n\n"
@@ -738,10 +754,10 @@ def render(directory, export, graph, hashes):
         "```json\n"
         + json.dumps(mcp_cfg, ensure_ascii=False, indent=2)
         + "\n```\n\n"
-        "Exposed MCP tools (18): `get_game_brain`, `get_feature_clusters`, `render_subgraph`, `find_shortest_path`, "
-        "`analyze_impact`, `get_remote_protocol`, `find_remote_callers_deep`, `trace_dependencies`, `get_mechanics`, "
-        "`get_execution_flows`, `get_state_bus`, `get_classes`, `get_script_dossier`, `get_decompile_health`, "
-        "`find_symbol`, `inspect_data_table`, `search_scripts`, `read_script_lines`.\n\n"
+        "Exposed MCP tools (20): `get_game_brain`, `get_feature_clusters`, `render_subgraph`, `find_shortest_path`, "
+        "`analyze_impact`, `get_ui_map`, `get_update_diff`, `get_remote_protocol`, `find_remote_callers_deep`, "
+        "`trace_dependencies`, `get_mechanics`, `get_execution_flows`, `get_state_bus`, `get_classes`, "
+        "`get_script_dossier`, `get_decompile_health`, `find_symbol`, `inspect_data_table`, `search_scripts`, `read_script_lines`.\n\n"
         "## 3. Token-Minimal CLI Queries, Graphs, Polishing & Bytecode CFG\n\n"
         "```powershell\n"
         f'"{exe_cmd}" --query "{ws_path}" graph <target> 2 mermaid\n'
@@ -755,7 +771,7 @@ def render(directory, export, graph, hashes):
         f'"{exe_cmd}" --inspect-bytecode <file.bin> [--cfg] [--json]\n'
         "```\n\n"
         "## 4. Fast Reading Order (Zero Tooling Needed)\n\n"
-        "- [GAME-BRAIN.md](GAME-BRAIN.md) · [GRAPHS.md](GRAPHS.md) · [FLOWS.md](FLOWS.md) · [PROTOCOL.md](PROTOCOL.md) · "
+        "- [GAME-BRAIN.md](GAME-BRAIN.md) · [GRAPHS.md](GRAPHS.md) · [UI-MAP.md](UI-MAP.md) · [FLOWS.md](FLOWS.md) · [PROTOCOL.md](PROTOCOL.md) · "
         "[STATE-BUS.md](STATE-BUS.md) · [CLASSES.md](CLASSES.md) · [MECHANICS.md](MECHANICS.md)\n\n"
         "## 5. Re-Indexing & Remote Spy Log Correlation\n\n"
         f'`"{exe_cmd}" --reindex "{ws_path}" --spy-log <remote_spy_log.jsonl>`\n'
@@ -788,7 +804,7 @@ def render(directory, export, graph, hashes):
         write_file(directory, node.readable, body)
     write_file(directory, "graph.json", json_bytes(graph))
     write_file(directory, "hashes.json", json_bytes(hashes))
-    for name in ("INDEX.md", "REMOTES.md", "CHANGES.md", "GAME-BRAIN.md", "GRAPHS.md", "PROTOCOL.md", "MECHANICS.md", "FLOWS.md", "STATE-BUS.md", "CLASSES.md", "AGENT-QUICKSTART.md"):
+    for name in ("INDEX.md", "REMOTES.md", "CHANGES.md", "GAME-BRAIN.md", "GRAPHS.md", "UI-MAP.md", "PROTOCOL.md", "MECHANICS.md", "FLOWS.md", "STATE-BUS.md", "CLASSES.md", "AGENT-QUICKSTART.md"):
         if (directory / name).stat().st_size > PAGE_BYTES:
             raise RefError(f"Summary {name} exceeds the 10000-byte document budget")
     actual = sum(1 for path in (directory / "readable").rglob("*.luau") if path.is_file()) if export.scripts else 0

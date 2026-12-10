@@ -196,6 +196,14 @@ class Resolver:
                 mod_exports = self.export.module_exports.get(owner.value)
                 if mod_exports and name in mod_exports:
                     return mod_exports[name]
+                remote_folder = getattr(self.export, "module_remote_folders", {}).get(owner.value)
+                if remote_folder is not None:
+                    res = self.child(Resolved("node", remote_folder), name)
+                    if res.kind in {"node", "missing_child"}:
+                        return Resolved(res.kind, res.value, reason="proxy-remote-registry")
+                autoload = getattr(self.export, "module_autoload_children", {}).get(owner.value)
+                if autoload and name in autoload:
+                    return Resolved("module", autoload[name])
                 return Resolved("module_member", (owner.value, name))
             if owner.kind == "module_subtable":
                 if isinstance(owner.value, dict) and name in owner.value:

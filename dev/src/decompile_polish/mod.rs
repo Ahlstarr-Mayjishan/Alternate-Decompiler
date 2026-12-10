@@ -6,6 +6,7 @@
 //! - `cleanup`: non-destructive `string.char(...)` decoding annotations & quality metrics.
 
 pub mod cleanup;
+pub mod deobf;
 pub mod lexer;
 pub mod renamer;
 pub mod types;
@@ -13,13 +14,14 @@ pub mod types;
 use cleanup::{
     SourceQualityMetrics, annotate_string_char_calls, compute_readability_score, detect_provenance,
 };
+use deobf::{ObfuscationFingerprint, annotate_obfuscated_literals, detect_obfuscation_fingerprint};
 use lexer::tokenize;
 use renamer::rename_anonymous_locals;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use types::{InferredFunctionSig, infer_function_signatures};
+use types::{InferredFunctionSig, infer_function_signatures, inject_inferred_param_comments};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -28,6 +30,8 @@ pub struct PolishResult {
     pub changed: bool,
     pub renames: BTreeMap<String, String>,
     pub inferred_signatures: Vec<InferredFunctionSig>,
+    pub obfuscation: ObfuscationFingerprint,
+    pub decoded_obfuscated_literals: usize,
     pub metrics: SourceQualityMetrics,
 }
 
@@ -38,6 +42,8 @@ pub struct BatchPolishSummary {
     pub files_modified: usize,
     pub total_renames: usize,
     pub total_decoded_string_chars: usize,
+    pub total_decoded_obf_literals: usize,
+    pub obfuscated_files: usize,
     pub average_readability_score: f64,
     pub provenance_counts: BTreeMap<String, usize>,
     pub top_renamed_files: Vec<FilePolishEntry>,
@@ -55,8 +61,14 @@ pub struct FilePolishEntry {
 
 /// Polish one decompiled Luau source string cleanly and idempotently.
 pub fn polish_luau_source(source: &str) -> PolishResult {
+    polish_luau_source_with_options(source, false)
+}
+
+/// Polish one decompiled Luau source string, optionally inserting `-- @inferred-params` annotations.
+pub fn polish_luau_source_with_options(source: &str, annotate_types: bool) -> PolishResult {
     let provenance = detect_provenance(source);
     let total_lines = source.lines().count();
+    let obfuscation = detect_obfuscation_fingerprint(source);
     let tokens = tokenize(source);
     let renamed = rename_anonymous_locals(source, &tokens);
     let tokens_after = if renamed.renames.is_empty() {
@@ -64,9 +76,26 @@ pub fn polish_luau_source(source: &str) -> PolishResult {
     } else {
         tokenize(&renamed.source)
     };
-    let (final_src, decoded_string_chars) =
+    let (after_sc, decoded_string_chars) =
         annotate_string_char_calls(&renamed.source, &tokens_after);
-    let inferred_signatures = infer_function_signatures(&renamed.source, &tokens_after);
+    let tokens_after_sc = if decoded_string_chars > 0 {
+        tokenize(&after_sc)
+    } else {
+        tokens_after
+    };
+    let (after_obf, decoded_obfuscated_literals) =
+        annotate_obfuscated_literals(&after_sc, &tokens_after_sc);
+    let tokens_after_obf = if decoded_obfuscated_literals > 0 {
+        tokenize(&after_obf)
+    } else {
+        tokens_after_sc
+    };
+    let inferred_signatures = infer_function_signatures(&after_obf, &tokens_after_obf);
+    let final_src = if annotate_types {
+        inject_inferred_param_comments(&after_obf, &inferred_signatures).0
+    } else {
+        after_obf
+    };
     let remaining_anon = renamed
         .anon_local_decls
         .saturating_sub(renamed.renames.len());
@@ -78,6 +107,8 @@ pub fn polish_luau_source(source: &str) -> PolishResult {
         changed,
         renames: renamed.renames.clone(),
         inferred_signatures,
+        obfuscation,
+        decoded_obfuscated_literals,
         metrics: SourceQualityMetrics {
             provenance: provenance.to_owned(),
             total_lines,
@@ -130,6 +161,15 @@ pub fn polish_path(
     out_dir: Option<&Path>,
     in_place: bool,
 ) -> Result<BatchPolishSummary, String> {
+    polish_path_with_options(input, out_dir, in_place, false)
+}
+
+pub fn polish_path_with_options(
+    input: &Path,
+    out_dir: Option<&Path>,
+    in_place: bool,
+    annotate_types: bool,
+) -> Result<BatchPolishSummary, String> {
     if in_place && out_dir.is_some() {
         return Err("Specify either --in-place or --out, not both".into());
     }
@@ -140,6 +180,8 @@ pub fn polish_path(
     let mut files_modified = 0usize;
     let mut total_renames = 0usize;
     let mut total_decoded = 0usize;
+    let mut total_obf_decoded = 0usize;
+    let mut obfuscated_files = 0usize;
     let mut score_sum = 0u64;
     let mut provenance_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut entries: Vec<FilePolishEntry> = Vec::new();
@@ -147,13 +189,17 @@ pub fn polish_path(
     for path in &files {
         let raw = fs::read_to_string(path)
             .map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
-        let res = polish_luau_source(&raw);
+        let res = polish_luau_source_with_options(&raw, annotate_types);
         *provenance_counts
             .entry(res.metrics.provenance.clone())
             .or_insert(0) += 1;
         score_sum += res.metrics.readability_score as u64;
         total_renames += res.metrics.renamed_count;
         total_decoded += res.metrics.decoded_string_chars;
+        total_obf_decoded += res.decoded_obfuscated_literals;
+        if res.obfuscation.detected {
+            obfuscated_files += 1;
+        }
 
         if res.changed {
             files_modified += 1;
@@ -224,6 +270,8 @@ pub fn polish_path(
         files_modified,
         total_renames,
         total_decoded_string_chars: total_decoded,
+        total_decoded_obf_literals: total_obf_decoded,
+        obfuscated_files,
         average_readability_score: avg,
         provenance_counts,
         top_renamed_files: entries,
@@ -330,5 +378,37 @@ end"#;
         assert_eq!(by_name.get("p2"), Some(&"RemoteEvent"));
         assert_eq!(by_name.get("p3"), Some(&"Instance"));
         assert_eq!(by_name.get("p4"), Some(&"Instance"));
+
+        let annotated = polish_luau_source_with_options(input, true);
+        assert!(annotated.source.contains("-- @inferred-params p1: { ID, Owned, Tokens }, p2: RemoteEvent, p3: Instance, p4: Instance"));
+        // Idempotent when run twice
+        let annotated2 = polish_luau_source_with_options(&annotated.source, true);
+        assert_eq!(annotated2.source, annotated.source);
+    }
+
+    #[test]
+    fn detects_obfuscation_fingerprint_and_decodes_byte_escapes_and_bxor() {
+        let input = r#"-- This file was protected using MoonSec V3
+local s = "\072\101\108\108\111"
+local h = "\x57\x6f\x72\x6c\x64"
+local k = bit32.bxor(0x41, 0x20)
+local function dispatch(p1, p2)
+    p1:FireServer(p2.Name, p2.Damage)
+end
+return s, h, k, dispatch
+"#;
+        let res = polish_luau_source_with_options(input, true);
+        assert!(res.obfuscation.detected);
+        assert_eq!(res.obfuscation.family, "MoonSec");
+        assert_eq!(res.decoded_obfuscated_literals, 3);
+        assert!(res.source.contains("--[[ \"Hello\" ]]"));
+        assert!(res.source.contains("--[[ \"World\" ]]"));
+        assert!(
+            res.source
+                .contains("-- @inferred-params p1: RemoteEvent, p2: { Damage, Name }")
+        );
+        assert!(res.source.contains("--[[ 97 'a' ]]"));
+        let res2 = polish_luau_source(&res.source);
+        assert!(!res2.changed);
     }
 }

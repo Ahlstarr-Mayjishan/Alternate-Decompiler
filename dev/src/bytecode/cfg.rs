@@ -66,12 +66,13 @@ fn branch_info(code: &[u32], pc: usize, decode_key: u16) -> (Option<usize>, bool
     match op {
         // RETURN (22): terminates block, no fallthrough
         22 => (None, false, false),
-        // JUMP (23), JUMPBACK (24): unconditional relative jump (d)
-        23 | 24 => (target_from(d), false, true),
+        // JUMP (23), JUMPBACK (24), FORGPREP_INEXT (59), FORGPREP_NEXT (61), FORGPREP (76):
+        // unconditional relative jump (d)
+        23 | 24 | 59 | 61 | 76 => (target_from(d), false, true),
         // JUMPX (67): unconditional relative jump (e)
         67 => (target_from(e), false, true),
-        // Conditional jumps (d)
-        25..=32 | 56..=60 | 62 | 76..=80 => (target_from(d), true, true),
+        // Conditional jumps (d): JUMPIF*, FORNPREP (56), FORNLOOP (57), FORGLOOP (58), JUMPXEQK* (77..=80)
+        25..=32 | 56..=58 | 77..=80 => (target_from(d), true, true),
         // Non-branching
         _ => {
             let _ = next_pc;

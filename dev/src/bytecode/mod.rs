@@ -10,6 +10,7 @@ pub mod analysis;
 pub mod cfg;
 pub mod container;
 pub mod disasm;
+pub mod hlil;
 pub mod opcodes;
 pub mod parser;
 
@@ -20,6 +21,7 @@ pub use analysis::{
 pub use cfg::{BasicBlock, ProtoCfg, build_proto_cfg, format_cfg_comments};
 pub use container::{BytecodeContainer, is_valid_luau_version, normalize_bytecode, xxh32};
 pub use disasm::render_disasm_fallback;
+pub use hlil::{compute_dominators, detect_natural_loops, render_hlil_comments};
 pub use opcodes::{detect_decode_key, reconstruct_static_links};
 pub use parser::{LuauChunk, LuauConst, LuauProto, parse_chunk};
 
@@ -101,6 +103,10 @@ mod tests {
         let main_cfg = build_proto_cfg(&chunk.protos[chunk.main_proto as usize], key, 64);
         assert!(main_cfg.block_count >= 1);
         assert!(main_cfg.blocks.iter().any(|b| !b.lifted_ops.is_empty()));
+        let proto0_cfg = build_proto_cfg(&chunk.protos[0], key, 64);
+        let hlil = render_hlil_comments(&proto0_cfg, 16);
+        assert!(hlil.contains("HLIL proto#0"));
+        assert!(hlil.contains("while "));
     }
 
     #[test]

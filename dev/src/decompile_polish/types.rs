@@ -320,3 +320,51 @@ pub fn infer_function_signatures(src: &str, tokens: &[Token]) -> Vec<InferredFun
     }
     results
 }
+
+/// Insert non-destructive `-- @inferred-params ...` comments above untyped functions
+/// (strictly idempotent — skips functions that already have an `@inferred-params` line above them).
+pub fn inject_inferred_param_comments(src: &str, sigs: &[InferredFunctionSig]) -> (String, usize) {
+    if sigs.is_empty() {
+        return (src.to_owned(), 0);
+    }
+    let mut by_line: BTreeMap<usize, &InferredFunctionSig> = BTreeMap::new();
+    for sig in sigs {
+        if !sig.name.starts_with("<anon@") {
+            by_line.entry(sig.line).or_insert(sig);
+        }
+    }
+    if by_line.is_empty() {
+        return (src.to_owned(), 0);
+    }
+    let lines: Vec<&str> = src.lines().collect();
+    let mut out = String::with_capacity(src.len() + by_line.len() * 64);
+    let mut inserted = 0usize;
+    for (idx, line) in lines.iter().enumerate() {
+        let lineno = idx + 1;
+        if let Some(sig) = by_line.get(&lineno) {
+            let prev_has_tag = idx > 0 && lines[idx - 1].contains("@inferred-params");
+            if !prev_has_tag {
+                let indent: String = line
+                    .chars()
+                    .take_while(|c| *c == ' ' || *c == '\t')
+                    .collect();
+                let summary: Vec<String> = sig
+                    .params
+                    .iter()
+                    .map(|p| format!("{}: {}", p.name, p.inferred_type))
+                    .collect();
+                out.push_str(&indent);
+                out.push_str("-- @inferred-params ");
+                out.push_str(&summary.join(", "));
+                out.push('\n');
+                inserted += 1;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !src.ends_with('\n') && out.ends_with('\n') {
+        out.pop();
+    }
+    (out, inserted)
+}

@@ -61,11 +61,12 @@ fn main() {
             "potassium-rojo-tui [--no-tovek] [--no-tovek-update] [--workspace <folder> | --input <file> | <file>]\n\
              potassium-rojo-tui --inspect <file-or-export-folder>\n\
              potassium-rojo-tui --inspect-bytecode <file.bin|file.luac> [--cfg] [--json]\n\
-             potassium-rojo-tui --polish <file-or-workspace> [--in-place | --out <dir>] [--json]\n\
-             potassium-rojo-tui --convert [--no-tovek] [--no-tovek-update] <input> <empty-output-folder> [project-name]\n\
-             potassium-rojo-tui --convert-native [--no-tovek] [--no-tovek-update] <native-export-dir> <empty-output-folder> [project-name]\n\
+             potassium-rojo-tui --polish <file-or-workspace> [--in-place | --out <dir>] [--annotate-types] [--json]\n\
+             potassium-rojo-tui --diff <old-workspace> <new-workspace> [--compact | --md]\n\
+             potassium-rojo-tui --convert [--no-tovek] [--no-tovek-update] [--polish] [--annotate-types] <input> <empty-output-folder> [project-name]\n\
+             potassium-rojo-tui --convert-native [--no-tovek] [--no-tovek-update] [--polish] [--annotate-types] <native-export-dir> <empty-output-folder> [project-name]\n\
              potassium-rojo-tui --reindex <converted-workspace> [--spy-log <log.jsonl>] [--previous <old-ws>] [--watch <file>]\n\
-             potassium-rojo-tui --query <converted-workspace> <overview|clusters|graph|path|impact|remote|callers|trace|symbol|table|mechanic|flows|statebus|classes|dossier|health|search|slice> [args...] [--compact]\n\
+             potassium-rojo-tui --query <converted-workspace> <overview|clusters|graph|path|impact|uimap|diff|remote|callers|trace|symbol|table|mechanic|flows|statebus|classes|dossier|health|search|slice> [args...] [--compact]\n\
              potassium-rojo-tui --mcp <converted-workspace>\n\
              potassium-rojo-tui --setup-mcp <converted-workspace>\n\
              potassium-rojo-tui --update-tovek [--check]"
@@ -122,11 +123,15 @@ fn main() {
                             "{}",
                             rbxl_script_extractor::bytecode::format_report_text(&report)
                         );
-                        println!("\nControl-Flow Graph (MLIL Basic Blocks):");
+                        println!("\nStructured HLIL & Control-Flow Graph:");
                         for cfg in &cfgs {
                             print!(
                                 "{}",
-                                rbxl_script_extractor::bytecode::format_cfg_comments(cfg, 24)
+                                rbxl_script_extractor::bytecode::render_hlil_comments(cfg, 24)
+                            );
+                            print!(
+                                "{}",
+                                rbxl_script_extractor::bytecode::format_cfg_comments(cfg, 16)
                             );
                         }
                     }
@@ -161,12 +166,15 @@ fn main() {
     }
     if raw_args.first().is_some_and(|a| a == "--polish") {
         if raw_args.len() < 2 {
-            eprintln!("--polish requires <file-or-workspace> [--in-place | --out <dir>] [--json]");
+            eprintln!(
+                "--polish requires <file-or-workspace> [--in-place | --out <dir>] [--annotate-types] [--json]"
+            );
             std::process::exit(2);
         }
         let target = std::path::PathBuf::from(&raw_args[1]);
         let mut in_place = false;
         let mut as_json = false;
+        let mut annotate_types = false;
         let mut out_dir: Option<std::path::PathBuf> = None;
         let mut idx = 2usize;
         while idx < raw_args.len() {
@@ -178,6 +186,10 @@ fn main() {
                 }
                 "--json" => {
                     as_json = true;
+                    idx += 1;
+                }
+                "--annotate-types" => {
+                    annotate_types = true;
                     idx += 1;
                 }
                 "--out" => {
@@ -194,10 +206,11 @@ fn main() {
                 }
             }
         }
-        match rbxl_script_extractor::decompile_polish::polish_path(
+        match rbxl_script_extractor::decompile_polish::polish_path_with_options(
             &target,
             out_dir.as_deref(),
             in_place,
+            annotate_types,
         ) {
             Ok(summary) => {
                 if as_json {
@@ -214,11 +227,12 @@ fn main() {
                         "dry-run audit"
                     };
                     println!(
-                        "Polish ({mode}): scanned={} files, modified={}, renamed={} vars, decoded_string_char={}, avg_readability={:.1}/100",
+                        "Polish ({mode}): scanned={} files, modified={}, renamed={} vars, decoded_literals={}, obfuscated_files={}, avg_readability={:.1}/100",
                         summary.files_scanned,
                         summary.files_modified,
                         summary.total_renames,
-                        summary.total_decoded_string_chars,
+                        summary.total_decoded_string_chars + summary.total_decoded_obf_literals,
+                        summary.obfuscated_files,
                         summary.average_readability_score
                     );
                     if !summary.provenance_counts.is_empty() {
@@ -242,6 +256,23 @@ fn main() {
                 }
                 return;
             }
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if raw_args.first().is_some_and(|a| a == "--diff") {
+        if raw_args.len() < 3 {
+            eprintln!("--diff requires <old-workspace> <new-workspace> [--compact | --md]");
+            std::process::exit(2);
+        }
+        let mut extra = vec![std::ffi::OsString::from("diff"), raw_args[1].clone()];
+        for flag in raw_args.iter().skip(3) {
+            extra.push(flag.clone());
+        }
+        match reference::run_query_or_mcp("query", std::path::Path::new(&raw_args[2]), &extra) {
+            Ok(code) => std::process::exit(code),
             Err(err) => {
                 eprintln!("{err}");
                 std::process::exit(1);
@@ -369,12 +400,18 @@ fn main() {
 
     let mut tovek_enabled = true;
     let mut tovek_auto_update = true;
+    let mut polish_enabled = false;
+    let mut annotate_types = false;
     let mut args = Vec::new();
     for arg in raw_args {
         if arg == "--no-tovek" {
             tovek_enabled = false;
         } else if arg == "--no-tovek-update" {
             tovek_auto_update = false;
+        } else if arg == "--polish" {
+            polish_enabled = true;
+        } else if arg == "--annotate-types" {
+            annotate_types = true;
         } else {
             args.push(arg);
         }
@@ -398,6 +435,8 @@ fn main() {
             &name,
             tovek_enabled,
             tovek_auto_update,
+            polish_enabled,
+            annotate_types,
         );
     }
 

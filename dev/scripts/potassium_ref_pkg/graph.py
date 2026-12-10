@@ -4,9 +4,10 @@ import json
 import os
 from pathlib import Path
 import re
-from .analyzer import _clean_inline, _extract_module_static_exports, analyze_script
+from .analyzer import _clean_inline, _extract_module_proxy_behaviors, _extract_module_static_exports, analyze_script
 from .model import FORMAT, HEADER_LINES, REMOTES, SCRIPTS, VERSION, RefError, no_links, read_bytes, read_json, regular
 from .semantics import aggregate_semantics
+from .ui_map import build_ui_map
 
 def logical_key(node):
     return json.dumps([list(node.segments), list(node.ancestry)], ensure_ascii=False, separators=(",", ":"))
@@ -327,13 +328,21 @@ def build_graph(export, watch, previous, spy_events=None):
     all_module_calls = []
     per_script_mech = {}
 
-    # Pass 0: populate static exported constants & Instance references from ModuleScripts (reuses parse_cache).
+    # Pass 0: populate static exported constants, Instance references, and metatable-proxy
+    # behaviors (module auto-loaders & remote registry folders) from ModuleScripts.
     export.module_exports = {}
+    export.module_autoload_children = {}
+    export.module_remote_folders = {}
     for node in export.scripts:
         if node.cls == "ModuleScript" and not node.missing:
             exported = _extract_module_static_exports(export, node, parse_cache)
             if exported:
                 export.module_exports[node.id] = exported
+            autoload, rem_folder = _extract_module_proxy_behaviors(export, node, parse_cache)
+            if autoload:
+                export.module_autoload_children[node.id] = autoload
+            if rem_folder is not None:
+                export.module_remote_folders[node.id] = rem_folder
 
     for node in export.scripts:
         analysis, proto_events, mech = analyze_script(export, node, parse_cache)
@@ -577,6 +586,7 @@ def build_graph(export, watch, previous, spy_events=None):
             if cur in scripts and scripts[cur].get("exports"):
                 sdata["exports"] = list(scripts[cur]["exports"])
     sem_bundle = aggregate_semantics(export, scripts, hubs, clone_to_canonical, _is_library_node)
+    ui_map = build_ui_map(export, scripts, flows, sem_bundle["stateBus"], clone_to_canonical)
     mech_loops.sort(key=lambda x: (x["api"], export.nodes[x["script"]].logical, x["line"]))
     mech_tables.sort(key=lambda x: (x["isLibrary"], -x["entries"], x["logicalPath"], x["id"]))
     mechanics = {
@@ -595,6 +605,7 @@ def build_graph(export, watch, previous, spy_events=None):
              "remotes": remotes, "protocol": protocol, "hubs": hubs, "mechanics": mechanics,
              "stateBus": sem_bundle["stateBus"], "classes": sem_bundle["classes"],
              "assetXrefs": sem_bundle["assetXrefs"], "decompileHealth": sem_bundle["decompileHealth"],
+             "uiMap": ui_map,
              "moduleCalls": all_module_calls, "flows": flows,
              "dedup": {"runtimeClones": len(clone_to_canonical), "canonicalMap": clone_to_canonical},
              "unresolved": unresolved, "stats": stats, "watch": watch,

@@ -285,6 +285,8 @@ pub(crate) fn run_cli_convert(
     name: &str,
     tovek_enabled: bool,
     tovek_auto_update: bool,
+    polish_enabled: bool,
+    annotate_types: bool,
 ) -> ! {
     let application = env::current_exe()
         .ok()
@@ -301,6 +303,28 @@ pub(crate) fn run_cli_convert(
     ) {
         Ok(message) => {
             println!("{message}");
+            if polish_enabled {
+                match rbxl_script_extractor::decompile_polish::polish_path_with_options(
+                    output,
+                    None,
+                    true,
+                    annotate_types,
+                ) {
+                    Ok(summary) => {
+                        println!(
+                            "Polished workspace: modified {}/{} scripts, renamed {} vars, decoded {} obf literals (avg readability {:.1}/100)",
+                            summary.files_modified,
+                            summary.files_scanned,
+                            summary.total_renames,
+                            summary.total_decoded_string_chars + summary.total_decoded_obf_literals,
+                            summary.average_readability_score
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!("Polish warning (continuing with unpolished sources): {err}");
+                    }
+                }
+            }
             let mut log = match rbxl_script_extractor::diagnostics::TaskLog::create(
                 &application,
                 input,

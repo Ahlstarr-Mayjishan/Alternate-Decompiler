@@ -8,18 +8,20 @@
 ```text
 dev/
 ├── src/
-│   ├── bytecode/                 # Luau container + bytecode intelligence + CFG/MLIL
+│   ├── bytecode/                 # Luau container + bytecode intelligence + CFG/MLIL/HLIL
 │   │   ├── container.rs          # XXH32, RSB1 (plain/scrambled) & Zstd unpacking
 │   │   ├── parser.rs             # Luau v3-v14 binary chunk & proto parser
 │   │   ├── opcodes.rs            # Opcode table, decode-key, cross-proto upvalue symbolic recovery
 │   │   ├── cfg.rs                # Binary Ninja/Ghidra-style Basic-Block CFG & MLIL lifter
+│   │   ├── hlil.rs               # Dominator tree, natural loops & structured pseudo-Luau HLIL
 │   │   ├── analysis.rs           # Structured BytecodeReport & obfuscation diagnostics
-│   │   ├── disasm.rs             # Pass 4 Luau disassembly, CFG MLIL & `if false` link stubs
+│   │   ├── disasm.rs             # Pass 4 Luau disassembly, HLIL/CFG & `if false` link stubs
 │   │   └── mod.rs                # Public facade & unit tests
 │   ├── decompile_polish/         # Scope-safe offline decompiler post-processor (--polish)
 │   │   ├── lexer.rs              # Lossless Luau token scanner
 │   │   ├── renamer.rs            # Collision-proof, shadow-proof semantic local renamer
-│   │   ├── types.rs              # Hex-Rays-style backward usage parameter type/shape inference
+│   │   ├── types.rs              # Hex-Rays-style backward usage param type/shape inference + @inferred-params
+│   │   ├── deobf.rs              # Obfuscator fingerprinting + decimal/hex byte-escape & bit32.bxor decoder
 │   │   ├── cleanup.rs            # Non-destructive string.char annotations & quality metrics
 │   │   └── mod.rs                # Single-file & workspace polisher + unit tests
 │   ├── tovek/                    # Offline decompiler orchestration

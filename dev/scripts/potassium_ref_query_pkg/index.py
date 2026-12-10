@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+from .diff_engine import format_diff_markdown, semantic_diff_workspaces
 from .graph_ops import TypedGraph
 import stat
 
@@ -814,5 +815,46 @@ class GameRefIndex:
         include_libraries: bool = False,
     ) -> dict:
         return self._typed_graph().analyze_impact(query, depth, direction, include_libraries)
+
+    def get_ui_map(self, query: str = "", limit: int = 30) -> dict:
+        """Query ScreenGui -> Button -> Script -> Remote hierarchy."""
+        ui_map = self.graph.get("uiMap") or []
+        q = query.strip().lower()
+        lim = max(1, min(int(limit), 80))
+        matched = []
+        for g in ui_map:
+            if not q:
+                matched.append(g)
+                continue
+            if (
+                q in g.get("screenGui", "").lower()
+                or any(q in r.lower() for r in g.get("remotesSent", []))
+                or any(q in b.lower() for b in g.get("staticButtons", []))
+                or any(q in (b.get("name", "") + " " + b.get("text", "")).lower() for b in g.get("liveButtons", []))
+                or any(q in sc.get("logicalPath", "").lower() for sc in g.get("scripts", []))
+            ):
+                matched.append(g)
+        return {
+            "query": query,
+            "screenGuiTotal": len(ui_map),
+            "count": len(matched[:lim]),
+            "screenGuis": matched[:lim],
+        }
+
+    def get_update_diff(self, old_workspace: str = "", as_markdown: bool = False) -> dict:
+        """Compute semantic game update diff against an older converted workspace."""
+        if not old_workspace.strip():
+            # Fallback to current workspace's built-in CHANGES snapshot summary
+            changes = self.graph.get("changes") or []
+            return {
+                "mode": "embedded-changes",
+                "comparisonProvided": bool(self.graph.get("comparisonProvided")),
+                "changeCount": len(changes),
+                "changes": changes[:60],
+            }
+        diff = semantic_diff_workspaces(old_workspace, self.workspace)
+        if as_markdown:
+            diff["markdown"] = format_diff_markdown(diff)
+        return diff
 
 

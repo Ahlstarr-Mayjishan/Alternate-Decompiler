@@ -342,6 +342,10 @@ local function collect(outputDirectory)
 	local bytecodeDirReady = false
 	local bytecodeDirFailed = false
 	local dumpedBytecodeByKey = {}
+	local bytecodeSubdir = if outputDirectory
+		then "bytecode"
+		else (CONFIG.OutputRoot:match("([^/\\]+)$") or "export") .. "_bytecode"
+	local bytecodeParent = if outputDirectory then outputDirectory else CONFIG.OutputRoot:match("^(.*)[/\\][^/\\]+$")
 	local function sanitizeKey(value)
 		local cleaned = tostring(value):gsub("[^%w_%-]", "_")
 		if #cleaned == 0 then
@@ -353,10 +357,16 @@ local function collect(outputDirectory)
 		if bytecodeDirReady then
 			return true
 		end
-		if bytecodeDirFailed or not outputDirectory or not available(api.makefolder) then
+		if bytecodeDirFailed or not available(api.makefolder) then
 			return false
 		end
-		local ok, result = pcall(api.makefolder, outputDirectory .. "/bytecode")
+		if not outputDirectory and CONFIG.DecompileMode ~= "bytecode" then
+			return false
+		end
+		local dirPath = if bytecodeParent and #bytecodeParent > 0
+			then (bytecodeParent .. "/" .. bytecodeSubdir)
+			else bytecodeSubdir
+		local ok, result = pcall(api.makefolder, dirPath)
 		if ok and result ~= false then
 			bytecodeDirReady = true
 			return true
@@ -372,9 +382,12 @@ local function collect(outputDirectory)
 			return nil
 		end
 		local safeKey = sanitizeKey(cacheKey)
-		local relative = "bytecode/" .. safeKey .. ".bin"
+		local relative = bytecodeSubdir .. "/" .. safeKey .. ".bin"
 		if not dumpedBytecodeByKey[safeKey] then
-			local ok = pcall(api.writefile, outputDirectory .. "/" .. relative, bytecode)
+			local fullPath = if bytecodeParent and #bytecodeParent > 0
+				then (bytecodeParent .. "/" .. relative)
+				else relative
+			local ok = pcall(api.writefile, fullPath, bytecode)
 			if not ok then
 				return nil
 			end

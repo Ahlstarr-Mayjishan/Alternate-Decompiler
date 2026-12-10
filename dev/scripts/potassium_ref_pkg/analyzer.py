@@ -2,7 +2,7 @@
 import json
 import re
 from .luau_parser import Expr, Parser, SyntaxIssue
-from .model import CALLBACK_APIS, EVENT_APIS, SEND_APIS, shorten
+from .model import CALLBACK_APIS, EVENT_APIS, REMOTES, SEND_APIS, shorten
 from .resolver import Resolved, Resolver, _ensure_inferred_remote
 
 _TAG_APIS = {"GetTagged", "HasTag", "AddTag", "RemoveTag", "GetInstanceAddedSignal", "GetInstanceRemovedSignal"}
@@ -192,22 +192,26 @@ def analyze_script(export, node, parse_cache=None):
         owner = resolver.resolve(owner_expr)
         if owner.kind in {"table", "module", "module_member", "module_subtable", "literal", "string", "function", "builtin", "game", "local_bindable"}:
             return
-        # Proven ordinary Instance methods called Fire/Invoke/Event are not remotes.
+        is_proxy = owner.reason == "proxy-remote-registry"
+        # Proven ordinary Instance methods called Fire/Invoke/Event are not remotes (unless wrapped by a dual-mode remote proxy).
         if api in {"Fire", "Invoke", "Event", "OnInvoke"} and owner.kind == "node" and export.nodes[owner.value].cls not in accepted:
-            return
+            if not (is_proxy and export.nodes[owner.value].cls in REMOTES):
+                return
         # Bare `.Event` field reads on unknown tables (e.g. `x = tbl.Event` without :Connect) are not proven BindableEvents.
         if mode == "reference" and api == "Event" and owner.kind not in {"node", "missing_child"}:
             return
         result["remoteSites"] += 1
-        if owner.kind == "node" and export.nodes[owner.value].cls in accepted:
-            result["remotes"].append(edge("remote", owner.value, line, api=api, mode=mode, direction=direction))
+        ev_kind = "static-proxy-registry" if is_proxy else "static-source"
+        if owner.kind == "node" and (export.nodes[owner.value].cls in accepted or (is_proxy and export.nodes[owner.value].cls in REMOTES)):
+            result["remotes"].append(edge("remote", owner.value, line, api=api, mode=mode, direction=direction, evidence=ev_kind))
             if proto_extra is not None:
                 proto_events.append({"remote": owner.value, "script": node.id, "line": line,
                                      "api": api, "mode": mode, "direction": direction, **proto_extra})
         elif owner.kind == "missing_child":
             parent_id, parts = owner.value
             ident = _ensure_inferred_remote(export, parent_id, parts, accepted)
-            result["remotes"].append(edge("remote", ident, line, api=api, mode=mode, direction=direction, evidence="static-inferred-child"))
+            inf_ev = "static-proxy-inferred" if is_proxy else "static-inferred-child"
+            result["remotes"].append(edge("remote", ident, line, api=api, mode=mode, direction=direction, evidence=inf_ev))
             if proto_extra is not None:
                 proto_events.append({"remote": ident, "script": node.id, "line": line,
                                      "api": api, "mode": mode, "direction": direction, **proto_extra})
@@ -320,6 +324,26 @@ def analyze_script(export, node, parse_cache=None):
                 result["remotes"].append(edge("remote", ident, call.token.line, api=f"{event_api}:{api}", mode="listen", direction=direction, evidence="static-inferred-child"))
                 proto_events.append({"remote": ident, "script": node.id, "line": call.token.line,
                                      "api": f"{event_api}:{api}", "mode": "listen", "direction": direction,
+                                     "params": fn_params})
+                if owner.kind == "member":
+                    consumed_events.add(owner)
+            elif event.kind == "node" and event.reason == "proxy-remote-registry" and export.nodes[event.value].cls in REMOTES and method:
+                ident = event.value
+                direction = "local" if export.nodes[ident].cls.startswith("Bindable") else "server->client"
+                result["remoteSites"] += 1
+                result["remotes"].append(edge("remote", ident, call.token.line, api=f"Proxy:{api}", mode="listen", direction=direction, evidence="static-proxy-registry"))
+                proto_events.append({"remote": ident, "script": node.id, "line": call.token.line,
+                                     "api": f"Proxy:{api}", "mode": "listen", "direction": direction,
+                                     "params": fn_params})
+                if owner.kind == "member":
+                    consumed_events.add(owner)
+            elif event.kind == "missing_child" and event.reason == "proxy-remote-registry" and method:
+                parent_id, parts = event.value
+                ident = _ensure_inferred_remote(export, parent_id, parts, {"BindableEvent"})
+                result["remoteSites"] += 1
+                result["remotes"].append(edge("remote", ident, call.token.line, api=f"Proxy:{api}", mode="listen", direction="local", evidence="static-proxy-inferred"))
+                proto_events.append({"remote": ident, "script": node.id, "line": call.token.line,
+                                     "api": f"Proxy:{api}", "mode": "listen", "direction": "local",
                                      "params": fn_params})
                 if owner.kind == "member":
                     consumed_events.add(owner)
@@ -459,5 +483,78 @@ def _extract_module_static_exports(export, node, parse_cache):
         return out
 
     return extract_table(root_tbl, 0)
+
+
+def _extract_module_proxy_behaviors(export, node, parse_cache):
+    """Detect universal metatable-proxy ModuleScript patterns statically (zero hardcoding):
+
+    1. Module auto-loader: `setmetatable(M, { __index = ... })` scanning descendant ModuleScripts
+       (e.g. Knit / Aero / Client framework loaders where `Client.Events` -> descendant `Events` ModuleScript).
+    2. Remote-folder registry proxy: `setmetatable(E, { __index = ... })` wrapping
+       `<RemoteFolder>:FindFirstChild(name)` / `:WaitForChild(name)` where `<RemoteFolder>` contains
+       actual Remote/Bindable instances (e.g. `Client.Events.BuyItem:FireServer(...)`).
+    """
+    if node.missing or node.cls != "ModuleScript":
+        return {}, None
+    text = node.text
+    if "__index" not in text or "setmetatable" not in text:
+        return {}, None
+    cached = parse_cache.get(node.sha)
+    if cached is None:
+        return {}, None
+    parser, cached_error = cached
+    if cached_error is not None or parser is None:
+        return {}, None
+
+    autoload = {}
+    if "GetChildren" in text or "GetDescendants" in text or "require" in text:
+        # Walk all descendant ModuleScripts of `node.id` and collect uniquely named children.
+        counts = {}
+        first_id = {}
+        stack = list(export.children.get(node.id, ()))
+        seen = set()
+        while stack:
+            cid = stack.pop()
+            if cid in seen:
+                continue
+            seen.add(cid)
+            cnode = export.nodes.get(cid)
+            if cnode is None:
+                continue
+            if cnode.cls == "ModuleScript":
+                counts[cnode.name] = counts.get(cnode.name, 0) + 1
+                first_id.setdefault(cnode.name, cid)
+            stack.extend(export.children.get(cid, ()))
+        for name, cnt in counts.items():
+            if cnt == 1:
+                autoload[name] = first_id[name]
+
+    remote_folder = None
+    resolver = Resolver(export, node, parser)
+    best = None  # (remote_child_count, folder_id)
+    for call in parser.calls:
+        callee, _, method = call.data
+        if not method or callee.kind != "member":
+            continue
+        owner_expr, api = callee.data
+        if api not in {"FindFirstChild", "WaitForChild"}:
+            continue
+        owner = resolver.resolve(owner_expr)
+        if owner.kind != "node":
+            continue
+        fid = owner.value
+        rem_count = sum(
+            1 for cid in export.children.get(fid, ())
+            if export.nodes[cid].cls in REMOTES
+        )
+        if rem_count > 0:
+            cand = (rem_count, fid)
+            if best is None or cand[0] > best[0] or (cand[0] == best[0] and cand[1] < best[1]):
+                best = cand
+    if best is not None:
+        remote_folder = best[1]
+
+    return autoload, remote_folder
+
 
 

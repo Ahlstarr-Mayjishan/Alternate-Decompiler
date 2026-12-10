@@ -2,6 +2,7 @@
 
 use super::cfg::{build_proto_cfg, format_cfg_comments};
 use super::container::BytecodeContainer;
+use super::hlil::render_hlil_comments;
 use super::opcodes::{
     OPCODE_NAMES, decode_opcode, op_has_aux, reconstruct_static_links, sanitize_comment_line,
 };
@@ -307,7 +308,8 @@ pub fn render_disasm_fallback(
     }
     for idx in cfg_targets {
         let cfg = build_proto_cfg(&chunk.protos[idx], decode_key, 24);
-        out.push_str(&format_cfg_comments(&cfg, 16));
+        out.push_str(&render_hlil_comments(&cfg, 16));
+        out.push_str(&format_cfg_comments(&cfg, 12));
     }
 
     let reconstructed = reconstruct_static_links(chunk, decode_key);
