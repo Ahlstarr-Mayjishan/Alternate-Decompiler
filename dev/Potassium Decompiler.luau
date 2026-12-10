@@ -749,6 +749,7 @@ local function collect(outputDirectory)
 			services = {},
 			runtimeConnections = {},
 			runtimeRemoteBindings = {},
+			verifiedLiveFlows = {},
 			loadedModules = {},
 			runningScripts = {},
 			configValues = {},
@@ -861,7 +862,7 @@ local function collect(outputDirectory)
 			if okGc and type(gcList) == "table" then
 				local seenBind = {}
 				local scanned = 0
-				local function recordRemoteBind(scriptPath, remInst, funcName, lineNum)
+				local function recordRemoteBind(scriptPath, remInst, funcName, lineNum, hasSendApi)
 					if #ctx.runtimeRemoteBindings >= 512 or typeof(remInst) ~= "Instance" then
 						return
 					end
@@ -885,7 +886,43 @@ local function collect(outputDirectory)
 						remoteClass = rCls,
 						funcName = funcName,
 						line = lineNum,
+						hasSendApi = hasSendApi == true,
 					})
+				end
+				local function scanTableForRemotes(tbl, depth, visited, onRemote)
+					if depth > 3 or type(tbl) ~= "table" or visited[tbl] then
+						return
+					end
+					visited[tbl] = true
+					pcall(function()
+						local checked = 0
+						for _, tv in pairs(tbl) do
+							checked += 1
+							if checked > 64 then
+								break
+							end
+							if typeof(tv) == "Instance" then
+								onRemote(tv)
+							elseif type(tv) == "table" and depth < 3 then
+								scanTableForRemotes(tv, depth + 1, visited, onRemote)
+							end
+						end
+					end)
+				end
+				local function fnHasSendConstant(fn)
+					if type(debug) ~= "table" or type(debug.getconstants) ~= "function" then
+						return false
+					end
+					local okC, consts = pcall(debug.getconstants, fn)
+					if not okC or type(consts) ~= "table" then
+						return false
+					end
+					for _, c in ipairs(consts) do
+						if c == "FireServer" or c == "InvokeServer" or c == "Fire" or c == "Invoke" then
+							return true
+						end
+					end
+					return false
 				end
 				local gcStart = os.clock()
 				for i = 1, #gcList do
@@ -933,22 +970,19 @@ local function collect(outputDirectory)
 											funcName = type(n) == "string" and n or ""
 										end
 									end
+									local hasSend = nil
+									local visitedTbl = {}
+									local function emit(remInst)
+										if hasSend == nil then
+											hasSend = fnHasSendConstant(obj)
+										end
+										recordRemoteBind(scriptPath, remInst, funcName, lineNum, hasSend)
+									end
 									for _, uv in pairs(upvals) do
 										if typeof(uv) == "Instance" then
-											recordRemoteBind(scriptPath, uv, funcName, lineNum)
+											emit(uv)
 										elseif type(uv) == "table" then
-											pcall(function()
-												local checked = 0
-												for _, tv in pairs(uv) do
-													checked += 1
-													if checked > 24 then
-														break
-													end
-													if typeof(tv) == "Instance" then
-														recordRemoteBind(scriptPath, tv, funcName, lineNum)
-													end
-												end
-											end)
+											scanTableForRemotes(uv, 1, visitedTbl, emit)
 										end
 									end
 								end
@@ -1234,6 +1268,7 @@ local function collect(outputDirectory)
 				end
 			end
 		end
+		local livePromptInstances = {}
 		local okWs, ws = pcall(game.GetService, game, "Workspace")
 		if okWs and ws then
 			ctx.workspaceAttributes = captureAttributes(ws, 64)
@@ -1244,6 +1279,7 @@ local function collect(outputDirectory)
 						break
 					end
 					if property(inst, "ClassName") == "ProximityPrompt" then
+						table.insert(livePromptInstances, inst)
 						local pAttrs = captureAttributes(inst, 12)
 						table.insert(ctx.proximityPrompts, {
 							path = safeJsonString(fullName(inst)),
@@ -1467,6 +1503,251 @@ local function collect(outputDirectory)
 						task.wait()
 					end
 				end
+			end
+		end
+		-- Live Trigger -> Closure -> Deep Upvalue Remote Flow Verifier (100% read-only, heartbeat-safe)
+		if available(api.getconnections) then
+			local flowStart = os.clock()
+			local seenFlows = {}
+			local checkedSignals = 0
+			local function isLiveLuauFn(fn)
+				if type(fn) ~= "function" then
+					return false
+				end
+				if available(api.islclosure) then
+					local okL, resL = pcall(api.islclosure, fn)
+					return okL and resL == true
+				elseif available(api.iscclosure) then
+					local okC, resC = pcall(api.iscclosure, fn)
+					return okC and resC ~= true
+				end
+				return true
+			end
+			local function traceHandlerFlow(fn)
+				local remoteSet, remoteList = {}, {}
+				local constSet, constList = {}, {}
+				local hasSend = false
+				local visitedFns, visitedTbls = {}, {}
+				local function addRemote(inst)
+					if #remoteList >= 10 or typeof(inst) ~= "Instance" or systemInstance(inst) then
+						return
+					end
+					local cls = property(inst, "ClassName")
+					if
+						cls == "RemoteEvent"
+						or cls == "RemoteFunction"
+						or cls == "UnreliableRemoteEvent"
+						or cls == "BindableEvent"
+						or cls == "BindableFunction"
+					then
+						local p = safeJsonString(fullName(inst))
+						if not remoteSet[p] then
+							remoteSet[p] = true
+							table.insert(remoteList, p)
+						end
+					end
+				end
+				local function scanConsts(f)
+					if type(debug) ~= "table" or type(debug.getconstants) ~= "function" then
+						return
+					end
+					local okC, cs = pcall(debug.getconstants, f)
+					if not okC or type(cs) ~= "table" then
+						return
+					end
+					for _, c in ipairs(cs) do
+						if type(c) == "string" and #c >= 2 and #c <= 40 and not c:find("[\r\n%z]") and validUtf8(c) then
+							if c == "FireServer" or c == "InvokeServer" or c == "Fire" or c == "Invoke" then
+								hasSend = true
+							end
+							if not constSet[c] and #constList < 8 then
+								constSet[c] = true
+								table.insert(constList, c)
+							end
+						end
+					end
+				end
+				local walkFn
+				local function walkTable(tbl, depth)
+					if depth > 3 or type(tbl) ~= "table" or visitedTbls[tbl] or #remoteList >= 10 then
+						return
+					end
+					visitedTbls[tbl] = true
+					pcall(function()
+						local cnt = 0
+						for _, v in pairs(tbl) do
+							cnt += 1
+							if cnt > 48 or #remoteList >= 10 then
+								break
+							end
+							if typeof(v) == "Instance" then
+								addRemote(v)
+							elseif type(v) == "table" and depth < 3 then
+								walkTable(v, depth + 1)
+							elseif type(v) == "function" and depth < 2 and isLiveLuauFn(v) then
+								walkFn(v, depth + 1)
+							end
+						end
+					end)
+				end
+				function walkFn(f, depth)
+					if depth > 3 or visitedFns[f] or not isLiveLuauFn(f) then
+						return
+					end
+					visitedFns[f] = true
+					scanConsts(f)
+					if available(api.getupvalues) then
+						local okU, uvs = pcall(api.getupvalues, f)
+						if okU and type(uvs) == "table" then
+							for _, uv in pairs(uvs) do
+								if #remoteList >= 10 then
+									break
+								end
+								if typeof(uv) == "Instance" then
+									addRemote(uv)
+								elseif type(uv) == "table" then
+									walkTable(uv, depth + 1)
+								elseif type(uv) == "function" and depth < 3 then
+									walkFn(uv, depth + 1)
+								end
+							end
+						end
+					end
+					if depth == 0 and type(debug) == "table" and type(debug.getprotos) == "function" then
+						local okP, protos = pcall(debug.getprotos, f)
+						if okP and type(protos) == "table" then
+							for idxP = 1, math.min(#protos, 6) do
+								if type(protos[idxP]) == "function" then
+									scanConsts(protos[idxP])
+								end
+							end
+						end
+					end
+				end
+				walkFn(fn, 0)
+				return remoteList, hasSend, constList
+			end
+			local function inspectTriggerSignal(triggerKind, triggerLabel, signal)
+				if #ctx.verifiedLiveFlows >= 250 or (os.clock() - flowStart) > 2.0 then
+					return
+				end
+				checkedSignals += 1
+				if checkedSignals % 30 == 0 then
+					task.wait()
+				end
+				local okConns, conns = pcall(api.getconnections, signal)
+				if not okConns or type(conns) ~= "table" then
+					return
+				end
+				for _, conn in ipairs(conns) do
+					if #ctx.verifiedLiveFlows >= 250 or (os.clock() - flowStart) > 2.0 then
+						break
+					end
+					local fn = type(conn) == "table" and conn.Function or nil
+					if fn == nil then
+						local okF, v = pcall(function()
+							return conn.Function
+						end)
+						if okF then
+							fn = v
+						end
+					end
+					if isLiveLuauFn(fn) then
+						local scriptPath = ""
+						if type(getfenv) == "function" then
+							local okE, fe = pcall(getfenv, fn)
+							if
+								okE
+								and type(fe) == "table"
+								and typeof(fe.script) == "Instance"
+								and not systemInstance(fe.script)
+							then
+								scriptPath = safeJsonString(fullName(fe.script))
+							end
+						end
+						if scriptPath ~= "" then
+							local funcName, lineNum = "", 0
+							if type(debug) == "table" and type(debug.info) == "function" then
+								local okI, _, l, n = pcall(debug.info, fn, "sln")
+								if okI then
+									lineNum = type(l) == "number" and l or 0
+									funcName = safeJsonString(type(n) == "string" and n or "", 40)
+								end
+							end
+							local dedup = triggerKind
+								.. "\0"
+								.. triggerLabel
+								.. "\0"
+								.. scriptPath
+								.. "\0"
+								.. tostring(lineNum)
+							if not seenFlows[dedup] then
+								seenFlows[dedup] = true
+								local remList, hasSend, constList = traceHandlerFlow(fn)
+								table.insert(ctx.verifiedLiveFlows, {
+									triggerKind = triggerKind,
+									trigger = safeJsonString(triggerLabel, 96),
+									script = scriptPath,
+									funcName = funcName,
+									line = lineNum,
+									remotes = remList,
+									hasSendApi = hasSend,
+									constants = if #constList > 0 then constList else nil,
+								})
+							end
+						end
+					end
+				end
+			end
+			-- 1. Input triggers
+			local okUis, uis = pcall(game.GetService, game, "UserInputService")
+			if okUis and uis then
+				pcall(inspectTriggerSignal, "Input", "UIS.InputBegan", uis.InputBegan)
+				pcall(inspectTriggerSignal, "Input", "UIS.InputEnded", uis.InputEnded)
+			end
+			-- 2. Frame / Tick loops
+			local okRun, runSvc = pcall(game.GetService, game, "RunService")
+			if okRun and runSvc then
+				pcall(inspectTriggerSignal, "Loop", "RunService.RenderStepped", runSvc.RenderStepped)
+				pcall(inspectTriggerSignal, "Loop", "RunService.Heartbeat", runSvc.Heartbeat)
+				pcall(inspectTriggerSignal, "Loop", "RunService.Stepped", runSvc.Stepped)
+			end
+			-- 3. Live PlayerGui Buttons
+			if uiRoot ~= nil and (os.clock() - flowStart) <= 2.0 then
+				local okUd, uDescs = pcall(uiRoot.GetDescendants, uiRoot)
+				if okUd and type(uDescs) == "table" then
+					local scannedBtns = 0
+					for idx, inst in ipairs(uDescs) do
+						if scannedBtns >= 220 or #ctx.verifiedLiveFlows >= 250 or (os.clock() - flowStart) > 2.0 then
+							break
+						end
+						local cls = property(inst, "ClassName")
+						if cls == "TextButton" or cls == "ImageButton" then
+							scannedBtns += 1
+							local txt = if cls == "TextButton"
+								then safeJsonString(property(inst, "Text") or "", 28)
+								else ""
+							local lbl = fullName(inst)
+							if txt ~= "" then
+								lbl = lbl .. " (" .. txt .. ")"
+							end
+							pcall(inspectTriggerSignal, "UIButton", lbl, inst.MouseButton1Click)
+							pcall(inspectTriggerSignal, "UIButton", lbl, inst.Activated)
+						end
+						if idx % 400 == 0 then
+							task.wait()
+						end
+					end
+				end
+			end
+			-- 4. World ProximityPrompts
+			for _, prm in ipairs(livePromptInstances) do
+				if #ctx.verifiedLiveFlows >= 250 or (os.clock() - flowStart) > 2.0 then
+					break
+				end
+				local act = safeJsonString(property(prm, "ActionText") or "", 28)
+				local lbl = fullName(prm) .. (if act ~= "" then (" (" .. act .. ")") else "")
+				pcall(inspectTriggerSignal, "ProximityPrompt", lbl, prm.Triggered)
 			end
 		end
 		return ctx

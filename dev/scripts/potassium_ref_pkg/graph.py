@@ -495,38 +495,70 @@ def build_graph(export, watch, previous, spy_events=None):
                         "caller": caller_s,
                         "evidence": "observed-runtime",
                     })
+    # Helper to match live Roblox FullName script/remote strings back to canonical graph IDs.
+    script_by_path = {n.logical.lower(): n.id for n in export.scripts}
+
+    def _resolve_live_script(raw_path: str):
+        spath = str(raw_path or "").replace(".", "/").strip("/")
+        if not spath:
+            return None
+        segs = tuple(p for p in spath.split("/") if p)
+        norm_segs = normalize_player_segments(segs)
+        candidates = ["/".join(norm_segs).lower(), spath.lower()]
+        # Map runtime PlayerScripts / PlayerGui / Backpack / Character clones back to Starter* canonicals.
+        if len(norm_segs) >= 3 and norm_segs[0] == "Players" and norm_segs[1] == "<LocalPlayer>":
+            if norm_segs[2] == "PlayerScripts" and len(norm_segs) > 3:
+                candidates.append("starterplayer/starterplayerscripts/" + "/".join(norm_segs[3:]).lower())
+            elif norm_segs[2] == "PlayerGui" and len(norm_segs) > 3:
+                candidates.append("startergui/" + "/".join(norm_segs[3:]).lower())
+            elif norm_segs[2] == "Backpack" and len(norm_segs) > 3:
+                candidates.append("starterpack/" + "/".join(norm_segs[3:]).lower())
+        elif len(norm_segs) >= 3 and norm_segs[0] == "Workspace":
+            candidates.append("starterplayer/startercharacterscripts/" + "/".join(norm_segs[2:]).lower())
+        for cand in candidates:
+            sid = script_by_path.get(cand)
+            if sid is not None and sid in scripts:
+                return clone_to_canonical.get(sid, sid)
+        return None
+
+    def _resolve_live_remote(rpath_raw: str, rname_raw: str):
+        rpath = str(rpath_raw or "").replace(".", "/").strip("/")
+        rname = rpath.split("/")[-1] if rpath else str(rname_raw or "")
+        matched = remote_by_path.get(rpath.lower())
+        if matched is None and rname:
+            cands = remote_by_name.get(rname.lower(), [])
+            if len(cands) == 1:
+                matched = cands[0]
+        return matched
+
     # Fuse live GC/upvalue remote bindings (`gameContext.runtimeRemoteBindings`) to break past
     # the static ceiling for dynamic-name or obfuscated scripts holding real live Remote instances.
     observed_upvalue_edges = 0
+    existing_pairs = {(e["source"], e["target"]) for e in edges if e["kind"] == "remote"}
     if isinstance(live_ctx_raw, dict) and isinstance(live_ctx_raw.get("runtimeRemoteBindings"), list):
-        script_by_path = {n.logical.lower(): n.id for n in export.scripts}
-        existing_pairs = {(e["source"], e["target"]) for e in edges if e["kind"] == "remote"}
         for bind in live_ctx_raw["runtimeRemoteBindings"]:
             if not isinstance(bind, dict):
                 continue
-            rpath = str(bind.get("remotePath") or "").replace(".", "/").strip("/")
-            rname = rpath.split("/")[-1] if rpath else str(bind.get("remoteName") or "")
-            matched = remote_by_path.get(rpath.lower())
-            if matched is None and rname:
-                cands = remote_by_name.get(rname.lower(), [])
-                if len(cands) == 1:
-                    matched = cands[0]
+            matched = _resolve_live_remote(bind.get("remotePath"), bind.get("remoteName"))
             if matched is None:
                 continue
             spath = str(bind.get("script") or "").replace(".", "/").strip("/")
-            sid = script_by_path.get(spath.lower())
+            sid = _resolve_live_script(spath)
             fn_s = str(bind.get("funcName") or "")
             line_s = int(bind.get("line") or 0)
+            has_send = bool(bind.get("hasSendApi"))
+            api_s = "UpvalueSend" if has_send else "UpvalueRef"
             detail = f"upvalue({fn_s}:{line_s})" if fn_s else f"upvalue(L{line_s})"
             dir_s = "client->server" if not export.nodes[matched].cls.startswith("Bindable") else "local"
-            sig = ("UpvalueRef", dir_s, detail, spath)
+            caller_lbl = export.nodes[sid].logical if sid is not None else spath
+            sig = (api_s, dir_s, detail, caller_lbl)
             if sig not in seen_obs[matched] and len(observed_by_remote[matched]) < 20:
                 seen_obs[matched].add(sig)
                 observed_by_remote[matched].append({
-                    "api": "UpvalueRef",
+                    "api": api_s,
                     "direction": dir_s,
                     "args": detail,
-                    "caller": spath,
+                    "caller": caller_lbl,
                     "evidence": "observed-upvalue",
                 })
             if sid is not None and sid in scripts and (sid, matched) not in existing_pairs:
@@ -537,14 +569,106 @@ def build_graph(export, watch, previous, spy_events=None):
                     "target": matched,
                     "line": line_s,
                     "code": detail,
-                    "api": "UpvalueRef",
-                    "mode": "reference",
+                    "api": api_s,
+                    "mode": "send" if has_send else "reference",
                     "direction": dir_s,
                     "evidence": "observed-upvalue",
                 }
                 edges.append(upv_edge)
                 remote_users[matched].append(upv_edge)
                 observed_upvalue_edges += 1
+
+    # Fuse Wave 14 read-only GC Live Flow Verification (`gameContext.verifiedLiveFlows`):
+    # Active triggers (Input/Loop/UIButton/Prompt `getconnections`) -> live Lua closures -> deep upvalue remotes.
+    observed_live_flow_edges = 0
+    live_by_script = collections.defaultdict(lambda: {"triggers": set(), "remotes": set(), "triggerKinds": set(), "hasSendApi": False})
+    live_flows_items = []
+    live_trigger_kind_counts = collections.Counter()
+    seen_live_items = set()
+    if isinstance(live_ctx_raw, dict) and isinstance(live_ctx_raw.get("verifiedLiveFlows"), list):
+        for lf in live_ctx_raw["verifiedLiveFlows"]:
+            if not isinstance(lf, dict):
+                continue
+            tkind = str(lf.get("triggerKind") or "Signal")
+            trig = str(lf.get("trigger") or "").strip()
+            if not trig:
+                continue
+            spath_raw = str(lf.get("script") or "").replace(".", "/").strip("/")
+            sid = _resolve_live_script(spath_raw)
+            fn_s = str(lf.get("funcName") or "")
+            line_s = int(lf.get("line") or 0)
+            has_send = bool(lf.get("hasSendApi"))
+            consts = [str(c)[:36] for c in (lf.get("constants") or []) if isinstance(c, str)][:6]
+            resolved_rems = []
+            seen_rem_paths = set()
+            for rrec in (lf.get("remotes") or []):
+                if isinstance(rrec, str):
+                    r_path_raw, r_name_raw = rrec, ""
+                elif isinstance(rrec, dict):
+                    r_path_raw, r_name_raw = rrec.get("path"), rrec.get("name")
+                else:
+                    continue
+                rid = _resolve_live_remote(r_path_raw, r_name_raw)
+                r_logical = export.nodes[rid].logical if rid is not None else str(r_path_raw or r_name_raw or "").replace(".", "/").strip("/")
+                if r_logical and r_logical not in seen_rem_paths:
+                    seen_rem_paths.add(r_logical)
+                    resolved_rems.append(r_logical)
+                if rid is not None:
+                    dir_s = "client->server" if not export.nodes[rid].cls.startswith("Bindable") else "local"
+                    api_s = "LiveTriggerSend" if has_send else "LiveTriggerRef"
+                    caller_lbl = export.nodes[sid].logical if sid is not None else spath_raw
+                    detail = f"{trig} ({fn_s}:{line_s})" if fn_s else f"{trig} (L{line_s})"
+                    sig = (api_s, dir_s, detail, caller_lbl)
+                    if sig not in seen_obs[rid] and len(observed_by_remote[rid]) < 24:
+                        seen_obs[rid].add(sig)
+                        observed_by_remote[rid].append({
+                            "api": api_s,
+                            "direction": dir_s,
+                            "args": detail,
+                            "caller": caller_lbl,
+                            "evidence": "observed-live-flow",
+                        })
+                    if sid is not None and sid in scripts and (sid, rid) not in existing_pairs:
+                        existing_pairs.add((sid, rid))
+                        lf_edge = {
+                            "kind": "remote",
+                            "source": sid,
+                            "target": rid,
+                            "line": line_s,
+                            "code": detail,
+                            "api": api_s,
+                            "mode": "send" if has_send else "reference",
+                            "direction": dir_s,
+                            "evidence": "observed-live-flow",
+                        }
+                        edges.append(lf_edge)
+                        remote_users[rid].append(lf_edge)
+                        observed_live_flow_edges += 1
+            if sid is not None:
+                info = live_by_script[sid]
+                info["triggers"].add(trig)
+                info["triggerKinds"].add(tkind)
+                if has_send:
+                    info["hasSendApi"] = True
+                for r_logical in resolved_rems:
+                    info["remotes"].add(r_logical)
+            item_sig = (tkind, trig, sid or spath_raw, fn_s, line_s)
+            if item_sig not in seen_live_items:
+                seen_live_items.add(item_sig)
+                live_trigger_kind_counts[tkind] += 1
+                live_flows_items.append({
+                    "triggerKind": tkind,
+                    "trigger": trig,
+                    "script": sid,
+                    "scriptPath": export.nodes[sid].logical if sid is not None else (spath_raw or "[anonymous]"),
+                    "readableFile": export.nodes[sid].readable if sid is not None else None,
+                    "funcName": fn_s,
+                    "line": line_s,
+                    "remotes": sorted(resolved_rems)[:10],
+                    "hasSendApi": has_send,
+                    "constants": consts,
+                })
+    live_flows_items.sort(key=lambda x: (-(1 if x["remotes"] else 0), -(1 if x["hasSendApi"] else 0), x["triggerKind"], x["trigger"], x["scriptPath"], x["line"]))
 
     remotes = []
     protocol = []
@@ -600,8 +724,12 @@ def build_graph(export, watch, previous, spy_events=None):
             protocol.append(entry_proto)
     protocol.sort(key=lambda p: (-(len(p["sends"]) + len(p["listeners"]) + len(p.get("observedSamples", []))), p["logicalPath"], p["id"]))
 
-    # Synthesize deduplicated per-script execution flows (Triggers/Inputs/Loops -> Remotes & Cross-Module Calls).
+    # Synthesize deduplicated per-script execution flows (Triggers/Inputs/Loops -> Remotes & Cross-Module Calls)
+    # and cross-verify against live GC Trigger -> Closure -> Remote snapshots.
     flows = []
+    flow_script_ids = set()
+    verified_static_flows = 0
+    runtime_only_flows = 0
     for node in export.scripts:
         if node.id in clone_set:
             continue
@@ -614,6 +742,7 @@ def build_graph(export, watch, previous, spy_events=None):
         attrs_t = sorted({a[0] for a in m["attributes"]})
         sigs_t = sorted({s[0] for s in m["gameplaySignals"]})
         if (triggers and (rem_sent or mod_syms or sigs_t)) or rem_sent:
+            live_info = live_by_script.get(node.id)
             fl_entry = {
                 "script": node.id,
                 "logicalPath": node.logical,
@@ -624,11 +753,56 @@ def build_graph(export, watch, previous, spy_events=None):
                 "moduleCalls": mod_syms[:12],
                 "attributes": attrs_t[:10],
                 "gameplaySignals": sigs_t[:10],
+                "verification": "VERIFIED-LIVE" if live_info else "STATIC-ONLY",
             }
+            if live_info:
+                verified_static_flows += 1
+                fl_entry["liveTriggers"] = sorted(live_info["triggers"])[:8]
+                if live_info["remotes"]:
+                    fl_entry["liveRemotes"] = sorted(live_info["remotes"])[:12]
+                    merged_sent = sorted(set(rem_sent) | set(live_info["remotes"]))
+                    fl_entry["remotesSent"] = merged_sent[:12]
             if clone_counts.get(node.id, 0) > 0:
                 fl_entry["runtimeClones"] = clone_counts[node.id]
             flows.append(fl_entry)
-    flows.sort(key=lambda f: (-(1 if (f["triggers"] and f["remotesSent"]) else 0), -(len(f["remotesSent"]) * 3 + len(f["triggers"]) + len(f["moduleCalls"])), f["logicalPath"]))
+            flow_script_ids.add(node.id)
+    # Synthesize RUNTIME-ONLY flows for scripts connected to live triggers + remotes that static analysis missed.
+    for sid in sorted(live_by_script):
+        if sid in flow_script_ids or sid in clone_set or sid not in export.nodes:
+            continue
+        info = live_by_script[sid]
+        if not info["remotes"] and not info["hasSendApi"]:
+            continue
+        node = export.nodes[sid]
+        runtime_only_flows += 1
+        fl_entry = {
+            "script": sid,
+            "logicalPath": node.logical,
+            "readableFile": node.readable,
+            "triggers": sorted(info["triggers"])[:12],
+            "remotesSent": sorted(info["remotes"])[:12],
+            "remotesListened": [],
+            "moduleCalls": [],
+            "attributes": [],
+            "gameplaySignals": [],
+            "verification": "RUNTIME-ONLY",
+            "liveTriggers": sorted(info["triggers"])[:8],
+            "liveRemotes": sorted(info["remotes"])[:12],
+        }
+        if clone_counts.get(sid, 0) > 0:
+            fl_entry["runtimeClones"] = clone_counts[sid]
+        flows.append(fl_entry)
+    _ver_rank = {"VERIFIED-LIVE": 2, "RUNTIME-ONLY": 1, "STATIC-ONLY": 0}
+    flows.sort(key=lambda f: (-(1 if (f["triggers"] and f["remotesSent"]) else 0), -_ver_rank.get(f.get("verification", "STATIC-ONLY"), 0), -(len(f["remotesSent"]) * 3 + len(f["triggers"]) + len(f["moduleCalls"])), f["logicalPath"]))
+    verified_live_flows_summary = {
+        "total": len(live_flows_items),
+        "withRemotes": sum(1 for x in live_flows_items if x["remotes"]),
+        "verifiedStaticFlows": verified_static_flows,
+        "runtimeOnlyFlows": runtime_only_flows,
+        "observedLiveFlowEdges": observed_live_flow_edges,
+        "byTriggerKind": dict(sorted(live_trigger_kind_counts.items())),
+        "items": live_flows_items[:120],
+    }
 
     def identity(node):
         return {"id": node.id, "pathSegments": list(normalize_player_segments(node.segments)), "classPath": list(node.ancestry), "className": node.cls}
@@ -662,7 +836,7 @@ def build_graph(export, watch, previous, spy_events=None):
     rem_inferred = sum(1 for e in edges if e["kind"] == "remote" and e.get("evidence") in {"static-inferred-child", "static-proxy-inferred", "static-dispatcher-inferred", "static-oop-inferred"})
     net_res = sum(1 for e in edges if e["kind"] == "remote" and e.get("api", "").startswith(net_apis))
     net_unres = sum(1 for u in unresolved if u["kind"] == "remote" and u.get("reason", "").startswith(net_apis))
-    bind_res = sum(1 for e in edges if e["kind"] == "remote" and e.get("evidence") != "observed-upvalue" and not e.get("api", "").startswith(net_apis))
+    bind_res = sum(1 for e in edges if e["kind"] == "remote" and e.get("evidence") not in {"observed-upvalue", "observed-live-flow"} and not e.get("api", "").startswith(net_apis))
     bind_unres = sum(1 for u in unresolved if u["kind"] == "remote" and not u.get("reason", "").startswith(net_apis))
     proxy_plumbing = sum(item.get("proxyWrapperSites", 0) for item in scripts.values())
     dead_inlined = sum(item.get("deadInlinedHelperSites", 0) for item in scripts.values())
@@ -676,6 +850,7 @@ def build_graph(export, watch, previous, spy_events=None):
         "proxyWrapperPlumbing": proxy_plumbing,
         "deadInlinedHelperSites": dead_inlined,
         "observedUpvalueEdges": observed_upvalue_edges,
+        "observedLiveFlowEdges": observed_live_flow_edges,
         "network": {"resolved": net_res, "total": net_res + net_unres, "percent": round(100 * net_res / (net_res + net_unres), 2) if (net_res + net_unres) else None},
         "bindable": {"resolved": bind_res, "total": bind_res + bind_unres, "percent": round(100 * bind_res / (bind_res + bind_unres), 2) if (bind_res + bind_unres) else None},
     }
@@ -752,6 +927,7 @@ def build_graph(export, watch, previous, spy_events=None):
              "networkArchitecture": net_arch,
              "uiMap": ui_map, "dataSchemas": data_schemas, "pitfalls": pitfalls_list[:80],
              "moduleCalls": all_module_calls, "flows": flows,
+             "verifiedLiveFlows": verified_live_flows_summary,
              "dedup": {"runtimeClones": len(clone_to_canonical), "canonicalMap": clone_to_canonical},
              "unresolved": unresolved, "stats": stats, "watch": watch,
              "comparisonProvided": previous is not None,

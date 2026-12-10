@@ -156,6 +156,10 @@ def build_interaction_surface(
             "commands": (item.get("commands") or [])[:6],
             "inferredArgTuple": inferred_args,
             "liveVerified": bool(live_spy.get("count") or item.get("observedSamples")),
+            "gcVerified": any(
+                o.get("evidence") in {"observed-live-flow", "observed-upvalue"}
+                for o in (item.get("observedSamples") or [])
+            ),
             "liveSpy": live_spy if live_spy else None,
             "pitfalls": sorted(caller_pitfalls),
             "callers": callers[:6],
@@ -266,6 +270,8 @@ def render_interaction_surface_md(surface: dict, max_bytes: int = 9600) -> str:
                 badges = []
                 if e.get("liveVerified"):
                     badges.append("`[LIVE]`")
+                if e.get("gcVerified"):
+                    badges.append("`[GC-VERIFIED]`")
                 for pf in e.get("pitfalls", [])[:2]:
                     badges.append(f"`[{pf}]`")
                 badge_str = (" " + " ".join(badges)) if badges else ""

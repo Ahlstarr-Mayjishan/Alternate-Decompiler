@@ -284,6 +284,7 @@ class GameRefIndex:
             "topCalledSymbols": top_symbols,
             "mechanicsSummary": mech_counts,
             "networkArchitecture": self._meta("networkArchitecture", None),
+            "verifiedLiveFlows": self._meta("verifiedLiveFlows", None),
             "gameContext": self.mechanics.get("gameContext"),
         }
 
@@ -570,7 +571,12 @@ class GameRefIndex:
             hits.append(fl)
             if len(hits) >= limit:
                 break
-        return {"query": query, "count": len(hits), "flows": hits}
+        return {
+            "query": query,
+            "count": len(hits),
+            "verifiedLiveFlows": self._meta("verifiedLiveFlows", None),
+            "flows": hits,
+        }
 
     def search_scripts(self, pattern: str, limit: int = 25, ignore_case: bool = True) -> dict:
         limit = max(1, min(int(limit), 100))

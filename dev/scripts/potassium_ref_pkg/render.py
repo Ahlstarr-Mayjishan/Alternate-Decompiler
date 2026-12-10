@@ -542,6 +542,16 @@ def render(directory, export, graph, hashes):
         f"{arch_line}"
         f"- **Parse health**: {graph['stats']['fullyParsedFiles']} fully parsed, {graph['stats']['partialOrUnsupportedFiles']} partial/unsupported, {graph['stats']['missingSources']} missing source.\n"
     )
+    vlf = graph.get("verifiedLiveFlows") or {}
+    if vlf.get("total", 0) > 0:
+        kinds_s = ", ".join(f"{k}={v}" for k, v in (vlf.get("byTriggerKind") or {}).items())
+        brain += (
+            f"- **GC live flow verification**: **{vlf['total']}** active Trigger->Closure traces "
+            f"(**{vlf.get('withRemotes', 0)}** holding live Remotes, **{vlf.get('verifiedStaticFlows', 0)}** `[VERIFIED-LIVE]`, "
+            f"**{vlf.get('runtimeOnlyFlows', 0)}** `[RUNTIME-ONLY]`"
+            + (f"; {md(kinds_s)}" if kinds_s else "")
+            + ").\n"
+        )
     if isinstance(tovek_meta, dict) and tovek_meta.get("uniqueBytecodes", 0) > 0:
         t_rec = (
             tovek_meta.get("recoveredStrict", 0)
@@ -709,9 +719,13 @@ def render(directory, export, graph, hashes):
     flow_entries = []
     for fl in graph["flows"][:120]:
         clone_badge = f" *(+{fl['runtimeClones']} runtime clone)*" if fl.get("runtimeClones") else ""
-        parts = [f"## [{md(fl['logicalPath'])}](../{quote(fl['readableFile'])}){clone_badge}\n"]
+        ver_tag = fl.get("verification")
+        ver_badge = f" `[{ver_tag}]`" if ver_tag in {"VERIFIED-LIVE", "RUNTIME-ONLY"} else ""
+        parts = [f"## [{md(fl['logicalPath'])}](../{quote(fl['readableFile'])}){ver_badge}{clone_badge}\n"]
         if fl["triggers"]:
             parts.append("- **Triggers**: " + ", ".join(f"`{md(_clean_inline(t, 40))}`" for t in fl["triggers"]))
+        if fl.get("liveTriggers"):
+            parts.append("- **Live GC Triggers**: " + ", ".join(f"`{md(_clean_inline(t, 44))}`" for t in fl["liveTriggers"]))
         if fl["remotesSent"]:
             parts.append("- **Sends Remotes**: " + ", ".join(f"`{md(_clean_inline(r, 60))}`" for r in fl["remotesSent"]))
         if fl["remotesListened"]:
@@ -723,6 +737,15 @@ def render(directory, export, graph, hashes):
         if fl["attributes"]:
             parts.append("- **Attributes Touched**: " + ", ".join(f"`{md(_clean_inline(a, 32))}`" for a in fl["attributes"]))
         flow_entries.append("\n".join(parts))
+    vlf_items = (graph.get("verifiedLiveFlows") or {}).get("items") or []
+    if vlf_items:
+        vlf_block = ["## GC-Verified Live Flows (Trigger -> Closure -> Remote in RAM)\n"]
+        for lf in vlf_items[:60]:
+            rems_s = ", ".join(_clean_inline(r.split("/")[-1], 28) for r in lf.get("remotes", [])[:5]) or "(no direct remote upvalue)"
+            send_tag = " `[SEND-API]`" if lf.get("hasSendApi") else ""
+            loc_s = f"{lf['scriptPath']}:{lf['line']}" if lf.get("line") else lf["scriptPath"]
+            vlf_block.append(f"- `[{md(lf['triggerKind'])}]` `{md(_clean_inline(lf['trigger'], 44))}` -> `{md(shorten_path(loc_s, 52))}`{send_tag} -> `{md(rems_s)}`")
+        flow_entries.append("\n".join(vlf_block))
     if top_gameplay_calls:
         call_block = ["## Cross-Module Function Call Hotspots (Gameplay)\n"]
         for (mod_path, sym), total_c in top_gameplay_calls[:60]:
@@ -750,9 +773,16 @@ def render(directory, export, graph, hashes):
     trigger_remote_count = sum(1 for f in graph["flows"] if f["triggers"] and f["remotesSent"])
     total_gameplay_calls = sum(gameplay_call_counts.values())
     clone_flow_note = f" ({len(clone_set)} runtime clones collapsed)" if clone_set else ""
+    vlf_meta = graph.get("verifiedLiveFlows") or {}
+    vlf_head = (
+        f" · **{vlf_meta.get('total', 0)}** GC live flows "
+        f"(**{vlf_meta.get('verifiedStaticFlows', 0)}** `[VERIFIED-LIVE]`, **{vlf_meta.get('runtimeOnlyFlows', 0)}** `[RUNTIME-ONLY]`)"
+        if vlf_meta.get("total", 0) > 0
+        else ""
+    )
     flows_doc = (
         "# Execution Flows & Cross-Module Call Graph\n\n"
-        f"**{len(graph['flows'])}** unique flow scripts{clone_flow_note} (**{trigger_remote_count}** directly link Input/UI/Loop triggers to outbound Remotes); "
+        f"**{len(graph['flows'])}** unique flow scripts{clone_flow_note} (**{trigger_remote_count}** directly link Input/UI/Loop triggers to outbound Remotes{vlf_head}); "
         f"**{total_gameplay_calls}** gameplay cross-module calls (**{len(gameplay_call_counts)}** symbols, plus {sum(lib_call_counts.values())} library calls); "
         f"**{len(dedup_signals)}** gameplay/physics signal types.\n\n"
         f"[Full execution flows & call graph]({quote(flow_pages[0])}) ({len(flow_pages)} page(s)) · "
@@ -766,9 +796,25 @@ def render(directory, export, graph, hashes):
             rem_labels = _disambiguate_remote_labels(fl["remotesSent"])
             rem_s = ", ".join(rem_labels[:3]) or "none"
             c_tag = f" (+{fl['runtimeClones']}c)" if fl.get("runtimeClones") else ""
+            v_tag = f" `[{fl['verification']}]`" if fl.get("verification") in {"VERIFIED-LIVE", "RUNTIME-ONLY"} else ""
             flows_preview.append(
-                f"- [{md(shorten_path(fl['logicalPath'], 64))}]({quote(fl['readableFile'])}){c_tag} — "
+                f"- [{md(shorten_path(fl['logicalPath'], 64))}]({quote(fl['readableFile'])}){v_tag}{c_tag} — "
                 f"`{md(trig_s)}` -> `{md(rem_s)}`"
+            )
+        flows_preview.append("")
+    if vlf_items:
+        with_rem = [x for x in vlf_items if x.get("remotes")]
+        shown_vlf = (with_rem[:10] if with_rem else vlf_items[:8])
+        flows_preview.append("## GC-Verified Live Flows (Trigger -> Closure -> Remote in RAM)\n")
+        for lf in shown_vlf:
+            rem_names = [_clean_inline(r.split("/")[-1], 22) for r in lf.get("remotes", [])[:3]]
+            rem_extra = f" +{len(lf.get('remotes', [])) - 3}" if len(lf.get("remotes", [])) > 3 else ""
+            rem_s = (", ".join(rem_names) + rem_extra) if rem_names else "no direct remote"
+            send_t = " `[SEND]`" if lf.get("hasSendApi") else ""
+            trig_disp = shorten_path(lf["trigger"].replace(".", "/"), 42)
+            flows_preview.append(
+                f"- `[{md(lf['triggerKind'])}]` `{md(trig_disp)}` -> "
+                f"`{md(shorten_path(lf['scriptPath'], 40))}:{lf.get('line', 0)}`{send_t} -> `{md(rem_s)}`"
             )
         flows_preview.append("")
     if top_gameplay_calls or top_lib_calls:

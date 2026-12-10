@@ -1614,6 +1614,110 @@ return {}
         self.assertIn("StockUpdated", proto_md)
         self.assertIn("FireBullet", proto_md)
 
+    def test_wave14_gc_verified_live_flows_and_runtime_only_fusion(self):
+        # 1. Static flow script under StarterPlayerScripts (matched from runtime Players.<Acc>.PlayerScripts)
+        self.fixture.nodes.extend([
+            {"id": "sp_root", "parentId": None, "name": "StarterPlayer", "className": "StarterPlayer", "rojoFile": None, "status": "container", "error": None},
+            {"id": "sps_dir", "parentId": "sp_root", "name": "StarterPlayerScripts", "className": "StarterPlayerScripts", "rojoFile": None, "status": "container", "error": None},
+        ])
+        self.fixture.add(
+            "combat_input",
+            "CombatInput",
+            "sps_dir",
+            'local UIS = game:GetService("UserInputService")\n'
+            'local Action = game:GetService("ReplicatedStorage").Remotes.Action\n'
+            'UIS.InputBegan:Connect(function(inp)\n'
+            '    if inp.KeyCode == Enum.KeyCode.E then Action:FireServer("Slash") end\n'
+            'end)\n',
+            cls="LocalScript",
+        )
+        # 2. Dynamic/opaque script with ZERO static remote calls, only recoverable via GC live flow
+        self.fixture.add(
+            "opaque_ui",
+            "OpaqueShopBtn",
+            "specials",
+            'local handler = _G.getHandler()\nreturn handler\n',
+            cls="ModuleScript",
+        )
+        # Add a second remote that only the opaque script fires in RAM
+        self.fixture.nodes.append(
+            {"id": "rem_secret", "parentId": "remotes", "name": "SecretPurchase", "className": "RemoteEvent", "rojoFile": None, "status": "container", "error": None}
+        )
+        self.fixture.write()
+        mpath = self.fixture.root / "studio-import-manifest.json"
+        mdata = json.loads(mpath.read_text(encoding="utf-8"))
+        mdata["gameContext"] = {
+            "verifiedLiveFlows": [
+                {
+                    "triggerKind": "Input",
+                    "trigger": "UserInputService.InputBegan",
+                    "script": "Players.TestAccount99.PlayerScripts.CombatInput",
+                    "funcName": "onInput",
+                    "line": 3,
+                    "remotes": ["ReplicatedStorage.Remotes.Action"],
+                    "hasSendApi": True,
+                    "constants": ["Slash", "FireServer"],
+                },
+                {
+                    "triggerKind": "UIButton",
+                    "trigger": "ShopGui.BuyBtn.Activated",
+                    "script": "ReplicatedStorage.Movement.Specials.OpaqueShopBtn",
+                    "funcName": "onBuyClick",
+                    "line": 1,
+                    "remotes": [{"path": "ReplicatedStorage.Remotes.SecretPurchase", "name": "SecretPurchase", "className": "RemoteEvent"}],
+                    "hasSendApi": True,
+                    "constants": ["BuyPack", "FireServer"],
+                },
+            ]
+        }
+        mpath.write_text(json.dumps(mdata), encoding="utf-8")
+
+        graph = self.fixture.graph()
+        vlf = graph["verifiedLiveFlows"]
+        self.assertEqual(vlf["total"], 2)
+        self.assertEqual(vlf["withRemotes"], 2)
+        self.assertEqual(vlf["verifiedStaticFlows"], 1)
+        self.assertEqual(vlf["runtimeOnlyFlows"], 1)
+        self.assertEqual(vlf["observedLiveFlowEdges"], 1)
+        self.assertEqual(graph["stats"]["remoteBreakdown"]["observedLiveFlowEdges"], 1)
+
+        flow_by_sid = {f["script"]: f for f in graph["flows"]}
+        self.assertEqual(flow_by_sid["combat_input"]["verification"], "VERIFIED-LIVE")
+        self.assertIn("UserInputService.InputBegan", flow_by_sid["combat_input"]["liveTriggers"])
+        self.assertEqual(flow_by_sid["opaque_ui"]["verification"], "RUNTIME-ONLY")
+        self.assertIn("ReplicatedStorage/Remotes/SecretPurchase", flow_by_sid["opaque_ui"]["remotesSent"])
+
+        # Rendered markdown badges & strict PAGE_BYTES compliance
+        flows_md = (self.fixture.root / "_ref/FLOWS.md").read_text(encoding="utf-8")
+        self.assertIn("[VERIFIED-LIVE]", flows_md)
+        self.assertIn("[RUNTIME-ONLY]", flows_md)
+        self.assertIn("GC-Verified Live Flows", flows_md)
+        self.assertLessEqual(len(flows_md.encode("utf-8")), ref.PAGE_BYTES)
+
+        gb_md = (self.fixture.root / "_ref/GAME-BRAIN.md").read_text(encoding="utf-8")
+        self.assertIn("GC live flow verification", gb_md)
+        self.assertLessEqual(len(gb_md.encode("utf-8")), ref.PAGE_BYTES)
+
+        surf_md = (self.fixture.root / "_ref/INTERACTION-SURFACE.md").read_text(encoding="utf-8")
+        self.assertIn("SecretPurchase", surf_md)
+        self.assertIn("[GC-VERIFIED]", surf_md)
+        self.assertLessEqual(len(surf_md.encode("utf-8")), ref.PAGE_BYTES)
+
+        # Fast SQLite index parity
+        if str(ROOT / "scripts") not in sys.path:
+            sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_query_pkg.index import GameRefIndex
+        idx = GameRefIndex(self.fixture.root, fast=True)
+        try:
+            q_flows = idx.get_execution_flows("SecretPurchase")
+            self.assertEqual(q_flows["count"], 1)
+            self.assertEqual(q_flows["verifiedLiveFlows"]["total"], 2)
+            q_brain = idx.get_game_brain()
+            self.assertEqual(q_brain["verifiedLiveFlows"]["runtimeOnlyFlows"], 1)
+        finally:
+            if idx._db:
+                idx._db.close()
+
 
 def benchmark(directory, count):
     fixture = Fixture(directory)

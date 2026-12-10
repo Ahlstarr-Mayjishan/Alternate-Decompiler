@@ -111,6 +111,7 @@ def write_query_sqlite(stage: Path, graph: dict, graph_bytes: bytes) -> Path:
             "stateBus",
             "stats",
             "uiMap",
+            "verifiedLiveFlows",
         ):
             if key in graph:
                 meta_rows.append((key, _compact_json(graph[key])))
