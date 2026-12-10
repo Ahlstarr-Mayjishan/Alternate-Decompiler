@@ -194,10 +194,82 @@ def _write_fields(body: list[str], skip_id: bool) -> list[dict]:
     return fields
 
 
+_ZAP_MARKERS = ("outgoing_apos", "incoming_buff")
+_ZAP_BRANCH_RE = re.compile(r"^\s*(?:if|elseif)\s+id\s*==\s*(\d+)\s+then(?:\s*--\s*(\w+))?")
+_ZAP_QUEUE_NAME_RE = re.compile(r"queue for (\w+)\.")
+_ZAP_READ_RE = re.compile(r"value\[\"(\w+)\"\]\s*=\s*(?:buffer\.read(u8|u16|u32|i8|i16|i32|f32|f64|string)|bit32\.btest)")
+_ZAP_SIG_RE = re.compile(r"\[\"(\w+)\"\]\s*:\s*\(\s*([\w<>{}\[\], ]+?)\s*\)")
+_ZAP_WRITE_RE = re.compile(r"buffer\.write(u8|u16|u32|i8|i16|i32|f32|f64|string)\s*\([^,]+,[^,]+,\s*Value\[\"(\w+)\"\]")
+_ZAP_ID_RE = re.compile(r"buffer\.write(?:u8|u16)\s*\(\s*outgoing_buff\s*,\s*outgoing_apos\s*,\s*(\d+)\s*\)")
+_ZAP_TABLE_RE = re.compile(r"^(\s*)(\w+)\s*=\s*\{\s*$")
+
+
+def is_zap_codec(text: str) -> bool:
+    return all(marker in text for marker in _ZAP_MARKERS) and "buffer." in text
+
+
+def _zap_packets(node) -> list[dict]:
+    """Zap compiler output: per-direction event ids, `if id == N then -- Name` readers and `Name = { Fire = function` senders."""
+    text = node.text or ""
+    side = script_side(node)
+    lines = text.split("\n")
+    found = []
+    branches = [(i, _ZAP_BRANCH_RE.match(line)) for i, line in enumerate(lines)]
+    branches = [(i, m) for i, m in branches if m]
+    for k, (at, m) in enumerate(branches):
+        stop = branches[k + 1][0] if k + 1 < len(branches) else min(len(lines), at + 80)
+        body = lines[at + 1:stop]
+        fields = []
+        for b in body:
+            rm = _ZAP_READ_RE.search(b)
+            if rm:
+                fields.append({"name": rm.group(1), "type": rm.group(2) or "boolean"})
+        name = m.group(2)
+        if not name:
+            for b in body:
+                qm = _ZAP_QUEUE_NAME_RE.search(b)
+                if qm:
+                    name = qm.group(1)
+                    break
+        found.append({
+            "id": int(m.group(1)), "name": name, "framework": "Zap", "fields": fields, "script": node.id,
+            "evidence": "read-site", "side": side, "role": "recv", "idSource": "constant",
+        })
+    for fname, start, end in _func_blocks(lines):
+        if fname != "Fire":
+            continue
+        body = lines[start:end]
+        idm = next((m for m in (_ZAP_ID_RE.search(b) for b in body) if m), None)
+        if not idm:
+            continue
+        name = None
+        indent = len(lines[start]) - len(lines[start].lstrip())
+        for back in range(start - 1, -1, -1):
+            tm = _ZAP_TABLE_RE.match(lines[back])
+            if tm and len(tm.group(1)) < indent:
+                name = tm.group(2)
+                break
+        written = {}
+        for b in body:
+            wm = _ZAP_WRITE_RE.search(b)
+            if wm:
+                written[wm.group(2)] = wm.group(1)
+        sig_end = next((k for k in range(start, min(end, start + 40)) if "}))" in lines[k]), min(end, start + 40))
+        sig = [(sm.group(1), sm.group(2)) for sm in _ZAP_SIG_RE.finditer("\n".join(lines[start:sig_end + 1]))]
+        fields = [{"name": n, "type": written.get(n) or ("boolean" if t == "boolean" else t)} for n, t in sig]
+        found.append({
+            "id": int(idm.group(1)), "name": name, "framework": "Zap", "fields": fields, "script": node.id,
+            "evidence": "write-site", "side": side, "role": "send", "idSource": "constant",
+        })
+    return found
+
+
 def _generic_packets(node) -> list[dict]:
     text = node.text or ""
     if "buffer." not in text or not any(marker in text for marker in _NET_MARKERS):
         return []
+    if is_zap_codec(text):
+        return _zap_packets(node)
     side = script_side(node)
     lines = text.split("\n")
     found = []
@@ -305,12 +377,18 @@ def extract_packets(export) -> dict:
         })
         counter[ns] += 1
 
-    generic: dict[int, list[dict]] = {}
+    generic: dict[tuple, list[dict]] = {}
     for node in scripts:
         for pk in _generic_packets(node):
-            generic.setdefault(pk["id"], []).append(pk)
-    for pid in sorted(generic):
-        group = generic[pid]
+            # Zap ids are per-direction, so identify its packets by event name; other codecs share one id space.
+            if pk["framework"] == "Zap":
+                key = ("Zap", pk["name"] or f"#{pk['id']}")
+            else:
+                key = ("buffer-codec", pk["id"])
+            generic.setdefault(key, []).append(pk)
+    for key in sorted(generic, key=lambda kk: (kk[0], str(kk[1]))):
+        group = generic[key]
+        pid = group[0]["id"]
         names = sorted({g["name"] for g in group if g["name"]})
         fields = max(
             (g["fields"] for g in group),
@@ -318,7 +396,7 @@ def extract_packets(export) -> dict:
         )
         packets.append({
             "id": pid, "name": names[0] if names else f"Packet_{pid}", "namespace": None,
-            "framework": "buffer-codec", "direction": _direction([(g["side"], g["role"]) for g in group]),
+            "framework": group[0]["framework"], "direction": _direction([(g["side"], g["role"]) for g in group]),
             "fields": fields, "reliability": "unknown", "scripts": sorted({g["script"] for g in group}),
             "evidence": "+".join(sorted({g["evidence"] for g in group})), "idSource": "constant",
             "named": bool(names), "nameCandidates": names[1:4],

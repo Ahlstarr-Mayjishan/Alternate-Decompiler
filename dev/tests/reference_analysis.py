@@ -1934,6 +1934,18 @@ return {}
             idx._db.close()
 
 
+    def test_family6_real_zap_compiler_output(self):
+        # Fixtures produced by the official Zap compiler (red-blox/zap 0.6.29) from tests/fixtures/zap/net.zap.
+        fixtures = ROOT / "tests/fixtures/zap"
+        self.fixture.add("zap_client", "ZapClient", "specials", (fixtures / "client.luau").read_text(encoding="utf-8"), "LocalScript")
+        self.fixture.add("zap_server", "ZapServer", "specials", (fixtures / "server.luau").read_text(encoding="utf-8"), "Script")
+        self.fixture.write()
+        graph = self.fixture.graph()
+        by_name = {p["name"]: p for p in graph["packets"] if p["framework"] == "Zap"}
+        self.assertEqual(sorted(by_name), ["Attack", "Damage"])
+        self.assertEqual((by_name["Attack"]["direction"], [(f["name"], f["type"]) for f in by_name["Attack"]["fields"]]), ("C->S", [("combo", "u16"), ("power", "f32")]))
+        self.assertEqual((by_name["Damage"]["direction"], [(f["name"], f["type"]) for f in by_name["Damage"]["fields"]]), ("S->C", [("amount", "u8"), ("crit", "boolean")]))
+
     def test_family6_real_blink_compiler_output(self):
         # Fixtures are produced by the official Blink compiler (1Axen/blink, MIT) from tests/fixtures/blink/Net.blink.
         fixtures = ROOT / "tests/fixtures/blink"
