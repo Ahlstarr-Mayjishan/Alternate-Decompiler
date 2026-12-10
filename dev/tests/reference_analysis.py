@@ -784,7 +784,7 @@ return {}
         proc = subprocess.run([sys.executable, str(query_script), "mcp", str(self.fixture.root)], input=stdin_jsonl, capture_output=True, text=True, check=True)
         responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
         self.assertEqual([r["id"] for r in responses], [1, 2, 3, 4, 5])
-        self.assertEqual(len(responses[1]["result"]["tools"]), 23)
+        self.assertEqual(len(responses[1]["result"]["tools"]), 17)
         self.assertIn("DoSwing", responses[2]["result"]["content"][0]["text"])
         self.assertIn("Game Brain", responses[4]["result"]["contents"][0]["text"])
 
@@ -1481,7 +1481,7 @@ return {}
         self.assertEqual(cls_res["count"], 1)
         # Still never needed to deserialize graph.json!
         self.assertFalse(fast_idx._full_loaded)
-        self.assertEqual(len(MCP_TOOLS), 23)
+        self.assertEqual(len(MCP_TOOLS), 17)
         if fast_idx._db:
             fast_idx._db.close()
 
@@ -1897,6 +1897,39 @@ return {}
             self.assertLess(time.perf_counter() - start, 0.3, tool["name"])
             json.dumps(result)
             self.assertTrue(tool["description"] and tool["inputSchema"]["type"] == "object", tool["name"])
+        if idx._db:
+            idx._db.close()
+
+
+    def test_mcp_consolidation_keeps_deprecated_aliases_with_identical_results(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_query_pkg.index import GameRefIndex
+        from potassium_ref_query_pkg import mcp as mcp_mod
+        self.fixture.add("ac_client", "Guard", "specials", 'local x = 1\nreturn x\n', "LocalScript")
+        self.fixture.write()
+        self.fixture.graph()
+        idx = GameRefIndex(self.fixture.root, fast=True)
+        visible = {t["name"] for t in mcp_mod.MCP_TOOLS}
+        self.assertTrue({"get_protocol", "trace", "search", "get_script"} <= visible)
+        for old in mcp_mod._CONSOLIDATED:
+            self.assertNotIn(old, visible)
+        pairs = [
+            ("get_remote_protocol", {"query": "", "limit": 5}, "get_protocol", {"kind": "remote", "limit": 5}),
+            ("get_packet_protocol", {"query": ""}, "get_protocol", {"kind": "packet", "limit": 30}),
+            ("trace_dependencies", {"query": "Guard", "depth": 2}, "trace", {"mode": "dependencies", "query": "Guard"}),
+            ("find_remote_callers_deep", {"query": "Guard"}, "trace", {"mode": "callers", "query": "Guard"}),
+            ("analyze_impact", {"query": "Guard"}, "trace", {"mode": "impact", "query": "Guard"}),
+            ("find_symbol", {"query": "Guard"}, "search", {"mode": "symbol", "query": "Guard"}),
+            ("search_scripts", {"pattern": "local"}, "search", {"mode": "text", "query": "local"}),
+            ("get_script_dossier", {"script": "Guard"}, "get_script", {"view": "dossier", "query": "Guard"}),
+            ("read_script_lines", {"script": "Guard", "start_line": 1, "end_line": 5}, "get_script", {"view": "lines", "query": "Guard", "start_line": 1, "end_line": 5}),
+        ]
+        for old, old_args, new, new_args in pairs:
+            self.assertEqual(
+                json.dumps(mcp_mod._dispatch_tool(idx, old, old_args), sort_keys=True),
+                json.dumps(mcp_mod._dispatch_tool(idx, new, new_args), sort_keys=True),
+                (old, new),
+            )
         if idx._db:
             idx._db.close()
 

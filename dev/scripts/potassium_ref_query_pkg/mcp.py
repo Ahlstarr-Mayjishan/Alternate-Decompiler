@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 from .index import MCP_PROTOCOL_VERSION, VERSION, GameRefIndex, QueryError
 
-MCP_TOOLS = [
+_ALL_TOOLS = [
     {
         "name": "get_game_brain",
         "description": "Get an executive architectural overview of the exported Roblox game: stats, PageRank core hub modules, top active remotes, execution flows, most-called symbols, mechanics counts, and live gameContext.",
@@ -283,7 +283,120 @@ MCP_TOOLS = [
 ]
 
 
+_CONSOLIDATED = {
+    "get_remote_protocol": "get_protocol(kind=remote)",
+    "get_packet_protocol": "get_protocol(kind=packet)",
+    "trace_dependencies": "trace(mode=dependencies)",
+    "find_remote_callers_deep": "trace(mode=callers)",
+    "analyze_impact": "trace(mode=impact)",
+    "find_shortest_path": "trace(mode=path)",
+    "find_symbol": "search(mode=symbol)",
+    "search_scripts": "search(mode=text)",
+    "get_script_dossier": "get_script(view=dossier)",
+    "read_script_lines": "get_script(view=lines)",
+}
+
+_COMPOSITE_TOOLS = [
+    {
+        "name": "get_protocol",
+        "description": "Network protocol lookup. kind=remote: RemoteEvent/Function/Bindable senders, argument shapes, commands, handlers, spy samples. kind=packet: binary buffer packets (Blink/ByteNet/Zap/custom) as PacketID -> event -> direction -> field schema.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": ["remote", "packet"], "default": "remote"},
+                "query": {"type": "string", "description": "Remote/command substring, or packet name/namespace/id.", "default": ""},
+                "direction": {"type": "string", "description": "kind=packet only: C->S, S->C, both.", "default": ""},
+                "limit": {"type": "integer", "default": 10},
+            },
+        },
+    },
+    {
+        "name": "trace",
+        "description": "Graph tracing. mode=dependencies: N-hop requires/requiredBy. mode=callers: deep remote callers. mode=impact: blast radius of changing a script. mode=path: shortest path from query to target.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["dependencies", "callers", "impact", "path"], "default": "dependencies"},
+                "query": {"type": "string", "description": "Script/remote name, logical path or id (source for mode=path)."},
+                "target": {"type": "string", "description": "mode=path only: destination.", "default": ""},
+                "depth": {"type": "integer", "default": 2},
+                "direction": {"type": "string", "description": "mode=impact: upstream | downstream | both.", "default": "both"},
+                "max_hops": {"type": "integer", "default": 6},
+                "undirected": {"type": "boolean", "default": False},
+                "include_libraries": {"type": "boolean", "default": False},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "search",
+        "description": "Find code. mode=symbol: exported function/module symbols by name. mode=text: regex/text search over readable scripts with line hits.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["symbol", "text"], "default": "symbol"},
+                "query": {"type": "string", "description": "Symbol name, or pattern for mode=text."},
+                "limit": {"type": "integer", "default": 25},
+                "ignore_case": {"type": "boolean", "default": True},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "get_script",
+        "description": "One script. view=dossier: structured summary (requires, remotes, exports, health, domain). view=lines: exact source line range.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "view": {"type": "string", "enum": ["dossier", "lines"], "default": "dossier"},
+                "query": {"type": "string", "description": "Script name, logical path or id."},
+                "start_line": {"type": "integer", "default": 1},
+                "end_line": {"type": "integer", "default": 80},
+            },
+            "required": ["query"],
+        },
+    },
+]
+
+# Visible tools: everything not folded into a composite, plus the composites. Folded names stay callable (deprecated aliases).
+MCP_TOOLS = [t for t in _ALL_TOOLS if t["name"] not in _CONSOLIDATED] + _COMPOSITE_TOOLS
+
+
 def _dispatch_tool(index: GameRefIndex, name: str, args: dict) -> dict:
+    if name == "get_protocol":
+        if str(args.get("kind", "remote")) == "packet":
+            return _dispatch_legacy(index, "get_packet_protocol", {"query": args.get("query", ""), "direction": args.get("direction", ""), "limit": args.get("limit", 30)})
+        return _dispatch_legacy(index, "get_remote_protocol", {"query": args.get("query", ""), "limit": args.get("limit", 10)})
+    if name == "trace":
+        mode = str(args.get("mode", "dependencies"))
+        query = args.get("query", "")
+        if mode == "callers":
+            return _dispatch_legacy(index, "find_remote_callers_deep", {"query": query, "depth": args.get("depth", 3)})
+        if mode == "impact":
+            return _dispatch_legacy(index, "analyze_impact", {"query": query, "depth": args.get("depth", 3), "direction": args.get("direction", "both"), "include_libraries": args.get("include_libraries", False)})
+        if mode == "path":
+            return _dispatch_legacy(index, "find_shortest_path", {"source": query, "target": args.get("target", ""), "max_hops": args.get("max_hops", 6), "undirected": args.get("undirected", False)})
+        if mode != "dependencies":
+            raise QueryError(f"Unknown trace mode: {mode}")
+        return _dispatch_legacy(index, "trace_dependencies", {"query": query, "depth": args.get("depth", 2)})
+    if name == "search":
+        mode = str(args.get("mode", "symbol"))
+        if mode == "text":
+            return _dispatch_legacy(index, "search_scripts", {"pattern": args.get("query", ""), "limit": args.get("limit", 25), "ignore_case": args.get("ignore_case", True)})
+        if mode != "symbol":
+            raise QueryError(f"Unknown search mode: {mode}")
+        return _dispatch_legacy(index, "find_symbol", {"query": args.get("query", ""), "limit": args.get("limit", 30)})
+    if name == "get_script":
+        view = str(args.get("view", "dossier"))
+        if view == "lines":
+            return _dispatch_legacy(index, "read_script_lines", {"script": args.get("query", ""), "start_line": args.get("start_line", 1), "end_line": args.get("end_line", 80)})
+        if view != "dossier":
+            raise QueryError(f"Unknown get_script view: {view}")
+        return _dispatch_legacy(index, "get_script_dossier", {"script": args.get("query", "")})
+    return _dispatch_legacy(index, name, args)
+
+
+def _dispatch_legacy(index: GameRefIndex, name: str, args: dict) -> dict:
     if name == "get_game_brain":
         return index.get_game_brain()
     if name == "get_remote_protocol":
