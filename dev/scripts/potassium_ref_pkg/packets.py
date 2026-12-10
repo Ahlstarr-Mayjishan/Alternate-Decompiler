@@ -1,0 +1,328 @@
+"""Family #6 binary packet codec parser (Blink / ByteNet / Zap / generic `buffer` dispatchers).
+
+Produces a deterministic packet table: ``PacketID -> Event -> Direction -> Field schema``.
+
+Evidence rules (to keep false positives at zero):
+* ByteNet packets come from declarative ``definePacket`` calls inside a script that also names ByteNet.
+* Generic codecs are only parsed in scripts that contain Roblox networking markers, and only for
+  functions/branches whose first buffer access is a constant integer packet id.
+* IDs found from declaration order (ByteNet) are marked ``idSource = declaration-order`` because the
+  runtime may assign them differently; IDs read straight from write/read sites are ``constant``.
+"""
+
+from __future__ import annotations
+
+import re
+
+from .model import PAGE_BYTES, md
+
+_NET_MARKERS = (
+    "FireServer", "FireClient", "FireAllClients", "OnServerEvent", "OnClientEvent",
+    "InvokeServer", "OnServerInvoke", "RemoteEvent", "RemoteFunction", "UnreliableRemoteEvent",
+)
+_WRITE_RE = re.compile(r"buffer\.write(u8|u16|u32|i8|i16|i32|f32|f64|string)\s*\((.*)\)")
+_ID_WRITE_RE = re.compile(r"buffer\.write(u8|u16|u32)\s*\(\s*[\w.]+\s*,\s*[^,]+,\s*(\d+)\s*\)")
+_READ_RE = re.compile(r"buffer\.read(u8|u16|u32|i8|i16|i32|f32|f64|string)\s*\(")
+_FUNC_RE = re.compile(r"^(\s*)(?:local\s+)?(?:function\s+([\w.:]+)\s*\(|([\w.]+)\s*=\s*function\s*\()")
+_DISPATCH_RE = re.compile(r"^(\s*)local\s+(\w+)\s*=\s*buffer\.read(u8|u16|u32)\s*\(")
+_BRANCH_RE = re.compile(r"^(\s*)(?:if|elseif)\s+(\w+)\s*==\s*(\d+)\s+then\b")
+_DEFINE_PACKET_RE = re.compile(r"([A-Za-z_]\w*)\s*=\s*[\w.]*definePacket\s*\(")
+_NAMESPACE_RE = re.compile(r"defineNamespace\s*\(\s*[\"']([^\"']+)[\"']")
+_CALL_RE = re.compile(r"([A-Za-z_][\w.]*)\s*[:(]")
+_SKIP_CALLS = {"buffer", "if", "local", "return", "print", "warn", "table", "math", "string", "ipairs", "pairs", "elseif", "task", "typeof"}
+
+_CLIENT_ROOTS = {"StarterPlayer", "StarterPlayerScripts", "StarterGui", "StarterPack", "ReplicatedFirst", "StarterCharacterScripts"}
+_SERVER_ROOTS = {"ServerScriptService", "ServerStorage"}
+
+
+def script_side(node) -> str:
+    """Execution side of a script from class and location: client / server / shared."""
+    if node.cls == "LocalScript":
+        return "client"
+    segments = set(node.segments)
+    if segments & _SERVER_ROOTS:
+        return "server"
+    if segments & _CLIENT_ROOTS:
+        return "client"
+    if node.cls == "Script":
+        return "server"
+    return "shared"
+
+
+def _balanced(text: str, open_idx: int, opener: str, closer: str) -> int:
+    depth = 0
+    i = open_idx
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == opener:
+            depth += 1
+        elif ch == closer:
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _split_top(text: str) -> list[str]:
+    parts, depth, cur = [], 0, []
+    for ch in text:
+        if ch in "({[":
+            depth += 1
+        elif ch in ")}]":
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        parts.append("".join(cur))
+    return parts
+
+
+def _norm_type(expr: str) -> str:
+    expr = re.sub(r"\s+", " ", expr.strip())
+    expr = re.sub(r"\b\w+\.(?=(?:uint|int|float|string|bool|optional|array|map|struct|vec|cframe|inst|nothing|unknown|buff))", "", expr)
+    return expr[:48]
+
+
+def _bytenet_packets(node) -> list[dict]:
+    text = node.text or ""
+    if "definePacket" not in text or "ByteNet" not in text and "bytenet" not in node.logical.lower():
+        return []
+    found = []
+    namespaces = [(m.start(), m.group(1)) for m in _NAMESPACE_RE.finditer(text)]
+    for m in _DEFINE_PACKET_RE.finditer(text):
+        open_idx = m.end() - 1
+        close = _balanced(text, open_idx, "(", ")")
+        if close < 0:
+            continue
+        arg = text[open_idx + 1:close]
+        namespace = None
+        for pos, ns in namespaces:
+            if pos < m.start():
+                namespace = ns
+        fields: list[dict] = []
+        struct = re.search(r"struct\s*\(\s*\{", arg)
+        if struct:
+            brace = arg.index("{", struct.start())
+            end = _balanced(arg, brace, "{", "}")
+            if end > 0:
+                for i, part in enumerate(_split_top(arg[brace + 1:end])):
+                    part = part.strip()
+                    if not part:
+                        continue
+                    km = re.match(r"([A-Za-z_]\w*)\s*=\s*(.+)$", part, re.S)
+                    fields.append({"name": km.group(1), "type": _norm_type(km.group(2))} if km else {"name": f"f{i + 1}", "type": _norm_type(part)})
+        else:
+            vm = re.search(r"value\s*=\s*([^,}]+(?:\([^)]*\))?)", arg)
+            if vm and _norm_type(vm.group(1)) not in {"nothing", "ByteNet.nothing"}:
+                fields.append({"name": "value", "type": _norm_type(vm.group(1))})
+        rel = re.search(r"reliabilityType\s*=\s*[\"'](\w+)[\"']", arg)
+        found.append({
+            "name": m.group(1), "namespace": namespace, "framework": "ByteNet", "fields": fields,
+            "reliability": rel.group(1) if rel else "reliable", "script": node.id, "evidence": "declaration",
+        })
+    return found
+
+
+def _func_blocks(lines: list[str]):
+    """Yield (name, start_idx, end_idx) using indentation-matched `end` (decompiler output is regular)."""
+    i = 0
+    n = len(lines)
+    while i < n:
+        m = _FUNC_RE.match(lines[i])
+        if not m:
+            i += 1
+            continue
+        indent = len(m.group(1))
+        name = (m.group(2) or m.group(3) or "").split(".")[-1].split(":")[-1]
+        j = i + 1
+        while j < n:
+            line = lines[j]
+            if line.strip() and len(line) - len(line.lstrip()) <= indent and line.lstrip().startswith(("end", "until")):
+                break
+            j += 1
+        yield name, i, min(j, n - 1)
+        i += 1
+
+
+def _write_fields(body: list[str], skip_id: bool) -> list[dict]:
+    fields = []
+    seen_id = not skip_id
+    for line in body:
+        m = _WRITE_RE.search(line.strip())
+        if not m:
+            continue
+        if not seen_id:
+            seen_id = True
+            continue
+        args = _split_top(m.group(2))
+        value = args[2].strip() if len(args) >= 3 else ""
+        simple = re.fullmatch(r"[A-Za-z_][\w.]*", value)
+        fname = value.split(".")[-1] if simple else f"f{len(fields) + 1}"
+        fields.append({"name": fname, "type": m.group(1)})
+    return fields
+
+
+def _generic_packets(node) -> list[dict]:
+    text = node.text or ""
+    if "buffer." not in text or not any(marker in text for marker in _NET_MARKERS):
+        return []
+    side = script_side(node)
+    lines = text.split("\n")
+    found = []
+    for name, start, end in _func_blocks(lines):
+        body = lines[start + 1:end]
+        first = next((_ID_WRITE_RE.search(b) for b in body if "buffer.write" in b), None)
+        if not first:
+            continue
+        found.append({
+            "id": int(first.group(2)), "name": name or None, "framework": "buffer-codec",
+            "fields": _write_fields(body, True), "script": node.id, "evidence": "write-site",
+            "side": side, "role": "send", "idSource": "constant",
+        })
+    i = 0
+    n = len(lines)
+    while i < n:
+        dm = _DISPATCH_RE.match(lines[i])
+        if not dm:
+            i += 1
+            continue
+        var = dm.group(2)
+        j = i + 1
+        window_end = min(n, i + 400)
+        branches = []
+        while j < window_end:
+            bm = _BRANCH_RE.match(lines[j])
+            if bm and bm.group(2) == var:
+                branches.append((int(bm.group(3)), j, len(bm.group(1))))
+            j += 1
+        for k, (pid, at, indent) in enumerate(branches):
+            stop = branches[k + 1][1] if k + 1 < len(branches) else min(window_end, at + 60)
+            body = lines[at + 1:stop]
+            fields = [{"name": f"f{idx + 1}", "type": rm.group(1)} for idx, rm in enumerate(r for b in body for r in _READ_RE.finditer(b))]
+            pname = None
+            for b in body:
+                for cm in _CALL_RE.finditer(b):
+                    cand = cm.group(1)
+                    if cand.split(".")[0] in _SKIP_CALLS or cand.startswith("buffer"):
+                        continue
+                    pname = cand.split(".")[-1]
+                    break
+                if pname:
+                    break
+            found.append({
+                "id": pid, "name": pname, "framework": "buffer-codec", "fields": fields, "script": node.id,
+                "evidence": "read-site", "side": side, "role": "recv", "idSource": "constant",
+            })
+        i += 1
+    return found
+
+
+def _direction(sites: list[tuple[str, str]]) -> str:
+    dirs = set()
+    for side, role in sites:
+        if side == "shared":
+            continue
+        if (side, role) in {("client", "send"), ("server", "recv")}:
+            dirs.add("C->S")
+        else:
+            dirs.add("S->C")
+    if len(dirs) == 2:
+        return "both"
+    return next(iter(dirs)) if dirs else "unknown"
+
+
+def extract_packets(export) -> dict:
+    """Return the deterministic packet table for every script with binary-codec evidence."""
+    scripts = sorted((n for n in export.scripts if not n.missing and n.text), key=lambda n: (n.segments, n.id))
+    declared: list[dict] = []
+    for node in scripts:
+        declared.extend(_bytenet_packets(node))
+
+    # ByteNet direction from call sites: Name.send(...) on the client, Name.sendTo*(...) on the server.
+    by_name: dict[str, list[dict]] = {}
+    for pk in declared:
+        by_name.setdefault(pk["name"], []).append(pk)
+    for pk in declared:
+        sites = []
+        for node in scripts:
+            text = node.text
+            if pk["name"] not in text:
+                continue
+            side = script_side(node)
+            if re.search(rf"\b{re.escape(pk['name'])}\s*\.\s*send\s*\(", text):
+                sites.append((side, "send"))
+            if re.search(rf"\b{re.escape(pk['name'])}\s*\.\s*sendTo\w*\s*\(", text):
+                sites.append(("server", "send"))
+            if re.search(rf"\b{re.escape(pk['name'])}\s*\.\s*listen\s*\(", text):
+                sites.append((side, "recv"))
+        pk["direction"] = _direction(sites)
+    counter: dict[str | None, int] = {}
+    packets: list[dict] = []
+    for pk in sorted(declared, key=lambda p: (p["namespace"] or "", p["script"])):
+        ns = pk["namespace"]
+        counter[ns] = counter.get(ns, 0)
+        packets.append({
+            "id": counter[ns], "name": pk["name"], "namespace": ns, "framework": "ByteNet",
+            "direction": pk["direction"], "fields": pk["fields"], "reliability": pk["reliability"],
+            "scripts": [pk["script"]], "evidence": "declaration", "idSource": "declaration-order",
+        })
+        counter[ns] += 1
+
+    generic: dict[int, list[dict]] = {}
+    for node in scripts:
+        for pk in _generic_packets(node):
+            generic.setdefault(pk["id"], []).append(pk)
+    for pid in sorted(generic):
+        group = generic[pid]
+        names = sorted({g["name"] for g in group if g["name"]})
+        fields = max((g["fields"] for g in group), key=len)
+        packets.append({
+            "id": pid, "name": names[0] if names else f"Packet_{pid}", "namespace": None,
+            "framework": "buffer-codec", "direction": _direction([(g["side"], g["role"]) for g in group]),
+            "fields": fields, "reliability": "unknown", "scripts": sorted({g["script"] for g in group}),
+            "evidence": "+".join(sorted({g["evidence"] for g in group})), "idSource": "constant",
+            "named": bool(names), "nameCandidates": names[1:4],
+        })
+    packets.sort(key=lambda p: (p["framework"], p["namespace"] or "", p["id"], p["name"]))
+    edges = []
+    for pk in packets:
+        for sid in pk["scripts"]:
+            edges.append({"kind": "packet", "packet": pk["name"], "id": pk["id"], "framework": pk["framework"], "script": sid, "direction": pk["direction"]})
+    return {
+        "packets": packets, "packetEdges": edges,
+        "frameworks": sorted({p["framework"] for p in packets}),
+        "note": "ByteNet ids follow declaration order and must be confirmed at runtime (Remote Spy); buffer-codec ids are constants read from code.",
+    }
+
+
+def render_packets_markdown(table: dict, name_for_script, max_bytes: int = PAGE_BYTES - 300) -> str:
+    packets = table.get("packets") or []
+    head = (
+        "# Binary Packet Table (Family #6)\n\n"
+        "[Game Brain](GAME-BRAIN.md) · [Protocol](PROTOCOL.md) · [Interaction Surface](INTERACTION-SURFACE.md).\n\n"
+        f"{len(packets)} packet(s). Frameworks: {md(', '.join(table.get('frameworks') or ['none']))}. "
+        f"{md(table.get('note', ''))}\n\n"
+    )
+    if not packets:
+        return head + "No binary packet codec evidence found in available source.\n"
+    head += "| ID | Event | Dir | Fields | Script |\n|---|---|---|---|---|\n"
+    rows = []
+    for pk in packets:
+        fields = ", ".join(f"{f['name']}:{f['type']}" for f in pk["fields"][:8]) or "-"
+        if len(pk["fields"]) > 8:
+            fields += f", +{len(pk['fields']) - 8}"
+        ident = f"{pk['namespace']}#{pk['id']}" if pk.get("namespace") else str(pk["id"])
+        rows.append(f"| {md(ident)} | {md(pk['name'])} | {pk['direction']} | {md(fields)} | {md(name_for_script(pk['scripts'][0]))} |")
+    out = head
+    for i, row in enumerate(rows):
+        if len((out + row + "\n").encode("utf-8")) > max_bytes - 80:
+            out += f"\n... {len(rows) - i} more row(s) in graph.json `packets`.\n"
+            break
+        out += row + "\n"
+    return out

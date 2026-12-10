@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 from .analyzer import _clean_inline, _extract_module_dispatcher_behaviors, _extract_module_proxy_behaviors, _extract_module_static_exports, analyze_script
+from .packets import extract_packets
 from .arch_detect import build_unique_remote_name_map, detect_network_architecture, extract_module_oop_remote_wrappers, extract_service_rpc_map
 from .data_schemas import build_data_schemas
 from .model import FORMAT, HEADER_LINES, REMOTES, SCRIPTS, VERSION, RefError, is_roblox_core_segments, no_links, normalize_player_segments, read_bytes, read_json, regular
@@ -917,6 +918,7 @@ def build_graph(export, watch, previous, spy_events=None):
         clone_set,
     )
     net_arch = detect_network_architecture(export, edges, unresolved, stats)
+    packet_table = extract_packets(export)
     graph = {"format": FORMAT, "formatVersion": 1, "analyzerVersion": VERSION, "sourceSchemaVersion": 2,
              "headerLines": HEADER_LINES, "nodes": nodes, "scripts": scripts, "edges": edges,
              "remotes": remotes, "protocol": protocol, "hubs": hubs, "mechanics": mechanics,
@@ -925,6 +927,8 @@ def build_graph(export, watch, previous, spy_events=None):
              "physicsMutators": sem_bundle.get("physicsMutators") or [],
              "interactionSurface": interaction_surface,
              "networkArchitecture": net_arch,
+             "packets": packet_table["packets"], "packetEdges": packet_table["packetEdges"],
+             "packetNote": packet_table["note"],
              "uiMap": ui_map, "dataSchemas": data_schemas, "pitfalls": pitfalls_list[:80],
              "moduleCalls": all_module_calls, "flows": flows,
              "verifiedLiveFlows": verified_live_flows_summary,

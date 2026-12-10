@@ -11,6 +11,7 @@ from .data_schemas import render_data_schemas_markdown, render_ui_tree_markdown,
 from .diagrams import build_graphs_markdown
 from .fast_index import write_query_sqlite
 from .graph import _is_library_node, _subsystem_name
+from .packets import render_packets_markdown
 from .model import FORMAT, HEADER_LINES, PAGE_BYTES, VERSION, RefError, digest, json_bytes, md, normalize_logical_path, safe_name, shorten, shorten_path, utf16_len
 from .surface import render_interaction_surface_md
 from .ui_map import render_ui_map_markdown
@@ -532,6 +533,8 @@ def render(directory, export, graph, hashes):
     if net_arch.get("primaryFamily"):
         fw_txt = f" ({', '.join(net_arch['frameworks'][:5])})" if net_arch.get("frameworks") else ""
         arch_line = f"- **Network architecture**: **{md(net_arch['primaryFamily'])}**{md(fw_txt)}.\n"
+        if graph.get("packets"):
+            arch_line += f"- **Binary packets**: {len(graph['packets'])} decoded packet(s) in [PACKETS.md](PACKETS.md).\n"
         if net_arch.get("multiplexerWarning"):
             arch_line += f"- **Architecture advisory**: {md(net_arch['multiplexerWarning'])} {md(net_arch.get('recommendedWorkflow', ''))}\n"
     missing_server = sum(1 for n in export.nodes.values() if n.cls == "Script" and n.missing)
@@ -1075,12 +1078,15 @@ def render(directory, export, graph, hashes):
         bom = b"\xef\xbb\xbf"
         body = bom + prefix + node.raw[3:] if node.raw.startswith(bom) else prefix + node.raw
         write_file(directory, node.readable, body)
+    write_file(directory, "PACKETS.md", render_packets_markdown(
+        {"packets": graph.get("packets") or [], "frameworks": sorted({p["framework"] for p in graph.get("packets") or []}), "note": graph.get("packetNote", "")},
+        lambda ident: export.nodes[ident].logical if ident in export.nodes else ident))
     write_file(directory, "INTERACTION-SURFACE.md", render_interaction_surface_md(graph.get("interactionSurface") or {}, max_bytes=PAGE_BYTES - 256))
     graph_raw = json_bytes(graph)
     write_file(directory, "graph.json", graph_raw)
     write_query_sqlite(directory, graph, graph_raw)
     write_file(directory, "hashes.json", json_bytes(hashes))
-    for name in ("INDEX.md", "REMOTES.md", "CHANGES.md", "GAME-BRAIN.md", "INTERACTION-SURFACE.md", "GRAPHS.md", "UI-MAP.md", "DATA-SCHEMAS.md", "WORLD-TREE.md", "UI-TREE.md", "PROTOCOL.md", "MECHANICS.md", "FLOWS.md", "STATE-BUS.md", "CLASSES.md", "AGENT-QUICKSTART.md"):
+    for name in ("INDEX.md", "REMOTES.md", "CHANGES.md", "GAME-BRAIN.md", "INTERACTION-SURFACE.md", "GRAPHS.md", "UI-MAP.md", "DATA-SCHEMAS.md", "WORLD-TREE.md", "UI-TREE.md", "PROTOCOL.md", "PACKETS.md", "MECHANICS.md", "FLOWS.md", "STATE-BUS.md", "CLASSES.md", "AGENT-QUICKSTART.md"):
         if (directory / name).stat().st_size > PAGE_BYTES:
             raise RefError(f"Summary {name} exceeds the 10000-byte document budget")
     actual = sum(1 for path in (directory / "readable").rglob("*.luau") if path.is_file()) if export.scripts else 0

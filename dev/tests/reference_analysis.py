@@ -1742,6 +1742,90 @@ return {}
         self.assertLessEqual(len(gb_md.encode("utf-8")), ref.PAGE_BYTES)
 
 
+    def test_family6_packet_codec_bytenet_and_generic_buffer(self):
+        self.fixture.add(
+            "bn_defs", "Packets", "specials",
+            'local ByteNet = require(script.Parent.ByteNet)\n'
+            'return ByteNet.defineNamespace("Combat", function()\n'
+            '\treturn { packets = {\n'
+            '\t\tHit = ByteNet.definePacket({ value = ByteNet.struct({ target = ByteNet.uint8, damage = ByteNet.float32 }) }),\n'
+            '\t\tDodge = ByteNet.definePacket({ value = ByteNet.nothing }),\n'
+            '\t} }\nend)\n',
+        )
+        self.fixture.add("bn_lib", "ByteNet", "specials", 'local M = {}\nM.buf = buffer.create(8)\nfunction M.defineNamespace() end\nreturn M\n')
+        self.fixture.add(
+            "bn_client", "CombatClient", "specials",
+            'local P = require(script.Parent.Packets)\nP.packets.Hit.send({ target = 1, damage = 2.5 })\n', "LocalScript",
+        )
+        self.fixture.add(
+            "bn_server", "CombatServer", "specials",
+            'local P = require(script.Parent.Packets)\nP.packets.Hit.listen(function() end)\nP.packets.Dodge.sendTo(nil, game.Players.X)\n', "Script",
+        )
+        self.fixture.add(
+            "codec_client", "ClientNet", "specials",
+            'local remote = game.ReplicatedStorage.Remotes.Main\n'
+            'local function Attack(p1, p2)\n'
+            '\tlocal b = buffer.create(8)\n'
+            '\tbuffer.writeu8(b, 0, 7)\n'
+            '\tbuffer.writeu16(b, 1, p1.Combo)\n'
+            '\tbuffer.writef32(b, 3, p2)\n'
+            '\tremote:FireServer(b)\n'
+            'end\n', "LocalScript",
+        )
+        self.fixture.add(
+            "codec_server", "ServerNet", "specials",
+            'local remote = game.ReplicatedStorage.Remotes.Main\n'
+            'remote.OnServerEvent:Connect(function(plr, b)\n'
+            '\tlocal id = buffer.readu8(b, 0)\n'
+            '\tif id == 7 then\n'
+            '\t\tlocal combo = buffer.readu16(b, 1)\n'
+            '\t\tHandlers.Attack(plr, combo)\n'
+            '\telseif id == 9 then\n'
+            '\t\tHandlers.Block(plr)\n'
+            '\tend\n'
+            'end)\n', "Script",
+        )
+        # Negative: save-data serializer with buffer ops but no networking evidence.
+        self.fixture.add(
+            "save_codec", "SaveCodec", "specials",
+            'local function Pack(d)\n\tlocal b = buffer.create(4)\n\tbuffer.writeu8(b, 0, 3)\n\treturn b\nend\nreturn Pack\n',
+        )
+        self.fixture.write()
+        graph = self.fixture.graph()
+        packets = {(p["framework"], p["name"]): p for p in graph["packets"]}
+        hit = packets[("ByteNet", "Hit")]
+        self.assertEqual(hit["namespace"], "Combat")
+        self.assertEqual(hit["direction"], "C->S")
+        self.assertEqual([(f["name"], f["type"]) for f in hit["fields"]], [("target", "uint8"), ("damage", "float32")])
+        self.assertEqual(hit["idSource"], "declaration-order")
+        self.assertEqual(packets[("ByteNet", "Dodge")]["direction"], "S->C")
+        self.assertEqual(packets[("ByteNet", "Dodge")]["fields"], [])
+        by_id = {p["id"]: p for p in graph["packets"] if p["framework"] == "buffer-codec"}
+        self.assertEqual(sorted(by_id), [7, 9])
+        self.assertEqual(by_id[7]["name"], "Attack")
+        self.assertEqual(by_id[7]["direction"], "C->S")
+        self.assertEqual([f["type"] for f in by_id[7]["fields"]], ["u16", "f32"])
+        self.assertEqual(by_id[7]["fields"][0]["name"], "Combo")
+        self.assertEqual(by_id[9]["name"], "Block")
+        self.assertEqual(by_id[9]["direction"], "C->S")
+        self.assertNotIn("SaveCodec", [p["name"] for p in graph["packets"]])
+        self.assertTrue(graph["packetEdges"] and all(e["kind"] == "packet" for e in graph["packetEdges"]))
+        md = (self.fixture.root / "_ref/PACKETS.md").read_text(encoding="utf-8")
+        self.assertIn("Combat#0", md)
+        self.assertLessEqual(len(md.encode("utf-8")), ref.PAGE_BYTES)
+        first = tree_hashes(self.fixture.root / "_ref")
+        ref.run(self.fixture.root)
+        self.assertEqual(first, tree_hashes(self.fixture.root / "_ref"))
+
+    def test_packets_absent_without_codec_evidence(self):
+        self.fixture.add("fx", "Blink", "specials", 'local M = {}\nfunction M.Play() end\nreturn M\n')
+        self.fixture.write()
+        graph = self.fixture.graph()
+        self.assertEqual(graph["packets"], [])
+        md = (self.fixture.root / "_ref/PACKETS.md").read_text(encoding="utf-8")
+        self.assertIn("No binary packet codec evidence", md)
+
+
 def benchmark(directory, count):
     fixture = Fixture(directory)
     for index in range(max(0, count - 1)):
