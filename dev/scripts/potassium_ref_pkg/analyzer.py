@@ -355,6 +355,7 @@ def analyze_script(export, node, parse_cache=None):
     is_proxy_wrapper_mod = (
         node.id in getattr(export, "module_remote_folders", {})
         or node.id in getattr(export, "module_remote_dispatchers", {})
+        or node.id in getattr(export, "module_oop_remote_wrappers", {})
     )
 
     def remote(owner_expr, api, line, mode, accepted, direction, proto_extra=None):
@@ -403,6 +404,85 @@ def analyze_script(export, node, parse_cache=None):
     for call in sorted(parser.calls, key=lambda expr: expr.token.start):
         callee, args, method = call.data
         value = resolver.resolve(callee)
+        # Family #5A: Knit / Service-Proxy RPC call (`ShopService:BuyItem(a, b)` -> Services/ShopService/RF/BuyItem)
+        if value.kind == "service_rpc_method":
+            rid, _, _ = value.value
+            rem_cls = export.nodes[rid].cls
+            concrete_api = "InvokeServer" if rem_cls == "RemoteFunction" else "FireServer"
+            shapes = [_summarize_expr(a, resolver) for a in args[:8]]
+            cmd_lit = _extract_command_literal(args, concrete_api, resolver)
+            result["remoteSites"] += 1
+            result["remotes"].append(edge("remote", rid, call.token.line, api=concrete_api, mode="send", direction="client->server", evidence="static-knit-rpc"))
+            proto_events.append({
+                "remote": rid, "script": node.id, "line": call.token.line,
+                "api": concrete_api, "mode": "send", "direction": "client->server",
+                "argCount": len(args), "argShapes": shapes, "command": cmd_lit,
+            })
+            continue
+        if callee.kind == "member":
+            _owner_expr, _api_name = callee.data
+            _owner_res = resolver.resolve(_owner_expr)
+            # Family #5A: Knit / Service-Proxy RPC Signal (`ShopService.ItemBought:Connect(fn)` / `:Fire(...)`)
+            if _owner_res.kind == "service_rpc_signal" and method:
+                rid, _, _ = _owner_res.value
+                if _api_name in {"Connect", "Once", "Wait"}:
+                    fn_params = _extract_func_params(args[0], resolver) if args and _api_name != "Wait" else None
+                    result["remoteSites"] += 1
+                    result["remotes"].append(edge("remote", rid, call.token.line, api=f"OnClientEvent:{_api_name}", mode="listen", direction="server->client", evidence="static-knit-rpc"))
+                    proto_events.append({
+                        "remote": rid, "script": node.id, "line": call.token.line,
+                        "api": f"OnClientEvent:{_api_name}", "mode": "listen", "direction": "server->client",
+                        "params": fn_params,
+                    })
+                    continue
+                if _api_name in {"Fire", "FireServer"}:
+                    shapes = [_summarize_expr(a, resolver) for a in args[:8]]
+                    cmd_lit = _extract_command_literal(args, "FireServer", resolver)
+                    result["remoteSites"] += 1
+                    result["remotes"].append(edge("remote", rid, call.token.line, api="FireServer", mode="send", direction="client->server", evidence="static-knit-rpc"))
+                    proto_events.append({
+                        "remote": rid, "script": node.id, "line": call.token.line,
+                        "api": "FireServer", "mode": "send", "direction": "client->server",
+                        "argCount": len(args), "argShapes": shapes, "command": cmd_lit,
+                    })
+                    continue
+            # Family #5B: OOP Remote Wrapper Handle (`ShootBridge:Fire(a, b)` / `ShootBridge:Connect(fn)`)
+            if _owner_res.kind == "oop_remote_handle":
+                handle_target, mod_id, is_missing = _owner_res.value
+                oop_w = getattr(export, "module_oop_remote_wrappers", {}).get(mod_id)
+                if oop_w:
+                    is_send = _api_name in oop_w["sendMethods"]
+                    is_listen = _api_name in oop_w["listenMethods"]
+                    if is_send or is_listen:
+                        if is_missing:
+                            folder_id, parts = handle_target
+                            rid = _ensure_inferred_remote(export, folder_id, parts, {"RemoteEvent", "RemoteFunction"})
+                            ev_tag = "static-oop-inferred"
+                        else:
+                            rid = handle_target
+                            ev_tag = "static-oop-wrapper"
+                        rem_cls = export.nodes[rid].cls
+                        result["remoteSites"] += 1
+                        if is_send:
+                            concrete_api = "InvokeServer" if (rem_cls == "RemoteFunction" or "Invoke" in _api_name) else "FireServer"
+                            shapes = [_summarize_expr(a, resolver) for a in args[:8]]
+                            cmd_lit = _extract_command_literal(args, concrete_api, resolver)
+                            result["remotes"].append(edge("remote", rid, call.token.line, api=concrete_api, mode="send", direction="client->server", evidence=ev_tag))
+                            proto_events.append({
+                                "remote": rid, "script": node.id, "line": call.token.line,
+                                "api": concrete_api, "mode": "send", "direction": "client->server",
+                                "argCount": len(args), "argShapes": shapes, "command": cmd_lit,
+                            })
+                        else:
+                            concrete_api = "OnClientInvoke" if rem_cls == "RemoteFunction" else f"OnClientEvent:{_api_name}" if _api_name in {"Connect", "Once", "Wait"} else "OnClientEvent:Connect"
+                            fn_params = _extract_func_params(args[0], resolver) if args and _api_name != "Wait" else None
+                            result["remotes"].append(edge("remote", rid, call.token.line, api=concrete_api, mode="listen", direction="server->client", evidence=ev_tag))
+                            proto_events.append({
+                                "remote": rid, "script": node.id, "line": call.token.line,
+                                "api": concrete_api, "mode": "listen", "direction": "server->client",
+                                "params": fn_params,
+                            })
+                        continue
         if value.kind == "module_member":
             target_mod, sym = value.value
             if isinstance(sym, str):

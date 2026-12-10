@@ -527,11 +527,19 @@ def render(directory, export, graph, hashes):
             remote_detail += f", {rb['inferred']} inferred-child"
         remote_detail += ")"
     dedup_note = f", {len(clone_set)} runtime clones collapsed" if clone_set else ""
+    net_arch = graph.get("networkArchitecture") or {}
+    arch_line = ""
+    if net_arch.get("primaryFamily"):
+        fw_txt = f" ({', '.join(net_arch['frameworks'][:5])})" if net_arch.get("frameworks") else ""
+        arch_line = f"- **Network architecture**: **{md(net_arch['primaryFamily'])}**{md(fw_txt)}.\n"
+        if net_arch.get("multiplexerWarning"):
+            arch_line += f"- **Architecture advisory**: {md(net_arch['multiplexerWarning'])} {md(net_arch.get('recommendedWorkflow', ''))}\n"
     brain = (
         "# Game Brain — AI Architecture Overview\n\n"
         f"{place_line}{len(export.scripts)} scripts ({module_count} ModuleScript, {local_count} LocalScript, {server_count} Script{dedup_note}) · "
         f"{len(graph['remotes'])} remotes/bindables.\n\n"
         f"- **Static link coverage**: requires **{rate(graph['stats']['require'])}**, remotes **{rate(graph['stats']['remote'])}**{remote_detail}.\n"
+        f"{arch_line}"
         f"- **Parse health**: {graph['stats']['fullyParsedFiles']} fully parsed, {graph['stats']['partialOrUnsupportedFiles']} partial/unsupported, {graph['stats']['missingSources']} missing source.\n"
     )
     if isinstance(tovek_meta, dict) and tovek_meta.get("uniqueBytecodes", 0) > 0:

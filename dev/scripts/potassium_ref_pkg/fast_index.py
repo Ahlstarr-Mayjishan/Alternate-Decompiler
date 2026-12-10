@@ -105,6 +105,7 @@ def write_query_sqlite(stage: Path, graph: dict, graph_bytes: bytes) -> Path:
             "interactionSurface",
             "limitations",
             "mechanics",
+            "networkArchitecture",
             "pitfalls",
             "protocol",
             "stateBus",

@@ -283,6 +283,7 @@ class GameRefIndex:
             "topFlows": self.flows[:10],
             "topCalledSymbols": top_symbols,
             "mechanicsSummary": mech_counts,
+            "networkArchitecture": self._meta("networkArchitecture", None),
             "gameContext": self.mechanics.get("gameContext"),
         }
 

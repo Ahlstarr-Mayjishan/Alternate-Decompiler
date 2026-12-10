@@ -348,6 +348,14 @@ class Resolver:
                 if name == "Event":
                     return Resolved("local_bindable", owner.value)
                 return Resolved("unknown", reason="Local BindableEvent member")
+            if owner.kind == "service_rpc":
+                svc_info = getattr(self.export, "service_rpc_map", {}).get(owner.value)
+                if svc_info:
+                    if name in svc_info["rf"]:
+                        return Resolved("service_rpc_method", (svc_info["rf"][name], owner.value, name))
+                    if name in svc_info["re"]:
+                        return Resolved("service_rpc_signal", (svc_info["re"][name], owner.value, name))
+                return Resolved("unknown", reason=f"Service RPC member {name!r} not found")
             if owner.kind == "table":
                 field_expr = self._get_table_field_expr(owner.value, name)
                 if field_expr is not None:
@@ -365,6 +373,9 @@ class Resolver:
                         return Resolved("module", autoload[name])
                 return Resolved("unknown", reason="Member owner is not a known Instance/table")
             if owner.kind == "module":
+                oop_w = getattr(self.export, "module_oop_remote_wrappers", {}).get(owner.value)
+                if oop_w and name in oop_w["ctorMethods"]:
+                    return Resolved("module_member", (owner.value, name))
                 mod_exports = self.export.module_exports.get(owner.value)
                 if mod_exports and name in mod_exports:
                     return mod_exports[name]
@@ -413,6 +424,27 @@ class Resolver:
                         if len(candidates) == 1:
                             return Resolved("node", candidates[0])
                         return Resolved("unknown", reason=f"Service {service.value!r} absent or ambiguous in export")
+                # Family #5A: Knit / Aero Service-Proxy RPC (`Knit.GetService("ShopService")`)
+                if name == "GetService" and owner.kind != "game" and len(args) == 1:
+                    svc_arg = follow(args[0])
+                    if svc_arg.kind == "string" and svc_arg.value in getattr(self.export, "service_rpc_map", {}):
+                        return Resolved("service_rpc", svc_arg.value)
+                # Family #5B: OOP Remote Wrapper constructors (`BridgeNet2.ReferenceBridge("Shoot")`, `Net:RemoteEvent("Shoot")`)
+                if target.kind == "module_member" and args:
+                    mod_id, sym = target.value
+                    oop_w = getattr(self.export, "module_oop_remote_wrappers", {}).get(mod_id)
+                    if oop_w and sym in oop_w["ctorMethods"]:
+                        rname_res = follow(args[0])
+                        if rname_res.kind == "string" and rname_res.value:
+                            rname = rname_res.value
+                            matched_rid = (
+                                oop_w["remoteLookup"].get(rname)
+                                or getattr(self.export, "remote_by_unique_name", {}).get(rname)
+                            )
+                            if matched_rid is not None:
+                                return Resolved("oop_remote_handle", (matched_rid, mod_id, False))
+                            if oop_w["folder"] is not None:
+                                return Resolved("oop_remote_handle", ((oop_w["folder"], (rname,)), mod_id, True))
                 if name in {"WaitForChild", "FindFirstChild"} and method and args:
                     child = follow(args[0])
                     if child.kind != "string":

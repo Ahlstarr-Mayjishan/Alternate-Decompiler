@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 from .analyzer import _clean_inline, _extract_module_dispatcher_behaviors, _extract_module_proxy_behaviors, _extract_module_static_exports, analyze_script
+from .arch_detect import build_unique_remote_name_map, detect_network_architecture, extract_module_oop_remote_wrappers, extract_service_rpc_map
 from .data_schemas import build_data_schemas
 from .model import FORMAT, HEADER_LINES, REMOTES, SCRIPTS, VERSION, RefError, is_roblox_core_segments, no_links, normalize_player_segments, read_bytes, read_json, regular
 from .semantics import aggregate_semantics
@@ -361,6 +362,9 @@ def build_graph(export, watch, previous, spy_events=None):
     export.module_autoload_children = {}
     export.module_remote_folders = {}
     export.module_remote_dispatchers = {}
+    export.module_oop_remote_wrappers = {}
+    export.service_rpc_map = extract_service_rpc_map(export)
+    export.remote_by_unique_name = build_unique_remote_name_map(export)
     for node in export.scripts:
         if node.cls == "ModuleScript" and not node.missing:
             exported = _extract_module_static_exports(export, node, parse_cache)
@@ -374,6 +378,9 @@ def build_graph(export, watch, previous, spy_events=None):
             disp = _extract_module_dispatcher_behaviors(export, node, parse_cache)
             if disp is not None:
                 export.module_remote_dispatchers[node.id] = disp
+            oop_w = extract_module_oop_remote_wrappers(export, node, parse_cache)
+            if oop_w is not None:
+                export.module_oop_remote_wrappers[node.id] = oop_w
 
     for node in export.scripts:
         analysis, proto_events, mech = analyze_script(export, node, parse_cache)
@@ -647,10 +654,12 @@ def build_graph(export, watch, previous, spy_events=None):
         stats[name] = {"resolved": resolved, "total": total, "percent": round(100 * resolved / total, 2) if total else None}
     # Transparent breakdown of exact vs proxy vs inferred-child vs observed-upvalue, and network vs bindable.
     net_apis = ("FireServer", "InvokeServer", "FireClient", "FireAllClients", "InvokeClient", "OnClientEvent", "OnServerEvent", "OnClientInvoke", "OnServerInvoke")
-    rem_exact = sum(1 for e in edges if e["kind"] == "remote" and e.get("evidence") in {"static-source", "static-proxy-registry", "static-dispatcher-wrapper"})
+    rem_exact = sum(1 for e in edges if e["kind"] == "remote" and e.get("evidence") in {"static-source", "static-proxy-registry", "static-dispatcher-wrapper", "static-knit-rpc", "static-oop-wrapper"})
     rem_proxy = sum(1 for e in edges if e["kind"] == "remote" and e.get("evidence") == "static-proxy-registry")
     rem_dispatcher = sum(1 for e in edges if e["kind"] == "remote" and e.get("evidence") == "static-dispatcher-wrapper")
-    rem_inferred = sum(1 for e in edges if e["kind"] == "remote" and e.get("evidence") in {"static-inferred-child", "static-proxy-inferred", "static-dispatcher-inferred"})
+    rem_knit = sum(1 for e in edges if e["kind"] == "remote" and e.get("evidence") == "static-knit-rpc")
+    rem_oop = sum(1 for e in edges if e["kind"] == "remote" and e.get("evidence") == "static-oop-wrapper")
+    rem_inferred = sum(1 for e in edges if e["kind"] == "remote" and e.get("evidence") in {"static-inferred-child", "static-proxy-inferred", "static-dispatcher-inferred", "static-oop-inferred"})
     net_res = sum(1 for e in edges if e["kind"] == "remote" and e.get("api", "").startswith(net_apis))
     net_unres = sum(1 for u in unresolved if u["kind"] == "remote" and u.get("reason", "").startswith(net_apis))
     bind_res = sum(1 for e in edges if e["kind"] == "remote" and e.get("evidence") != "observed-upvalue" and not e.get("api", "").startswith(net_apis))
@@ -661,6 +670,8 @@ def build_graph(export, watch, previous, spy_events=None):
         "exact": rem_exact,
         "proxyExact": rem_proxy,
         "dispatcherExact": rem_dispatcher,
+        "knitRpcExact": rem_knit,
+        "oopWrapperExact": rem_oop,
         "inferred": rem_inferred,
         "proxyWrapperPlumbing": proxy_plumbing,
         "deadInlinedHelperSites": dead_inlined,
@@ -730,6 +741,7 @@ def build_graph(export, watch, previous, spy_events=None):
         scripts,
         clone_set,
     )
+    net_arch = detect_network_architecture(export, edges, unresolved, stats)
     graph = {"format": FORMAT, "formatVersion": 1, "analyzerVersion": VERSION, "sourceSchemaVersion": 2,
              "headerLines": HEADER_LINES, "nodes": nodes, "scripts": scripts, "edges": edges,
              "remotes": remotes, "protocol": protocol, "hubs": hubs, "mechanics": mechanics,
@@ -737,6 +749,7 @@ def build_graph(export, watch, previous, spy_events=None):
              "assetXrefs": sem_bundle["assetXrefs"], "decompileHealth": sem_bundle["decompileHealth"],
              "physicsMutators": sem_bundle.get("physicsMutators") or [],
              "interactionSurface": interaction_surface,
+             "networkArchitecture": net_arch,
              "uiMap": ui_map, "dataSchemas": data_schemas, "pitfalls": pitfalls_list[:80],
              "moduleCalls": all_module_calls, "flows": flows,
              "dedup": {"runtimeClones": len(clone_to_canonical), "canonicalMap": clone_to_canonical},

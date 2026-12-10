@@ -1537,6 +1537,78 @@ return {}
         self.assertIn("S->C .OnClientEvent(slot, owner)", proto_md)
         self.assertIn("Equip", proto_md)
 
+    def test_wave12_knit_rpc_oop_wrapper_and_family6_arch_detector(self):
+        # Family #5A: Knit Services/ShopService/{RF,RE}/*
+        self.fixture.nodes.extend([
+            {"id": "knit_svcs", "parentId": "root", "name": "Services", "className": "Folder", "rojoFile": None, "status": "container", "error": None},
+            {"id": "shop_svc", "parentId": "knit_svcs", "name": "ShopService", "className": "Folder", "rojoFile": None, "status": "container", "error": None},
+            {"id": "shop_rf", "parentId": "shop_svc", "name": "RF", "className": "Folder", "rojoFile": None, "status": "container", "error": None},
+            {"id": "shop_re", "parentId": "shop_svc", "name": "RE", "className": "Folder", "rojoFile": None, "status": "container", "error": None},
+            {"id": "rf_buy", "parentId": "shop_rf", "name": "BuyItem", "className": "RemoteFunction", "rojoFile": None, "status": "remote", "error": None},
+            {"id": "re_stock", "parentId": "shop_re", "name": "StockUpdated", "className": "RemoteEvent", "rojoFile": None, "status": "remote", "error": None},
+            {"id": "rem_bullet", "parentId": "remotes", "name": "FireBullet", "className": "RemoteEvent", "rojoFile": None, "status": "remote", "error": None},
+        ])
+        self.fixture.add("knit_mod", "Knit", "root", 'local M = {}\nfunction M.GetService(n) return {} end\nreturn M\n')
+        # Family #5B: BridgeNet2-style OOP Remote Wrapper module
+        self.fixture.add(
+            "bridge_mod",
+            "BridgeNet2",
+            "root",
+            'local RS = game:GetService("ReplicatedStorage")\n'
+            'local Remotes = RS.Remotes\n'
+            'local M = {}\nM.__index = M\n'
+            'function M.ReferenceBridge(name)\n'
+            '    return setmetatable({ _rem = Remotes:FindFirstChild(name) }, M)\n'
+            'end\n'
+            'function M:Fire(...)\n'
+            '    self._rem:FireServer(...)\n'
+            'end\n'
+            'function M:Connect(fn)\n'
+            '    return self._rem.OnClientEvent:Connect(fn)\n'
+            'end\n'
+            'return M\n',
+        )
+        # Family #6 marker: ByteNet buffer codec module
+        self.fixture.add(
+            "bytenet_mod",
+            "ByteNet",
+            "root",
+            'local M = {}\nfunction M.encode(id)\n    local b = buffer.create(4)\n    buffer.writeu8(b, 0, id)\n    return b\nend\nreturn M\n',
+        )
+        self.fixture.add(
+            "client_app",
+            "ShopAndCombatClient",
+            "specials",
+            'local Knit = require(game:GetService("ReplicatedStorage").Knit)\n'
+            'local BridgeNet2 = require(game:GetService("ReplicatedStorage").BridgeNet2)\n'
+            'local ShopService = Knit.GetService("ShopService")\n'
+            'ShopService:BuyItem("Katana", 1)\n'
+            'ShopService.StockUpdated:Connect(function(itemId, stock) return itemId, stock end)\n'
+            'local BulletBridge = BridgeNet2.ReferenceBridge("FireBullet")\n'
+            'BulletBridge:Fire("Headshot", Vector3.new(1, 2, 3))\n'
+            'BulletBridge:Connect(function(hitPos) return hitPos end)\n',
+            cls="LocalScript",
+        )
+        self.fixture.write()
+        graph = self.fixture.graph()
+        rb = graph["stats"]["remoteBreakdown"]
+        self.assertEqual(rb["knitRpcExact"], 2)
+        self.assertEqual(rb["oopWrapperExact"], 2)
+        self.assertEqual(rb["network"]["percent"], 100.0)
+        arch = graph["networkArchitecture"]
+        self.assertIn("Knit / Service-Proxy RPC", arch["detectedFamilies"])
+        self.assertIn("OOP Remote Wrapper", arch["detectedFamilies"])
+        self.assertIn("Single-Channel Buffer / Packet Multiplexer", arch["detectedFamilies"])
+        self.assertIn("ByteNet", arch["frameworks"])
+        self.assertIsNotNone(arch["multiplexerWarning"])
+        gb_md = (self.fixture.root / "_ref/GAME-BRAIN.md").read_text(encoding="utf-8")
+        self.assertIn("Network architecture", gb_md)
+        self.assertIn("Architecture advisory", gb_md)
+        proto_md = (self.fixture.root / "_ref/PROTOCOL.md").read_text(encoding="utf-8")
+        self.assertIn("BuyItem", proto_md)
+        self.assertIn("StockUpdated", proto_md)
+        self.assertIn("FireBullet", proto_md)
+
 
 def benchmark(directory, count):
     fixture = Fixture(directory)
