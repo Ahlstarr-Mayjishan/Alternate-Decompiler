@@ -6,6 +6,7 @@
 //! Remote methods `p6:FireServer`, table calls `table.insert(p1, ...)`) and infers
 //! concise, deterministic Luau type/shape annotations without altering runtime code.
 
+use super::cleanup::LineIndex;
 use super::lexer::{Token, TokenKind};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -95,16 +96,9 @@ const STRING_METHODS: &[&str] = &[
     "sub", "gsub", "match", "gmatch", "find", "lower", "upper", "split", "format",
 ];
 
-fn line_of(src: &str, byte_offset: usize) -> usize {
-    src.as_bytes()[..byte_offset.min(src.len())]
-        .iter()
-        .filter(|&&b| b == b'\n')
-        .count()
-        + 1
-}
-
 /// Infer parameter types/shapes for untyped functions across a Luau source string.
 pub fn infer_function_signatures(src: &str, tokens: &[Token]) -> Vec<InferredFunctionSig> {
+    let line_index = LineIndex::from_source(src);
     let sig: Vec<usize> = tokens
         .iter()
         .enumerate()
@@ -122,7 +116,7 @@ pub fn infer_function_signatures(src: &str, tokens: &[Token]) -> Vec<InferredFun
             i += 1;
             continue;
         }
-        let fn_line = line_of(src, tokens[sig[i]].start);
+        let fn_line = line_index.line_of(tokens[sig[i]].start);
         // Optional function name before `(`
         let mut p = i + 1;
         let mut fn_name = String::new();

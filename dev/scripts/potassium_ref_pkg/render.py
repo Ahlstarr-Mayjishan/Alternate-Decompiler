@@ -290,8 +290,8 @@ def render(directory, export, graph, hashes):
     )
     proto_preview = []
     for pitem in graph["protocol"][:25]:
-        cs_sends = [s for s in pitem["sends"] if s.get("direction") != "server->client"]
-        sc_sends = [s for s in pitem["sends"] if s.get("direction") == "server->client"]
+        cs_sends = [s for s in pitem["sends"] if s.get("direction") == "client->server"]
+        sc_sends = [s for s in pitem["sends"] if s.get("direction") in {"server->client", "server->all-clients"}]
         cs_sig = _format_inferred_tuple(cs_sends)
         sc_send_sig = _format_inferred_tuple(sc_sends)
         sc_sig = _format_listener_sig(pitem["listeners"], pitem.get("observedSamples"))

@@ -6,6 +6,7 @@
 //! 3. Its initializer (or OOP `.__type` assignment) matches a high-confidence Roblox API pattern,
 //! 4. The chosen semantic name is a valid non-keyword Luau identifier not present anywhere in the file.
 
+use super::cleanup::LineIndex;
 use super::lexer::{
     Token, TokenKind, is_ident_continue, is_ident_start, is_luau_keyword, unquote_simple_string,
 };
@@ -393,17 +394,21 @@ fn infer_child_name_from_chain(
 }
 
 /// Find the end of a single-statement RHS expression starting at `rhs_start`.
-fn scan_rhs_end(src: &str, tokens: &[Token], sig: &[usize], rhs_start: usize) -> usize {
+fn scan_rhs_end(
+    src: &str,
+    tokens: &[Token],
+    sig: &[usize],
+    rhs_start: usize,
+    lines: &LineIndex,
+) -> usize {
     let mut p = rhs_start;
     let mut paren = 0i32;
     let mut brace = 0i32;
     let mut bracket = 0i32;
-    let start_line = src[..tokens[sig[rhs_start]].start]
-        .bytes()
-        .filter(|&b| b == b'\n')
-        .count();
+    let start_line = lines.line_of(tokens[sig[rhs_start]].start);
+    let max_p = (rhs_start + 128).min(sig.len());
 
-    while p < sig.len() {
+    while p < max_p {
         let s = tok_str(src, tokens, sig, p).unwrap_or("");
         if paren == 0 && brace == 0 && bracket == 0 {
             if s == ";" || s == "," {
@@ -429,10 +434,7 @@ fn scan_rhs_end(src: &str, tokens: &[Token], sig: &[usize], rhs_start: usize) ->
                 ) {
                     break;
                 }
-                let line = src[..tokens[sig[p]].start]
-                    .bytes()
-                    .filter(|&b| b == b'\n')
-                    .count();
+                let line = lines.line_of(tokens[sig[p]].start);
                 if line > start_line
                     && !matches!(s, "." | ":" | "(" | "[" | "+" | "-" | "*" | "/" | "..")
                 {
@@ -472,6 +474,7 @@ fn scan_rhs_end(src: &str, tokens: &[Token], sig: &[usize], rhs_start: usize) ->
 /// Perform deterministic, scope-safe semantic renaming on a decompiled Luau source string.
 pub fn rename_anonymous_locals(src: &str, tokens: &[Token]) -> RenameOutcome {
     let sig = significant_indices(tokens);
+    let line_index = LineIndex::from_source(src);
     let mut all_idents: HashSet<String> = HashSet::new();
     for &idx in &sig {
         if tokens[idx].kind == TokenKind::Ident {
@@ -534,7 +537,7 @@ pub fn rename_anonymous_locals(src: &str, tokens: &[Token]) -> RenameOutcome {
                     let var = &names[0];
                     if is_anonymous_var(var) {
                         let rhs_start = p + 1;
-                        let rhs_end = scan_rhs_end(src, tokens, &sig, rhs_start);
+                        let rhs_end = scan_rhs_end(src, tokens, &sig, rhs_start, &line_index);
                         if rhs_end == rhs_start + 2
                             && tok_str(src, tokens, &sig, rhs_start) == Some("{")
                             && tok_str(src, tokens, &sig, rhs_start + 1) == Some("}")

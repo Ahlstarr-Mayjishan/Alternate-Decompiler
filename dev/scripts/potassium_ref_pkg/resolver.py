@@ -1,4 +1,6 @@
 """Static Instance/alias/module/table resolver and inferred-child endpoint registry."""
+import bisect
+import collections
 import dataclasses
 from .model import EVENT_APIS, SERVICES, Node, digest
 
@@ -17,22 +19,58 @@ class Resolver:
         self._resolving_bindings = set()
         self._self_return_table = False  # Sentinel: False = uncomputed, None = none, Expr = table
         self._dead_fn_ranges = None
+        self._dead_fn_starts = None
+        self._calls_by_fn = None
+        self._assignments_by_binding = None
+        self._helper_param_cache = {}
 
     def get_dead_fn_ranges(self):
-        """Return [(start, end)] byte spans of unreferenced local functions (Luau -O2 inlining leftovers)."""
+        """Return merged sorted [(start, end)] byte spans of unreferenced local functions."""
         if self._dead_fn_ranges is None:
-            ranges = []
+            raw = []
             for binding, fn_expr in getattr(self.parser, "local_fn_bindings", ()):
                 if binding.read_count == 0 and not binding.mutated:
-                    ranges.append((fn_expr.token.start, fn_expr.end))
-            self._dead_fn_ranges = ranges
+                    raw.append((fn_expr.token.start, fn_expr.end))
+            raw.sort()
+            merged = []
+            for s, e in raw:
+                if merged and s <= merged[-1][1]:
+                    if e > merged[-1][1]:
+                        merged[-1] = (merged[-1][0], e)
+                else:
+                    merged.append((s, e))
+            self._dead_fn_ranges = merged
+            self._dead_fn_starts = [s for s, _ in merged]
         return self._dead_fn_ranges
 
     def is_in_dead_local_fn(self, byte_pos):
-        for s, e in self.get_dead_fn_ranges():
-            if s <= byte_pos <= e:
-                return True
-        return False
+        ranges = self.get_dead_fn_ranges()
+        if not ranges:
+            return False
+        idx = bisect.bisect_right(self._dead_fn_starts, byte_pos) - 1
+        return idx >= 0 and ranges[idx][0] <= byte_pos <= ranges[idx][1]
+
+    def _get_calls_by_fn(self):
+        if self._calls_by_fn is None:
+            by_fn = collections.defaultdict(list)
+            for call in self.parser.calls:
+                callee, _, method = call.data
+                if not method and callee.kind == "binding":
+                    fn_bind = callee.data
+                    if not fn_bind.mutated and fn_bind.value is not None:
+                        by_fn[fn_bind.value].append(call)
+            self._calls_by_fn = by_fn
+        return self._calls_by_fn
+
+    def _get_assignments_by_binding(self):
+        if self._assignments_by_binding is None:
+            by_b = collections.defaultdict(list)
+            for left, right in self.parser.assignments:
+                lhs_owner, fname = left.data
+                if lhs_owner.kind == "binding":
+                    by_b[lhs_owner.data].append((fname, right))
+            self._assignments_by_binding = by_b
+        return self._assignments_by_binding
 
     def _get_self_return_table(self):
         if self._self_return_table is False:
@@ -62,15 +100,13 @@ class Resolver:
             return None
         name_val = None
         parent_expr = None
-        for left, right in self.parser.assignments:
-            lhs_owner, fname = left.data
-            if lhs_owner.kind == "binding" and lhs_owner.data is binding:
-                if fname == "Name":
-                    nr = self.resolve(right, depth + 1)
-                    if nr.kind == "string":
-                        name_val = nr.value
-                elif fname == "Parent":
-                    parent_expr = right
+        for fname, right in self._get_assignments_by_binding().get(binding, ()):
+            if fname == "Name":
+                nr = self.resolve(right, depth + 1)
+                if nr.kind == "string":
+                    name_val = nr.value
+            elif fname == "Parent":
+                parent_expr = right
         if name_val and parent_expr is not None:
             pr = self.resolve(parent_expr, depth + 1)
             if pr.kind in {"node", "game", "missing_child"}:
@@ -112,26 +148,29 @@ class Resolver:
         if (binding in self._resolving_bindings or binding.owner_fn is None
                 or binding.param_index < 0):
             return None
+        if binding in self._helper_param_cache:
+            return self._helper_param_cache[binding]
+        calls = self._get_calls_by_fn().get(binding.owner_fn)
+        if not calls:
+            self._helper_param_cache[binding] = None
+            return None
         self._resolving_bindings.add(binding)
         try:
             converged = None
             found_any = False
-            for call in self.parser.calls:
+            for call in calls:
                 if self.is_in_dead_local_fn(call.token.start):
                     continue
-                callee, args, method = call.data
-                if method or callee.kind != "binding":
-                    continue
-                fn_bind = callee.data
-                if fn_bind.mutated or fn_bind.value is not binding.owner_fn:
-                    continue
+                _, args, _ = call.data
                 if binding.param_index >= len(args):
+                    self._helper_param_cache[binding] = None
                     return None
                 arg = args[binding.param_index]
                 if arg.kind == "nil" or (arg.kind == "literal" and arg.data == "nil"):
                     continue
                 res = self.resolve(arg, depth + 1)
                 if res.kind not in {"node", "missing_child"}:
+                    self._helper_param_cache[binding] = None
                     return None
                 found_any = True
                 if converged is None:
@@ -139,8 +178,11 @@ class Resolver:
                 elif converged.kind == res.kind and converged.value == res.value:
                     continue
                 else:
+                    self._helper_param_cache[binding] = None
                     return None
-            return converged if found_any else None
+            out = converged if found_any else None
+            self._helper_param_cache[binding] = out
+            return out
         finally:
             self._resolving_bindings.discard(binding)
 
@@ -335,6 +377,13 @@ class Resolver:
                     player_nodes = [cid for cid in self.export.children[node.id] if self.export.nodes[cid].cls == "Player"]
                     if len(player_nodes) == 1:
                         return Resolved("node", player_nodes[0])
+                if name == "Character" and node.cls == "Player":
+                    ws_ids = [i for i in self.export.children[None] if self.export.nodes[i].cls == "Workspace"]
+                    if len(ws_ids) == 1:
+                        char_cands = self.export.by_name[ws_ids[0], node.name]
+                        if len(char_cands) == 1:
+                            return Resolved("node", char_cands[0])
+                    return Resolved("missing_child", (node.id, ("Character",)), reason="Character model not captured under Workspace")
                 if name in EVENT_APIS and node.cls in EVENT_APIS[name][0]:
                     return Resolved("event", (node.id, name))
                 return self.child(owner, name)

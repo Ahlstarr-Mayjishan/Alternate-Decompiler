@@ -953,6 +953,21 @@ def _extract_module_dispatcher_behaviors(export, node, parse_cache):
         next_lines = [ln for ln in all_fn_lines if ln > start_ln]
         end_ln = (next_lines[0] - 1) if next_lines else len(lines)
         body = "\n".join(lines[start_ln - 1 : end_ln])
+        # A genuine remote dispatcher method must look up its parameter dynamically
+        # (e.g. `cache[p1]`, `folder:FindFirstChild(p1)`, `folder:WaitForChild(p1)`),
+        # not be an ordinary utility helper like `Info.hideGUI(frame)` that calls a fixed remote.
+        head_line = lines[start_ln - 1]
+        m_param = re.search(r"\(\s*([A-Za-z_][A-Za-z0-9_]*)", head_line)
+        first_param = m_param.group(1) if m_param else None
+        if not first_param:
+            continue
+        has_dynamic_lookup = (
+            f"[{first_param}]" in body
+            or f"FindFirstChild({first_param}" in body
+            or f"WaitForChild({first_param}" in body
+        )
+        if not has_dynamic_lookup:
+            continue
         has_cs_send = "FireServer" in body or "InvokeServer" in body
         has_sc_send = "FireClient" in body or "FireAllClients" in body or "InvokeClient" in body
         has_sc_listen = "OnClientEvent" in body or "OnClientInvoke" in body

@@ -710,7 +710,7 @@ local function collect(outputDirectory)
 			robloxPath = if source then nil else fullName(instance),
 			runContext = props.RunContext,
 		})
-		if index % CONFIG.YieldEvery == 0 or index == #scripts then
+		if index % CONFIG.YieldEvery == 0 or index == #scripts or (type(source) == "string" and #source > 32768) then
 			status(
 				("Scripts %d/%d · missing source %d · decompile failed %d · remotes %d"):format(
 					index,
@@ -887,9 +887,16 @@ local function collect(outputDirectory)
 						line = lineNum,
 					})
 				end
+				local gcStart = os.clock()
 				for i = 1, #gcList do
 					if #ctx.runtimeRemoteBindings >= 512 or scanned >= 30000 then
 						break
+					end
+					if i % 1500 == 0 then
+						task.wait()
+						if os.clock() - gcStart > 1.5 then
+							break
+						end
 					end
 					local obj = gcList[i]
 					if type(obj) == "function" then

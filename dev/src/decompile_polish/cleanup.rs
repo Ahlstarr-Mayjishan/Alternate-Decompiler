@@ -23,6 +23,29 @@ pub(crate) fn floor_char_boundary(src: &str, max_bytes: usize) -> usize {
     end
 }
 
+/// O(N) precomputed newline index with O(log N) byte-offset -> 1-based line lookup.
+/// Prevents O(N^2) line scans on multi-megabyte generated/obfuscated Luau scripts.
+pub(crate) struct LineIndex {
+    newlines: Vec<usize>,
+}
+
+impl LineIndex {
+    pub(crate) fn from_source(src: &str) -> Self {
+        let newlines = src
+            .as_bytes()
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &b)| (b == b'\n').then_some(idx))
+            .collect();
+        Self { newlines }
+    }
+
+    #[inline]
+    pub(crate) fn line_of(&self, byte_offset: usize) -> usize {
+        self.newlines.partition_point(|&nl| nl < byte_offset) + 1
+    }
+}
+
 /// Detect which decompiler or source origin produced a Luau file.
 pub fn detect_provenance(src: &str) -> &'static str {
     let head = &src[..floor_char_boundary(src, 600)];
