@@ -300,74 +300,240 @@ local uiRoot = if spyOpts.ShowUi == false
 		or CoreGui
 
 if uiRoot then
+	pcall(function()
+		local existing = uiRoot:FindFirstChild("PotassiumRemoteSpyHUD")
+		if existing then
+			existing:Destroy()
+		end
+	end)
+
+	local TweenService = game:GetService("TweenService")
+	local UserInputService = game:GetService("UserInputService")
+	local tweenFast = TweenInfo.new(0.15, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+	local tweenMed = TweenInfo.new(0.22, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+
+	-- Shared Machined Obsidian-Slate tokens (WCAG 2.2 AA contrast verified)
+	local THEME = {
+		ShellBg = Color3.fromRGB(14, 16, 21),
+		ShellStroke = Color3.fromRGB(48, 55, 68),
+		CoreBg = Color3.fromRGB(20, 23, 30),
+		CoreStroke = Color3.fromRGB(36, 42, 54),
+		ControlBg = Color3.fromRGB(28, 33, 43),
+		ControlHover = Color3.fromRGB(38, 45, 58),
+		ControlPress = Color3.fromRGB(22, 26, 35),
+		ControlStroke = Color3.fromRGB(54, 62, 78),
+		Primary = Color3.fromRGB(29, 116, 198),
+		PrimaryHover = Color3.fromRGB(38, 130, 214),
+		PrimaryPress = Color3.fromRGB(23, 96, 166),
+		DangerBg = Color3.fromRGB(56, 26, 32),
+		DangerHover = Color3.fromRGB(78, 34, 42),
+		DangerStroke = Color3.fromRGB(168, 66, 80),
+		DangerText = Color3.fromRGB(244, 152, 164),
+		TextPrimary = Color3.fromRGB(238, 242, 248),
+		TextOnPrimary = Color3.fromRGB(247, 250, 255),
+		TextMuted = Color3.fromRGB(160, 171, 189),
+		FocusRing = Color3.fromRGB(122, 188, 255),
+		RecDot = Color3.fromRGB(224, 92, 108),
+		PausedDot = Color3.fromRGB(235, 179, 68),
+		Success = Color3.fromRGB(52, 199, 134),
+	}
+	local EXP_W, EXP_H = 272, 92
+	local COL_W, COL_H = 180, 36
+	local TRAY_PAD = 4
+
 	local gui = Instance.new("ScreenGui")
 	gui.Name = "PotassiumRemoteSpyHUD"
 	gui.ResetOnSpawn = false
+	gui.DisplayOrder = 101
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 	gui.Parent = uiRoot
 
-	local frame = Instance.new("Frame")
-	frame.Size = UDim2.fromOffset(310, 96)
-	frame.Position = UDim2.new(1, -326, 0, 16)
-	frame.BackgroundColor3 = Color3.fromRGB(20, 24, 32)
-	frame.BorderSizePixel = 0
-	frame.Parent = gui
+	local shell = Instance.new("Frame")
+	shell.Name = "Shell"
+	shell.AnchorPoint = Vector2.new(1, 0)
+	shell.Position = UDim2.new(1, -16, 0, 16)
+	shell.Size = UDim2.fromOffset(EXP_W, EXP_H)
+	shell.BackgroundColor3 = THEME.ShellBg
+	shell.BorderSizePixel = 0
+	shell.ClipsDescendants = true
+	shell.Parent = gui
 
-	local corner = Instance.new("UICorner")
-	corner.CornerRadius = UDim.new(0, 8)
-	corner.Parent = frame
+	local shellCorner = Instance.new("UICorner")
+	shellCorner.CornerRadius = UDim.new(0, 14)
+	shellCorner.Parent = shell
+
+	local shellStroke = Instance.new("UIStroke")
+	shellStroke.Color = THEME.ShellStroke
+	shellStroke.Thickness = 1
+	shellStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	shellStroke.Parent = shell
+
+	local core = Instance.new("Frame")
+	core.Name = "Core"
+	core.Position = UDim2.fromOffset(TRAY_PAD, TRAY_PAD)
+	core.Size = UDim2.new(1, -TRAY_PAD * 2, 1, -TRAY_PAD * 2)
+	core.BackgroundColor3 = THEME.CoreBg
+	core.BorderSizePixel = 0
+	core.ClipsDescendants = true
+	core.Parent = shell
+
+	local coreCorner = Instance.new("UICorner")
+	coreCorner.CornerRadius = UDim.new(0, 10)
+	coreCorner.Parent = core
+
+	local coreStroke = Instance.new("UIStroke")
+	coreStroke.Color = THEME.CoreStroke
+	coreStroke.Thickness = 1
+	coreStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	coreStroke.Parent = core
+
+	local header = Instance.new("Frame")
+	header.Name = "Header"
+	header.Position = UDim2.fromOffset(10, 4)
+	header.Size = UDim2.new(1, -20, 0, 22)
+	header.BackgroundTransparency = 1
+	header.Active = true
+	header.Parent = core
+
+	local recDot = Instance.new("Frame")
+	recDot.AnchorPoint = Vector2.new(0, 0.5)
+	recDot.Position = UDim2.new(0, 0, 0.5, 0)
+	recDot.Size = UDim2.fromOffset(7, 7)
+	recDot.BackgroundColor3 = THEME.RecDot
+	recDot.BorderSizePixel = 0
+	recDot.Parent = header
+	local dotCorner = Instance.new("UICorner")
+	dotCorner.CornerRadius = UDim.new(0, 99)
+	dotCorner.Parent = recDot
 
 	local title = Instance.new("TextLabel")
-	title.Size = UDim2.new(1, -16, 0, 24)
-	title.Position = UDim2.fromOffset(8, 6)
+	title.Size = UDim2.new(1, -40, 1, 0)
+	title.Position = UDim2.fromOffset(13, 0)
 	title.BackgroundTransparency = 1
 	title.Font = Enum.Font.GothamBold
-	title.TextSize = 13
+	title.TextSize = 12
 	title.TextXAlignment = Enum.TextXAlignment.Left
-	title.TextColor3 = Color3.fromRGB(235, 240, 248)
-	title.Text = "Potassium Remote Spy · REC (0)"
-	title.Parent = frame
+	title.TextColor3 = THEME.TextPrimary
+	title.TextTruncate = Enum.TextTruncate.AtEnd
+	title.Text = "Remote Spy · REC (0)"
+	title.Parent = header
+
+	local collapseBtn = Instance.new("TextButton")
+	collapseBtn.AnchorPoint = Vector2.new(1, 0.5)
+	collapseBtn.Position = UDim2.new(1, 0, 0.5, 0)
+	collapseBtn.Size = UDim2.fromOffset(24, 22)
+	collapseBtn.BackgroundColor3 = THEME.ControlBg
+	collapseBtn.BackgroundTransparency = 0.25
+	collapseBtn.BorderSizePixel = 0
+	collapseBtn.Font = Enum.Font.GothamBold
+	collapseBtn.TextSize = 13
+	collapseBtn.TextColor3 = THEME.TextMuted
+	collapseBtn.Text = "-"
+	collapseBtn.AutoButtonColor = false
+	collapseBtn.Selectable = true
+	collapseBtn.Parent = header
+	local cbCorner = Instance.new("UICorner")
+	cbCorner.CornerRadius = UDim.new(0, 5)
+	cbCorner.Parent = collapseBtn
+
+	local body = Instance.new("Frame")
+	body.Name = "Body"
+	body.Position = UDim2.fromOffset(10, 28)
+	body.Size = UDim2.new(1, -20, 1, -34)
+	body.BackgroundTransparency = 1
+	body.Parent = core
 
 	local info = Instance.new("TextLabel")
-	info.Size = UDim2.new(1, -16, 0, 18)
-	info.Position = UDim2.fromOffset(8, 30)
+	info.Size = UDim2.new(1, 0, 0, 15)
+	info.Position = UDim2.fromOffset(0, 0)
 	info.BackgroundTransparency = 1
 	info.Font = Enum.Font.Code
 	info.TextSize = 11
 	info.TextXAlignment = Enum.TextXAlignment.Left
-	info.TextColor3 = Color3.fromRGB(160, 175, 195)
+	info.TextTruncate = Enum.TextTruncate.AtEnd
+	info.TextColor3 = THEME.TextMuted
 	info.Text = state.outputFile
-	info.Parent = frame
+	info.Parent = body
 
-	local function makeBtn(text, x, w, color, onClick)
+	local function makeBtn(text, pos, size, style, onClick)
+		local baseBg = if style == "primary"
+			then THEME.Primary
+			elseif style == "danger" then THEME.DangerBg
+			else THEME.ControlBg
+		local hoverBg = if style == "primary"
+			then THEME.PrimaryHover
+			elseif style == "danger" then THEME.DangerHover
+			else THEME.ControlHover
+		local strokeCol = if style == "primary"
+			then THEME.PrimaryHover
+			elseif style == "danger" then THEME.DangerStroke
+			else THEME.ControlStroke
+		local txtCol = if style == "primary"
+			then THEME.TextOnPrimary
+			elseif style == "danger" then THEME.DangerText
+			else THEME.TextPrimary
+
 		local btn = Instance.new("TextButton")
-		btn.Size = UDim2.fromOffset(w, 28)
-		btn.Position = UDim2.fromOffset(x, 58)
-		btn.BackgroundColor3 = color
+		btn.Size = size
+		btn.Position = pos
+		btn.BackgroundColor3 = baseBg
 		btn.BorderSizePixel = 0
-		btn.Font = Enum.Font.GothamMedium
+		btn.Font = if style == "primary" then Enum.Font.GothamBold else Enum.Font.GothamMedium
 		btn.TextSize = 12
-		btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+		btn.TextColor3 = txtCol
 		btn.Text = text
-		btn.Parent = frame
+		btn.AutoButtonColor = false
+		btn.Selectable = true
+		btn.Parent = body
+
 		local c = Instance.new("UICorner")
 		c.CornerRadius = UDim.new(0, 6)
 		c.Parent = btn
-		btn.MouseButton1Click:Connect(onClick)
+
+		local st = Instance.new("UIStroke")
+		st.Color = strokeCol
+		st.Thickness = 1
+		st.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+		st.Parent = btn
+
+		btn.MouseEnter:Connect(function()
+			TweenService:Create(btn, tweenFast, { BackgroundColor3 = hoverBg }):Play()
+		end)
+		btn.MouseLeave:Connect(function()
+			TweenService:Create(btn, tweenFast, { BackgroundColor3 = baseBg }):Play()
+		end)
+		btn.MouseButton1Down:Connect(function()
+			TweenService:Create(btn, tweenFast, { BackgroundColor3 = THEME.ControlPress }):Play()
+		end)
+		btn.MouseButton1Up:Connect(function()
+			TweenService:Create(btn, tweenFast, { BackgroundColor3 = hoverBg }):Play()
+		end)
+		btn.SelectionGained:Connect(function()
+			st.Color = THEME.FocusRing
+			st.Thickness = 2
+		end)
+		btn.SelectionLost:Connect(function()
+			st.Color = strokeCol
+			st.Thickness = 1
+		end)
+		btn.Activated:Connect(onClick)
 		return btn
 	end
 
 	local toggleBtn
-	toggleBtn = makeBtn("Pause", 8, 86, Color3.fromRGB(64, 118, 224), function()
+	toggleBtn = makeBtn("Pause", UDim2.new(0, 0, 0, 20), UDim2.new(0.32, -4, 0, 26), "secondary", function()
 		state.recording = not state.recording
 		toggleBtn.Text = if state.recording then "Pause" else "Resume"
+		recDot.BackgroundColor3 = if state.recording then THEME.RecDot else THEME.PausedDot
 	end)
 
-	makeBtn("Save JSONL", 102, 108, Color3.fromRGB(42, 157, 98), function()
+	makeBtn("Save", UDim2.new(0.32, 2, 0, 20), UDim2.new(0.40, -4, 0, 26), "primary", function()
 		local ok, msg = flushLog()
+		info.TextColor3 = if ok then THEME.Success else THEME.DangerText
 		info.Text = if ok then ("Saved " .. tostring(#state.events) .. " -> " .. msg) else ("Err: " .. msg)
 	end)
 
-	makeBtn("Stop", 218, 84, Color3.fromRGB(178, 58, 72), function()
+	makeBtn("Stop", UDim2.new(0.72, 4, 0, 20), UDim2.new(0.28, -4, 0, 26), "danger", function()
 		state.recording = false
 		flushLog()
 		for _, conn in ipairs(state.connections) do
@@ -379,12 +545,62 @@ if uiRoot then
 		gui:Destroy()
 	end)
 
+	-- Drag support
+	local dragging, dragStart, startPos = false, nil, nil
+	header.InputBegan:Connect(function(input)
+		if
+			input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch
+		then
+			dragging = true
+			dragStart = input.Position
+			startPos = shell.Position
+		end
+	end)
+	table.insert(
+		state.connections,
+		UserInputService.InputChanged:Connect(function(input)
+			if
+				dragging
+				and dragStart
+				and startPos
+				and (
+					input.UserInputType == Enum.UserInputType.MouseMovement
+					or input.UserInputType == Enum.UserInputType.Touch
+				)
+			then
+				local d = input.Position - dragStart
+				shell.Position =
+					UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+			end
+		end)
+	)
+	table.insert(
+		state.connections,
+		UserInputService.InputEnded:Connect(function(input)
+			if
+				input.UserInputType == Enum.UserInputType.MouseButton1
+				or input.UserInputType == Enum.UserInputType.Touch
+			then
+				dragging = false
+			end
+		end)
+	)
+
+	-- Collapse to slim floating pill
+	local collapsed = false
+	collapseBtn.Activated:Connect(function()
+		collapsed = not collapsed
+		collapseBtn.Text = if collapsed then "+" else "-"
+		body.Visible = not collapsed
+		TweenService:Create(shell, tweenMed, {
+			Size = UDim2.fromOffset(if collapsed then COL_W else EXP_W, if collapsed then COL_H else EXP_H),
+		}):Play()
+	end)
+
 	task.spawn(function()
 		while gui.Parent do
-			title.Text = ("Potassium Remote Spy · %s (%d)"):format(
-				if state.recording then "REC" else "PAUSED",
-				#state.events
-			)
+			title.Text = ("Remote Spy · %s (%d)"):format(if state.recording then "REC" else "PAUSED", #state.events)
 			task.wait(0.5)
 		end
 	end)

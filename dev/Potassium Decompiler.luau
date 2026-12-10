@@ -2171,9 +2171,19 @@ local function showUI()
 	if not parent then
 		return false
 	end
+	pcall(function()
+		local existing = parent:FindFirstChild("AhlExportPicker")
+		if existing then
+			existing:Destroy()
+		end
+	end)
 	local gui = Instance.new("ScreenGui")
 	gui.Name = "AhlExportPicker"
 	gui.ResetOnSpawn = false
+	pcall(function()
+		gui.DisplayOrder = 100
+		gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	end)
 	local parented = pcall(function()
 		gui.Parent = parent
 	end)
@@ -2181,125 +2191,610 @@ local function showUI()
 		gui:Destroy()
 		return false
 	end
+
+	-- Shared design tokens (Machined Obsidian-Slate, WCAG 2.2 AA contrast verified)
+	local THEME = {
+		ShellBg = Color3.fromRGB(14, 16, 21),
+		ShellStroke = Color3.fromRGB(48, 55, 68),
+		CoreBg = Color3.fromRGB(20, 23, 30),
+		CoreStroke = Color3.fromRGB(36, 42, 54),
+		ControlBg = Color3.fromRGB(28, 33, 43),
+		ControlHover = Color3.fromRGB(38, 45, 58),
+		ControlPress = Color3.fromRGB(22, 26, 35),
+		ControlStroke = Color3.fromRGB(54, 62, 78),
+		Primary = Color3.fromRGB(29, 116, 198),
+		PrimaryHover = Color3.fromRGB(38, 130, 214),
+		PrimaryPress = Color3.fromRGB(23, 96, 166),
+		DisabledBg = Color3.fromRGB(26, 29, 36),
+		TextPrimary = Color3.fromRGB(238, 242, 248),
+		TextOnPrimary = Color3.fromRGB(247, 250, 255),
+		TextMuted = Color3.fromRGB(160, 171, 189),
+		TextDisabled = Color3.fromRGB(115, 124, 140),
+		FocusRing = Color3.fromRGB(122, 188, 255),
+		Success = Color3.fromRGB(52, 199, 134),
+		Warning = Color3.fromRGB(235, 179, 68),
+		Danger = Color3.fromRGB(224, 92, 108),
+		RailBg = Color3.fromRGB(32, 37, 48),
+	}
+	local GEO = {
+		Width = 368,
+		CollapsedWidth = 228,
+		TrayPad = 4,
+		RadiusOuter = 14,
+		RadiusInner = 10,
+		RadiusControl = 7,
+		PadX = 12,
+		PadY = 10,
+		Gap = 8,
+		TopH = 28,
+		CtaH = 34,
+		SegH = 30,
+		RailH = 4,
+		StatusH = 30,
+	}
+
+	local function safeEnum(group, name, fallback)
+		local ok, val = pcall(function()
+			return Enum[group][name]
+		end)
+		return if ok and val ~= nil then val else fallback
+	end
+	local FONT_BOLD = safeEnum("Font", "GothamBold", Enum.Font.Gotham)
+	local FONT_MED = safeEnum("Font", "GothamMedium", Enum.Font.Gotham)
+	local FONT_REG = Enum.Font.Gotham
+	local FONT_MONO = safeEnum("Font", "Code", Enum.Font.Gotham)
+	local ALIGN_LEFT = Enum.TextXAlignment.Left
+	local ALIGN_CENTER = safeEnum("TextXAlignment", "Center", Enum.TextXAlignment.Left)
+	local STROKE_BORDER = safeEnum("ApplyStrokeMode", "Border", nil)
+	local TRUNC_END = safeEnum("TextTruncate", "AtEnd", nil)
+
+	local okTw, TweenService = pcall(game.GetService, game, "TweenService")
+	local okUis, UserInputService = pcall(game.GetService, game, "UserInputService")
+	local tweenInfoFast = if okTw
+			and TweenService
+			and TweenInfo
+		then pcall(function()
+			return TweenInfo.new(0.15, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+		end) and TweenInfo.new(0.15, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+		else nil
+	local tweenInfoMed = if okTw
+			and TweenService
+			and TweenInfo
+		then pcall(function()
+			return TweenInfo.new(0.22, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+		end) and TweenInfo.new(0.22, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+		else nil
+
+	local uiConns = {}
+	local function connectSafe(signal, fn)
+		if signal == nil then
+			return nil
+		end
+		local ok, conn = pcall(function()
+			return signal:Connect(fn)
+		end)
+		if ok and conn then
+			table.insert(uiConns, conn)
+			return conn
+		end
+		return nil
+	end
+	local function tweenProps(obj, info, props)
+		if okTw and TweenService and info then
+			local ok = pcall(function()
+				TweenService:Create(obj, info, props):Play()
+			end)
+			if ok then
+				return
+			end
+		end
+		for k, v in pairs(props) do
+			pcall(function()
+				obj[k] = v
+			end)
+		end
+	end
 	local function create(class, properties, container)
 		local object = Instance.new(class)
 		for k, v in pairs(properties) do
-			object[k] = v
+			if v ~= nil then
+				pcall(function()
+					object[k] = v
+				end)
+			end
 		end
 		object.Parent = container
 		return object
 	end
-	local fg = Color3.fromRGB(231, 234, 242)
-	local panel = create("Frame", {
-		AnchorPoint = Vector2.new(0.5, 0.5),
-		Position = UDim2.fromScale(0.5, 0.5),
-		Size = UDim2.new(0.9, 0, 0, 440),
-		BackgroundColor3 = Color3.fromRGB(24, 27, 35),
+	local function addStroke(target, color, thickness, transparency)
+		return create("UIStroke", {
+			Color = color,
+			Thickness = thickness or 1,
+			Transparency = transparency or 0,
+			ApplyStrokeMode = STROKE_BORDER,
+		}, target)
+	end
+
+	local hasWarning = (not capability.ahl) or not capability.rbxlx or (not available(api.decompile))
+	local hintH = if hasWarning then 28 else 16
+	local innerExpandedH = GEO.PadY
+		+ GEO.TopH
+		+ GEO.Gap
+		+ GEO.CtaH
+		+ GEO.Gap
+		+ GEO.SegH
+		+ 6
+		+ hintH
+		+ GEO.Gap
+		+ GEO.RailH
+		+ 6
+		+ GEO.StatusH
+		+ GEO.PadY
+	local expandedH = innerExpandedH + GEO.TrayPad * 2
+	local collapsedH = GEO.TopH + (GEO.PadY - 2) * 2 + GEO.TrayPad * 2
+
+	-- Outer Double-Bezel machined tray
+	local shell = create("Frame", {
+		Name = "Shell",
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.new(1, -16, 0, 16),
+		Size = UDim2.fromOffset(GEO.Width, expandedH),
+		BackgroundColor3 = THEME.ShellBg,
 		BorderSizePixel = 0,
+		ClipsDescendants = true,
 	}, gui)
-	create("UISizeConstraint", { MaxSize = Vector2.new(560, 440), MinSize = Vector2.new(280, 440) }, panel)
-	create("UICorner", { CornerRadius = UDim.new(0, 12) }, panel)
-	local function label(text, y, height)
-		return create("TextLabel", {
-			Text = text,
-			Position = UDim2.new(0, 20, 0, y),
-			Size = UDim2.new(1, -40, 0, height),
-			BackgroundTransparency = 1,
-			TextColor3 = fg,
-			Font = Enum.Font.Gotham,
-			TextSize = 14,
-			TextWrapped = true,
-			TextXAlignment = Enum.TextXAlignment.Left,
-		}, panel)
-	end
-	label("AHL / Roblox Export 0.5.0", 16, 28).TextSize = 21
-	label(executorName .. " · choose output format", 48, 26)
-	local function button(text, y, enabled)
-		local b = create("TextButton", {
-			Text = text,
-			Position = UDim2.new(0, 20, 0, y),
-			Size = UDim2.new(1, -40, 0, 44),
-			BackgroundColor3 = enabled and Color3.fromRGB(48, 65, 88) or Color3.fromRGB(40, 42, 48),
-			TextColor3 = enabled and fg or Color3.fromRGB(128, 130, 140),
-			Font = Enum.Font.Gotham,
-			TextSize = 15,
-			AutoButtonColor = enabled,
-			Active = enabled,
-		}, panel)
-		create("UICorner", { CornerRadius = UDim.new(0, 7) }, b)
-		return b
-	end
-	local ahl = button("Export .ahl — portable scripts, remotes & bytecode", 86, capability.ahl)
-	local xml = button("Export Roblox place (.rbxl / .rbxlx)", 138, capability.rbxlx)
-	local modeLabels = {
-		auto = "Decompile mode: Auto (hybrid + Tovek fallback)",
-		bytecode = "Decompile mode: Bytecode-Only (fast offline Tovek)",
-		native = "Decompile mode: Native (always try executor decompile)",
-	}
-	local modeOrder = { "auto", "bytecode", "native" }
-	local modeBtn = button(modeLabels[CONFIG.DecompileMode] or modeLabels.auto, 190, capability.ahl)
-	modeBtn.BackgroundColor3 = Color3.fromRGB(36, 46, 62)
-	modeBtn.TextSize = 13
-	local info = label("", 244, 72)
-	info.Text = not capability.ahl and ("Cannot export. Required: " .. table.concat(capability.missingCore, ", "))
-		or (
-			not capability.rbxlx and ("RBXLX unavailable. Missing: " .. table.concat(capability.missingXml, ", "))
-			or "AHL filters system libraries and saves bytecode for offline Tovek when decompile fails. RBXLX falls back to AHL on error."
-		)
-	if not available(api.decompile) then
-		info.Text ..= "\nNo decompile API: readable Source and bytecode dumps are used."
-	end
-	local rail = create("Frame", {
-		Position = UDim2.new(0, 20, 0, 326),
-		Size = UDim2.new(1, -40, 0, 5),
-		BackgroundColor3 = Color3.fromRGB(48, 50, 60),
+	create("UISizeConstraint", {
+		MinSize = Vector2.new(GEO.CollapsedWidth, collapsedH),
+		MaxSize = Vector2.new(420, expandedH + 24),
+	}, shell)
+	create("UICorner", { CornerRadius = UDim.new(0, GEO.RadiusOuter) }, shell)
+	addStroke(shell, THEME.ShellStroke, 1, 0)
+
+	-- Inner concentric machined core
+	local core = create("Frame", {
+		Name = "Core",
+		Position = UDim2.fromOffset(GEO.TrayPad, GEO.TrayPad),
+		Size = UDim2.new(1, -GEO.TrayPad * 2, 1, -GEO.TrayPad * 2),
+		BackgroundColor3 = THEME.CoreBg,
 		BorderSizePixel = 0,
-	}, panel)
-	uiProgress = create(
-		"Frame",
-		{ Size = UDim2.new(0, 0, 1, 0), BackgroundColor3 = Color3.fromRGB(118, 174, 228), BorderSizePixel = 0 },
-		rail
-	)
-	uiStatus = label("Ready", 340, 56)
-	local close = create("TextButton", {
-		Text = "Close",
-		Position = UDim2.new(1, -82, 0, 404),
-		Size = UDim2.fromOffset(62, 24),
+		ClipsDescendants = true,
+	}, shell)
+	create("UICorner", { CornerRadius = UDim.new(0, GEO.RadiusInner) }, core)
+	addStroke(core, THEME.CoreStroke, 1, 0)
+
+	-- Draggable compact header bar
+	local header = create("Frame", {
+		Name = "Header",
+		Position = UDim2.fromOffset(GEO.PadX, GEO.PadY - 2),
+		Size = UDim2.new(1, -GEO.PadX * 2, 0, GEO.TopH),
 		BackgroundTransparency = 1,
-		TextColor3 = fg,
-		Font = Enum.Font.Gotham,
+		Active = true,
+	}, core)
+	local statusDot = create("Frame", {
+		Name = "StatusDot",
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.new(0, 0, 0.5, 0),
+		Size = UDim2.fromOffset(8, 8),
+		BackgroundColor3 = if capability.ahl then THEME.Success else THEME.Danger,
+		BorderSizePixel = 0,
+	}, header)
+	create("UICorner", { CornerRadius = UDim.new(0, 99) }, statusDot)
+
+	local titleLbl = create("TextLabel", {
+		Text = "AHL Exporter",
+		Position = UDim2.fromOffset(16, 0),
+		Size = UDim2.fromOffset(96, GEO.TopH),
+		BackgroundTransparency = 1,
+		TextColor3 = THEME.TextPrimary,
+		Font = FONT_BOLD,
 		TextSize = 13,
-	}, panel)
+		TextXAlignment = ALIGN_LEFT,
+	}, header)
+	local metaLbl = create("TextLabel", {
+		Text = "0.5.0 · " .. executorName,
+		Position = UDim2.fromOffset(112, 0),
+		Size = UDim2.new(1, -172, 0, GEO.TopH),
+		BackgroundTransparency = 1,
+		TextColor3 = THEME.TextMuted,
+		Font = FONT_REG,
+		TextSize = 12,
+		TextXAlignment = ALIGN_LEFT,
+		TextTruncate = TRUNC_END,
+	}, header)
+
+	local function makeIconBtn(glyph, rightOffset)
+		local btn = create("TextButton", {
+			Text = glyph,
+			AnchorPoint = Vector2.new(1, 0.5),
+			Position = UDim2.new(1, rightOffset, 0.5, 0),
+			Size = UDim2.fromOffset(26, 26),
+			BackgroundColor3 = THEME.ControlBg,
+			BackgroundTransparency = 0.25,
+			TextColor3 = THEME.TextMuted,
+			Font = FONT_BOLD,
+			TextSize = 14,
+			BorderSizePixel = 0,
+			AutoButtonColor = false,
+			Selectable = true,
+		}, header)
+		create("UICorner", { CornerRadius = UDim.new(0, 6) }, btn)
+		local st = addStroke(btn, THEME.CoreStroke, 1, 0.4)
+		connectSafe(btn.MouseEnter, function()
+			if btn.Active ~= false then
+				tweenProps(btn, tweenInfoFast, {
+					BackgroundColor3 = THEME.ControlHover,
+					BackgroundTransparency = 0,
+					TextColor3 = THEME.TextPrimary,
+				})
+			end
+		end)
+		connectSafe(btn.MouseLeave, function()
+			tweenProps(
+				btn,
+				tweenInfoFast,
+				{ BackgroundColor3 = THEME.ControlBg, BackgroundTransparency = 0.25, TextColor3 = THEME.TextMuted }
+			)
+		end)
+		connectSafe(btn.SelectionGained, function()
+			st.Color = THEME.FocusRing
+			st.Thickness = 2
+			st.Transparency = 0
+		end)
+		connectSafe(btn.SelectionLost, function()
+			st.Color = THEME.CoreStroke
+			st.Thickness = 1
+			st.Transparency = 0.4
+		end)
+		return btn
+	end
+	local collapseBtn = makeIconBtn("-", -30)
+	local close = makeIconBtn("x", 0)
+
+	-- Body container (hidden cleanly when collapsed to floating pill)
+	local bodyY = (GEO.PadY - 2) + GEO.TopH + GEO.Gap
+	local body = create("Frame", {
+		Name = "Body",
+		Position = UDim2.fromOffset(GEO.PadX, bodyY),
+		Size = UDim2.new(1, -GEO.PadX * 2, 1, -(bodyY + GEO.PadY)),
+		BackgroundTransparency = 1,
+	}, core)
+
+	-- 1. Action Row: Primary ("Export .ahl") + Secondary ("Export Roblox place") side-by-side
+	local ctaRow = create("Frame", {
+		Name = "CtaRow",
+		Position = UDim2.fromOffset(0, 0),
+		Size = UDim2.new(1, 0, 0, GEO.CtaH),
+		BackgroundTransparency = 1,
+	}, body)
+
+	local function makeActionBtn(text, isPrimary, pos, size, enabled)
+		local baseBg = if not enabled then THEME.DisabledBg elseif isPrimary then THEME.Primary else THEME.ControlBg
+		local hoverBg = if isPrimary then THEME.PrimaryHover else THEME.ControlHover
+		local pressBg = if isPrimary then THEME.PrimaryPress else THEME.ControlPress
+		local fgColor = if not enabled
+			then THEME.TextDisabled
+			elseif isPrimary then THEME.TextOnPrimary
+			else THEME.TextPrimary
+		local btn = create("TextButton", {
+			Text = text,
+			Position = pos,
+			Size = size,
+			BackgroundColor3 = baseBg,
+			TextColor3 = fgColor,
+			Font = if isPrimary then FONT_BOLD else FONT_MED,
+			TextSize = 13,
+			BorderSizePixel = 0,
+			AutoButtonColor = false,
+			Active = enabled,
+			Selectable = enabled,
+			TextTruncate = TRUNC_END,
+		}, ctaRow)
+		create("UICorner", { CornerRadius = UDim.new(0, GEO.RadiusControl) }, btn)
+		local strokeColor = if not enabled
+			then THEME.CoreStroke
+			elseif isPrimary then THEME.PrimaryHover
+			else THEME.ControlStroke
+		local st = addStroke(btn, strokeColor, 1, if enabled then 0 else 0.5)
+		connectSafe(btn.MouseEnter, function()
+			if btn.Active then
+				tweenProps(btn, tweenInfoFast, { BackgroundColor3 = hoverBg })
+			end
+		end)
+		connectSafe(btn.MouseLeave, function()
+			local targetBg = if not btn.Active
+				then THEME.DisabledBg
+				elseif isPrimary then THEME.Primary
+				else THEME.ControlBg
+			tweenProps(btn, tweenInfoFast, { BackgroundColor3 = targetBg })
+		end)
+		connectSafe(btn.MouseButton1Down, function()
+			if btn.Active then
+				tweenProps(btn, tweenInfoFast, { BackgroundColor3 = pressBg })
+			end
+		end)
+		connectSafe(btn.MouseButton1Up, function()
+			if btn.Active then
+				tweenProps(btn, tweenInfoFast, { BackgroundColor3 = hoverBg })
+			end
+		end)
+		connectSafe(btn.SelectionGained, function()
+			st.Color = THEME.FocusRing
+			st.Thickness = 2
+			st.Transparency = 0
+		end)
+		connectSafe(btn.SelectionLost, function()
+			st.Color = if btn.Active then strokeColor else THEME.CoreStroke
+			st.Thickness = 1
+			st.Transparency = if btn.Active then 0 else 0.5
+		end)
+		local function applyEnabled(isOn)
+			btn.Active = isOn
+			btn.AutoButtonColor = false
+			pcall(function()
+				btn.Selectable = isOn
+			end)
+			tweenProps(btn, tweenInfoFast, {
+				BackgroundColor3 = if not isOn
+					then THEME.DisabledBg
+					elseif isPrimary then THEME.Primary
+					else THEME.ControlBg,
+				TextColor3 = if not isOn
+					then THEME.TextDisabled
+					elseif isPrimary then THEME.TextOnPrimary
+					else THEME.TextPrimary,
+			})
+			st.Color = if isOn then strokeColor else THEME.CoreStroke
+			st.Transparency = if isOn then 0 else 0.5
+		end
+		return btn, applyEnabled
+	end
+
+	local ahl, setAhlEnabled =
+		makeActionBtn("Export .ahl", true, UDim2.new(0, 0, 0, 0), UDim2.new(0.47, -4, 1, 0), capability.ahl)
+	local xml, setXmlEnabled = makeActionBtn(
+		"Export Roblox place",
+		false,
+		UDim2.new(0.47, 4, 0, 0),
+		UDim2.new(0.53, -4, 1, 0),
+		capability.rbxlx
+	)
+
+	-- 2. Connected 3-Segment Decompile Mode Control (Auto | Bytecode | Native)
+	local segY = GEO.CtaH + GEO.Gap
+	local segTrack = create("Frame", {
+		Name = "ModeSegment",
+		Position = UDim2.fromOffset(0, segY),
+		Size = UDim2.new(1, 0, 0, GEO.SegH),
+		BackgroundColor3 = THEME.ControlBg,
+		BorderSizePixel = 0,
+	}, body)
+	create("UICorner", { CornerRadius = UDim.new(0, GEO.RadiusControl) }, segTrack)
+	addStroke(segTrack, THEME.CoreStroke, 1, 0)
+
+	local modeOrder = { "auto", "bytecode", "native" }
+	local modeShort = { auto = "Auto", bytecode = "Bytecode", native = "Native" }
+	local modeHints = {
+		auto = "Auto · hybrid decompile + offline Tovek fallback",
+		bytecode = "Bytecode · fast dump for offline Tovek decompile",
+		native = "Native · always invoke executor decompile",
+	}
+	local segButtons = {}
+	local segStrokes = {}
+	for idx, modeKey in ipairs(modeOrder) do
+		local seg = create("TextButton", {
+			Text = modeShort[modeKey],
+			Position = UDim2.new((idx - 1) / 3, 3, 0, 3),
+			Size = UDim2.new(1 / 3, -6, 1, -6),
+			BackgroundColor3 = THEME.CoreBg,
+			BackgroundTransparency = 1,
+			TextColor3 = THEME.TextMuted,
+			Font = FONT_MED,
+			TextSize = 12,
+			BorderSizePixel = 0,
+			AutoButtonColor = false,
+			Active = capability.ahl,
+			Selectable = capability.ahl,
+			TextXAlignment = ALIGN_CENTER,
+		}, segTrack)
+		create("UICorner", { CornerRadius = UDim.new(0, 5) }, seg)
+		local sst = addStroke(seg, THEME.ControlStroke, 1, 1)
+		segButtons[modeKey] = seg
+		segStrokes[modeKey] = sst
+		connectSafe(seg.SelectionGained, function()
+			sst.Color = THEME.FocusRing
+			sst.Thickness = 2
+			sst.Transparency = 0
+		end)
+		connectSafe(seg.SelectionLost, function()
+			local isSel = CONFIG.DecompileMode == modeKey
+			sst.Color = THEME.ControlStroke
+			sst.Thickness = 1
+			sst.Transparency = if isSel then 0 else 1
+		end)
+	end
+
+	-- 3. Compact contextual hint / warning line
+	local hintY = segY + GEO.SegH + 6
+	local info = create("TextLabel", {
+		Text = "",
+		Position = UDim2.fromOffset(0, hintY),
+		Size = UDim2.new(1, 0, 0, hintH),
+		BackgroundTransparency = 1,
+		TextColor3 = if not capability.ahl then THEME.Danger elseif hasWarning then THEME.Warning else THEME.TextMuted,
+		Font = FONT_REG,
+		TextSize = 12,
+		TextWrapped = true,
+		TextXAlignment = ALIGN_LEFT,
+		TextTruncate = TRUNC_END,
+	}, body)
+
+	local function refreshModeVisuals(isBusy)
+		for _, modeKey in ipairs(modeOrder) do
+			local seg = segButtons[modeKey]
+			local sst = segStrokes[modeKey]
+			local selected = (CONFIG.DecompileMode == modeKey)
+			local enabled = (not isBusy) and capability.ahl
+			seg.Active = enabled
+			seg.AutoButtonColor = false
+			pcall(function()
+				seg.Selectable = enabled
+			end)
+			tweenProps(seg, tweenInfoFast, {
+				BackgroundColor3 = if selected then THEME.CoreBg else THEME.ControlBg,
+				BackgroundTransparency = if selected then 0 else 1,
+				TextColor3 = if not enabled
+					then THEME.TextDisabled
+					elseif selected then THEME.TextPrimary
+					else THEME.TextMuted,
+			})
+			pcall(function()
+				seg.Font = if selected then FONT_BOLD else FONT_MED
+			end)
+			sst.Color = THEME.ControlStroke
+			sst.Thickness = 1
+			sst.Transparency = if selected and enabled then 0 else 1
+		end
+		if not hasWarning then
+			info.Text = modeHints[CONFIG.DecompileMode] or modeHints.auto
+		end
+	end
+
+	if not capability.ahl then
+		info.Text = "Cannot export. Required: " .. table.concat(capability.missingCore, ", ")
+	elseif not capability.rbxlx then
+		info.Text = "RBXLX unavailable. Missing: " .. table.concat(capability.missingXml, ", ")
+	elseif not available(api.decompile) then
+		info.Text = "No decompile API: readable Source and bytecode dumps are used."
+	else
+		info.Text = modeHints[CONFIG.DecompileMode] or modeHints.auto
+	end
+	refreshModeVisuals(false)
+
+	-- 4. Slim rounded progress rail + compact tabular status footer
+	local railY = hintY + hintH + GEO.Gap
+	local rail = create("Frame", {
+		Name = "ProgressRail",
+		Position = UDim2.fromOffset(0, railY),
+		Size = UDim2.new(1, 0, 0, GEO.RailH),
+		BackgroundColor3 = THEME.RailBg,
+		BorderSizePixel = 0,
+		ClipsDescendants = true,
+	}, body)
+	create("UICorner", { CornerRadius = UDim.new(0, 99) }, rail)
+	uiProgress = create("Frame", {
+		Size = UDim2.new(0, 0, 1, 0),
+		BackgroundColor3 = THEME.Primary,
+		BorderSizePixel = 0,
+	}, rail)
+	create("UICorner", { CornerRadius = UDim.new(0, 99) }, uiProgress)
+
+	local statusY = railY + GEO.RailH + 6
+	uiStatus = create("TextLabel", {
+		Text = "Ready",
+		Position = UDim2.fromOffset(0, statusY),
+		Size = UDim2.new(1, 0, 0, GEO.StatusH),
+		BackgroundTransparency = 1,
+		TextColor3 = THEME.TextMuted,
+		Font = FONT_MONO,
+		TextSize = 12,
+		TextWrapped = true,
+		TextXAlignment = ALIGN_LEFT,
+	}, body)
+
+	-- Drag-anywhere top header (uses UserInputService so cursor never drops out)
+	local dragging, dragStart, startPos = false, nil, nil
+	connectSafe(header.InputBegan, function(input)
+		local ut = input and input.UserInputType
+		local isMouse = ut == safeEnum("UserInputType", "MouseButton1", nil)
+		local isTouch = ut == safeEnum("UserInputType", "Touch", nil)
+		if isMouse or isTouch then
+			dragging = true
+			dragStart = input.Position
+			startPos = shell.Position
+		end
+	end)
+	if okUis and UserInputService then
+		connectSafe(UserInputService.InputChanged, function(input)
+			if not dragging or not dragStart or not startPos then
+				return
+			end
+			local ut = input and input.UserInputType
+			local isMove = ut == safeEnum("UserInputType", "MouseMovement", nil)
+			local isTouch = ut == safeEnum("UserInputType", "Touch", nil)
+			if isMove or isTouch then
+				local delta = input.Position - dragStart
+				shell.Position = UDim2.new(
+					startPos.X.Scale,
+					startPos.X.Offset + delta.X,
+					startPos.Y.Scale,
+					startPos.Y.Offset + delta.Y
+				)
+			end
+		end)
+		connectSafe(UserInputService.InputEnded, function(input)
+			local ut = input and input.UserInputType
+			if
+				ut == safeEnum("UserInputType", "MouseButton1", nil)
+				or ut == safeEnum("UserInputType", "Touch", nil)
+			then
+				dragging = false
+			end
+		end)
+	end
+
+	-- 1-click collapse to sleek floating pill
+	local collapsed = false
+	local function setCollapsed(isMin)
+		collapsed = isMin
+		collapseBtn.Text = if isMin then "+" else "-"
+		body.Visible = not isMin
+		metaLbl.Visible = not isMin
+		titleLbl.Size = UDim2.fromOffset(if isMin then 140 else 96, GEO.TopH)
+		tweenProps(shell, tweenInfoMed, {
+			Size = UDim2.fromOffset(
+				if isMin then GEO.CollapsedWidth else GEO.Width,
+				if isMin then collapsedH else expandedH
+			),
+		})
+	end
+	connectSafe(collapseBtn.Activated, function()
+		setCollapsed(not collapsed)
+	end)
+
 	local busy = false
 	setBusy = function(value)
 		busy = value
-		ahl.Active = not value and capability.ahl
-		xml.Active = not value and capability.rbxlx
-		modeBtn.Active = not value and capability.ahl
-		ahl.AutoButtonColor = ahl.Active
-		xml.AutoButtonColor = xml.Active
-		modeBtn.AutoButtonColor = modeBtn.Active
+		setAhlEnabled(not value and capability.ahl)
+		setXmlEnabled(not value and capability.rbxlx)
+		refreshModeVisuals(value)
+		close.Active = not value
 		if value then
-			uiProgress.Size = UDim2.new(0.02, 0, 1, 0)
+			statusDot.BackgroundColor3 = THEME.FocusRing
+			uiProgress.BackgroundColor3 = THEME.FocusRing
+			uiProgress.Size = UDim2.new(0.03, 0, 1, 0)
+			uiStatus.TextColor3 = THEME.TextPrimary
+		else
+			statusDot.BackgroundColor3 = if capability.ahl then THEME.Success else THEME.Danger
+			uiProgress.BackgroundColor3 = THEME.Success
 		end
 	end
-	modeBtn.Activated:Connect(function()
-		if busy then
-			return
-		end
-		local nextIdx = 1
-		for i, m in ipairs(modeOrder) do
-			if m == CONFIG.DecompileMode then
-				nextIdx = (i % #modeOrder) + 1
-				break
+
+	for _, modeKey in ipairs(modeOrder) do
+		connectSafe(segButtons[modeKey].Activated, function()
+			if busy or not capability.ahl then
+				return
 			end
-		end
-		CONFIG.DecompileMode = modeOrder[nextIdx]
-		modeBtn.Text = modeLabels[CONFIG.DecompileMode]
-	end)
+			CONFIG.DecompileMode = modeKey
+			refreshModeVisuals(false)
+		end)
+	end
+
 	uiFallback = function(reason)
+		hasWarning = true
+		info.TextColor3 = THEME.Warning
 		info.Text = "Saved AHL fallback. RBXLX error: " .. reason
 	end
+
 	local function begin(format)
 		if busy or not capability[format] then
 			return
@@ -2308,24 +2803,43 @@ local function showUI()
 		task.spawn(function()
 			local ok, result = pcall(oneExportAtATime, exportWithGuide, format)
 			if not ok then
+				statusDot.BackgroundColor3 = THEME.Danger
+				uiProgress.BackgroundColor3 = THEME.Danger
+				uiStatus.TextColor3 = THEME.Danger
 				status("Export failed: " .. tostring(result), 0)
 			end
 			setBusy(false)
 		end)
 	end
-	ahl.Activated:Connect(function()
+
+	connectSafe(ahl.Activated, function()
 		begin("ahl")
 	end)
-	xml.Activated:Connect(function()
+	connectSafe(xml.Activated, function()
 		begin("roblox")
 	end)
-	close.Activated:Connect(function()
-		if not busy then
-			gui:Destroy()
-			uiStatus = nil
-			uiProgress = nil
+	local function teardown()
+		if busy then
+			return
 		end
-	end)
+		for _, conn in ipairs(uiConns) do
+			pcall(function()
+				conn:Disconnect()
+			end)
+		end
+		table.clear(uiConns)
+		gui:Destroy()
+		uiStatus = nil
+		uiProgress = nil
+	end
+	connectSafe(close.Activated, teardown)
+	if okUis and UserInputService then
+		connectSafe(UserInputService.InputBegan, function(input, gameProcessed)
+			if not gameProcessed and input and input.KeyCode == safeEnum("KeyCode", "Escape", nil) and not busy then
+				setCollapsed(not collapsed)
+			end
+		end)
+	end
 	return true
 end
 env.__AHL_EXPORT_CAPABILITIES = capability
