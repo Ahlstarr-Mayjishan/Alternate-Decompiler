@@ -32,6 +32,8 @@ local CONFIG = {
 	DecompileMode = normalizeDecompileMode(options.DecompileMode),
 	DegradeAfterFailures = type(options.DegradeAfterFailures) == "number" and options.DegradeAfterFailures or 12,
 	DumpBytecodeOnFailure = options.DumpBytecodeOnFailure ~= false,
+	SnapshotModules = options.SnapshotModules ~= false,
+	SnapshotModuleLimit = type(options.SnapshotModuleLimit) == "number" and options.SnapshotModuleLimit or 40,
 	DumpBytecodeAlways = options.DumpBytecodeAlways == true,
 	BytecodeUsesRobloxEncoding = options.BytecodeUsesRobloxEncoding ~= false,
 }
@@ -750,6 +752,7 @@ local function collect(outputDirectory)
 			runtimeRemoteBindings = {},
 			verifiedLiveFlows = {},
 			loadedModules = {},
+			moduleSnapshots = {},
 			runningScripts = {},
 			configValues = {},
 			proximityPrompts = {},
@@ -1014,6 +1017,67 @@ local function collect(outputDirectory)
 						trimmed[i] = ctx.loadedModules[i]
 					end
 					ctx.loadedModules = trimmed
+				end
+			end
+		end
+		if CONFIG.SnapshotModules and available(api.getloadedmodules) then
+			-- Read-only runtime config snapshot: only modules the game already loaded (require returns the cached
+			-- table, it never re-runs module code). Tables are walked with next() so no __index/__pairs runs.
+			local function snapshotValue(value, depth, nodes)
+				local kind = typeof(value)
+				if kind == "number" then
+					return safeJsonNumber(value)
+				elseif kind == "string" then
+					return safeJsonString(value, 80)
+				elseif kind == "boolean" then
+					return value
+				elseif kind == "function" then
+					return "<function>"
+				elseif kind == "table" then
+					if depth >= 3 or nodes.n >= 400 then
+						return "<truncated>"
+					end
+					local out, count = {}, 0
+					for k, v in next, value do
+						count += 1
+						if count > 40 then
+							out["<more>"] = true
+							break
+						end
+						nodes.n += 1
+						out[safeJsonString(tostring(k), 48)] = snapshotValue(v, depth + 1, nodes)
+					end
+					return out
+				end
+				return safeJsonString(tostring(value), 80)
+			end
+			local okSnap, loaded = pcall(api.getloadedmodules)
+			if okSnap and type(loaded) == "table" then
+				local started = os.clock()
+				local taken = 0
+				for _, m in ipairs(loaded) do
+					if taken >= CONFIG.SnapshotModuleLimit or os.clock() - started > 2 then
+						break
+					end
+					if typeof(m) == "Instance" and m:IsA("ModuleScript") and not systemInstance(m) then
+						local done, okReq, result = false, false, nil
+						task.spawn(function()
+							okReq, result = pcall(require, m)
+							done = true
+						end)
+						local waitStart = os.clock()
+						while not done and os.clock() - waitStart < 0.25 do
+							task.wait()
+						end
+						if done and okReq and type(result) == "table" then
+							table.insert(ctx.moduleSnapshots, {
+								path = safeJsonString(fullName(m)),
+								value = snapshotValue(result, 0, { n = 0 }),
+							})
+							taken += 1
+						end
+						task.wait()
+					end
 				end
 			end
 		end
