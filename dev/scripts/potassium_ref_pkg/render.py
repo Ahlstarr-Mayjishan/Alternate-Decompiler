@@ -534,13 +534,20 @@ def render(directory, export, graph, hashes):
         arch_line = f"- **Network architecture**: **{md(net_arch['primaryFamily'])}**{md(fw_txt)}.\n"
         if net_arch.get("multiplexerWarning"):
             arch_line += f"- **Architecture advisory**: {md(net_arch['multiplexerWarning'])} {md(net_arch.get('recommendedWorkflow', ''))}\n"
+    missing_server = sum(1 for n in export.nodes.values() if n.cls == "Script" and n.missing)
+    missing_client = max(0, graph["stats"]["missingSources"] - missing_server)
+    missing_detail = (
+        f"{missing_server} server-only FE scripts (no client bytecode), {missing_client} client missing"
+        if missing_server > 0
+        else f"{graph['stats']['missingSources']} missing source"
+    )
     brain = (
         "# Game Brain — AI Architecture Overview\n\n"
         f"{place_line}{len(export.scripts)} scripts ({module_count} ModuleScript, {local_count} LocalScript, {server_count} Script{dedup_note}) · "
         f"{len(graph['remotes'])} remotes/bindables.\n\n"
         f"- **Static link coverage**: requires **{rate(graph['stats']['require'])}**, remotes **{rate(graph['stats']['remote'])}**{remote_detail}.\n"
         f"{arch_line}"
-        f"- **Parse health**: {graph['stats']['fullyParsedFiles']} fully parsed, {graph['stats']['partialOrUnsupportedFiles']} partial/unsupported, {graph['stats']['missingSources']} missing source.\n"
+        f"- **Parse health**: {graph['stats']['fullyParsedFiles']} fully parsed, {graph['stats']['partialOrUnsupportedFiles']} partial/unsupported, {missing_detail}.\n"
     )
     vlf = graph.get("verifiedLiveFlows") or {}
     if vlf.get("total", 0) > 0:
@@ -574,12 +581,16 @@ def render(directory, export, graph, hashes):
     health = graph.get("decompileHealth") or {}
     if health:
         prov_s = ", ".join(f"{k}={v}" for k, v in (health.get("provenanceCounts") or {}).items())
+        polish_hint = " — run `--polish` to rename anonymous locals" if health.get("averageReadability", 100) < 80 and health.get("totalAnonLocals", 0) > 50 else ""
         brain += (
             f"- **Decompile health**: avg readability **{health.get('averageReadability', 0)}/100** "
             f"({health.get('totalAnonLocals', 0)} anonymous locals, {health.get('missingOrFallbackCount', 0)} missing/Pass-4 fallback"
             + (f"; {md(prov_s)}" if prov_s else "")
-            + ").\n"
+            + f"){polish_hint}.\n"
         )
+    brain += (
+        "- **Workspace layout**: read human-named scripts under `_ref/readable/...` (`src/n*/` uses short Rojo node IDs to prevent Windows `MAX_PATH` overflow).\n"
+    )
     brain += (
         "\n## Start Here (Recommended Agent Reading Order)\n\n"
         "1. [GAME-BRAIN.md](GAME-BRAIN.md) — Core hub modules, subsystem map, top remotes, and data tables (this file).\n"

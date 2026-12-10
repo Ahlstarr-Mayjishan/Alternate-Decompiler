@@ -1718,6 +1718,29 @@ return {}
             if idx._db:
                 idx._db.close()
 
+    def test_arch_detector_no_false_positive_blink_zap_red(self):
+        # Gameplay scripts coincidentally named Blink / Zap / Red with NO buffer or networking APIs
+        # must NEVER trigger Family #6 (Blink/Zap) or Red framework false positives (BSS regression).
+        self.fixture.add("blink_fx", "Blink", "specials", 'local M = {}\nfunction M.Play(eye) eye.Transparency = 1 end\nreturn M\n')
+        self.fixture.add("zap_fx", "Zap", "specials", 'local M = {}\nfunction M.Spark() return 42 end\nreturn M\n')
+        self.fixture.add("red_hq", "Red", "specials", 'local M = { Color = Color3.new(1, 0, 0) }\nreturn M\n')
+        # Add a server-only missing-source Script to verify FE breakdown clarity in GAME-BRAIN.md
+        self.fixture.nodes.append(
+            {"id": "srv_only", "parentId": "root", "name": "ServerLoop", "className": "Script", "rojoFile": None, "status": "failed", "error": "unavailable"}
+        )
+        self.fixture.write()
+        graph = self.fixture.graph()
+        arch = graph["networkArchitecture"]
+        self.assertNotIn("Blink", arch["frameworks"])
+        self.assertNotIn("Zap", arch["frameworks"])
+        self.assertNotIn("Red", arch["frameworks"])
+        self.assertNotIn("Single-Channel Buffer / Packet Multiplexer", arch["detectedFamilies"])
+        self.assertIsNone(arch["multiplexerWarning"])
+        gb_md = (self.fixture.root / "_ref/GAME-BRAIN.md").read_text(encoding="utf-8")
+        self.assertIn("server-only FE scripts", gb_md)
+        self.assertIn("_ref/readable/", gb_md)
+        self.assertLessEqual(len(gb_md.encode("utf-8")), ref.PAGE_BYTES)
+
 
 def benchmark(directory, count):
     fixture = Fixture(directory)

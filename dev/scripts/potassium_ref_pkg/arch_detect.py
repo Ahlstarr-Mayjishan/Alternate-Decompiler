@@ -187,28 +187,55 @@ def detect_network_architecture(export, edges: list[dict], unresolved: list[dict
         if str(e.get("api", "")).startswith(net_apis):
             net_remote_targets[e["target"]] += 1
 
-    # Detect named networking libraries & binary buffer packet usage across scripts
+    # Detect named networking libraries & binary buffer packet usage across scripts.
+    # Always require code-level networking/buffer evidence so gameplay scripts named
+    # `Blink` (eye-blink/teleport), `Zap` (electric ability), or `Red` (team/bee) never false-positive.
     frameworks: set[str] = set()
     buffer_scripts = 0
     for node in export.scripts:
         low_path = node.logical.lower()
         low_name = node.name.lower()
-        if "bytenet" in low_path or low_name == "bytenet":
-            frameworks.add("ByteNet")
-        if "bridgenet" in low_path:
-            frameworks.add("BridgeNet2" if "bridgenet2" in low_path else "BridgeNet")
-        if "/knit/" in low_path or low_name in {"knit", "knitclient", "knitserver"}:
-            frameworks.add("Knit")
-        if "/zap" in low_path or low_name in {"zap", "zapclient"}:
-            frameworks.add("Zap")
-        if "/blink" in low_path or low_name in {"blink", "blinkclient"}:
-            frameworks.add("Blink")
-        if "/comm/" in low_path or low_name in {"clientcomm", "servercomm"}:
-            frameworks.add("Comm")
-        if "/red/" in low_path or low_name == "red":
-            frameworks.add("Red")
-        if not node.missing and node.text and "buffer.create" in node.text and ("buffer.writeu8" in node.text or "buffer.readu8" in node.text):
+        text = "" if node.missing else (node.text or "")
+        has_buffer_api = bool(text) and (
+            "buffer.create" in text
+            or "buffer.write" in text
+            or "buffer.read" in text
+            or "buffer.fromstring" in text
+        )
+        has_net_api = bool(text) and (
+            any(m in text for m in _NET_API_MARKERS)
+            or "RemoteEvent" in text
+            or "RemoteFunction" in text
+            or "UnreliableRemoteEvent" in text
+        )
+        if has_buffer_api and ("buffer.writeu8" in text or "buffer.readu8" in text):
             buffer_scripts += 1
+        if ("bytenet" in low_path or low_name == "bytenet") and (
+            has_buffer_api or "ByteNetReliable" in text or "defineNamespace" in text or "definePacket" in text
+        ):
+            frameworks.add("ByteNet")
+        if "bridgenet" in low_path and (
+            has_net_api or "ReferenceBridge" in text or "ClientBridge" in text or "ServerBridge" in text
+        ):
+            frameworks.add("BridgeNet2" if "bridgenet2" in low_path else "BridgeNet")
+        if ("/knit/" in low_path or low_name in {"knit", "knitclient", "knitserver"}) and (
+            "GetService" in text or "CreateService" in text or "CreateController" in text or "KnitStart" in text or has_net_api
+        ):
+            frameworks.add("Knit")
+        if ("/zap" in low_path or low_name in {"zap", "zapclient"}) and (
+            has_buffer_api or "ZAP_RELIABLE" in text or "ZAP_UNRELIABLE" in text
+        ):
+            frameworks.add("Zap")
+        if ("/blink" in low_path or low_name in {"blink", "blinkclient"}) and (
+            has_buffer_api or "BLINK_RELIABLE" in text or "BLINK_UNRELIABLE" in text
+        ):
+            frameworks.add("Blink")
+        if ("/comm/" in low_path or low_name in {"clientcomm", "servercomm"}) and (
+            has_net_api or "ClientComm" in text or "ServerComm" in text
+        ):
+            frameworks.add("Comm")
+        if ("/red/" in low_path or low_name == "red") and has_net_api:
+            frameworks.add("Red")
 
     service_rpc_count = len(getattr(export, "service_rpc_map", {}))
     dispatcher_count = len(getattr(export, "module_remote_dispatchers", {}))
@@ -232,8 +259,9 @@ def detect_network_architecture(export, edges: list[dict], unresolved: list[dict
     # Family #6 detection: Single-Channel Buffer / Packet Multiplexer
     total_net_remotes = sum(1 for n in export.nodes.values() if n.cls in {"RemoteEvent", "UnreliableRemoteEvent", "RemoteFunction"})
     total_net_edges = sum(net_remote_targets.values())
+    has_mux_fw = any(f in frameworks for f in ("ByteNet", "Zap", "Blink"))
     is_buffer_multiplexer = (
-        any(f in frameworks for f in ("ByteNet", "Zap", "Blink"))
+        (has_mux_fw and (buffer_scripts >= 1 or total_net_remotes <= 12))
         or (buffer_scripts >= 2 and total_net_remotes <= 5 and total_net_edges >= 4)
     )
     if is_buffer_multiplexer:
@@ -264,9 +292,14 @@ def detect_network_architecture(export, edges: list[dict], unresolved: list[dict
     recommended = "Static resolution covers this game's networking architecture cleanly."
     if is_buffer_multiplexer:
         fw_label = ", ".join(sorted(f for f in frameworks if f in {"ByteNet", "Zap", "Blink"})) or "binary buffer multiplexer"
+        channel_note = (
+            "Multiple logical packets share 1-3 physical RemoteEvents via binary packet IDs."
+            if total_net_remotes <= 12
+            else "Game uses a binary buffer codec alongside standard physical remotes."
+        )
         multiplexer_warning = (
             f"Detected Family #6 ({fw_label}, {buffer_scripts} buffer codec script(s), {total_net_remotes} physical remote(s)). "
-            "Multiple logical packets share 1-3 physical RemoteEvents via binary packet IDs."
+            f"{channel_note}"
         )
         recommended = "Run `Roblox scripts/Potassium Remote Spy.luau` in-game and `--reindex --spy-log <log.jsonl>` to capture live decoded packet payloads alongside static schema tables."
     elif net_pct is not None and net_pct < 70.0 and len(unresolved) > 5:
