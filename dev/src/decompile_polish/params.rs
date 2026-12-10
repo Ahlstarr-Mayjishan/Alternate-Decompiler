@@ -286,14 +286,18 @@ mod tests {
 
     #[test]
     fn skips_collisions_shadowing_and_conflicting_evidence() {
-        let collide = "local function f(p1)\n\tlocal player = 1\n\treturn p1.Character, player\nend\n";
+        let collide =
+            "local function f(p1)\n\tlocal player = 1\n\treturn p1.Character, player\nend\n";
         assert_eq!(run(collide).1, 0);
-        let shadow = "local function f(p1)\n\treturn function(p1)\n\t\treturn p1.Character\n\tend\nend\n";
+        let shadow =
+            "local function f(p1)\n\treturn function(p1)\n\t\treturn p1.Character\n\tend\nend\n";
         let (out, n) = run(shadow);
         assert_eq!(n, 1);
         assert!(out.starts_with("local function f(p1)"));
-        assert!(out.contains("function(player)
-		return player.Character"));
+        assert!(out.contains(
+            "function(player)
+		return player.Character"
+        ));
         let conflict = "local function f(p1)\n\treturn p1.Character, p1.KeyCode\nend\n";
         assert_eq!(run(conflict).1, 0);
         let member = "local function f(p1)\n\treturn p1.Character, x.p1\nend\n";
@@ -306,10 +310,12 @@ mod tests {
     fn large_source_scales_without_quadratic_blowup() {
         let mut src = String::new();
         for i in 0..40_000 {
-            src.push_str(&format!("local function f{i}(p1)
+            src.push_str(&format!(
+                "local function f{i}(p1)
 	return p1.Character
 end
-"));
+"
+            ));
         }
         let start = std::time::Instant::now();
         let (_, n) = run(&src);

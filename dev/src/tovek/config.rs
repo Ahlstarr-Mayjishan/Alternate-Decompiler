@@ -157,9 +157,7 @@ pub struct TovekSummary {
 
 impl TovekSummary {
     pub fn total_recovered(&self) -> usize {
-        self.recovered_strict
-            + self.recovered_dispatcher
-            + self.recovered_fallback
+        self.recovered_strict + self.recovered_dispatcher + self.recovered_fallback
     }
 
     /// Scripts that only have a disassembly stub (not real decompiled source).

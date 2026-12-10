@@ -378,7 +378,10 @@ fn polish_output(destination: &Path, message: String) -> String {
         return message;
     }
     match rbxl_script_extractor::decompile_polish::polish_path_with_options(
-        destination, None, true, false,
+        destination,
+        None,
+        true,
+        false,
     ) {
         Ok(summary) => format!(
             "{message}\nPolished {}/{} scripts, renamed {} names (avg readability {:.1}/100). Set POTASSIUM_RAW=1 for raw output.",

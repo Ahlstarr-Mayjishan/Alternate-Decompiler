@@ -145,7 +145,12 @@ pub(super) fn significant_indices(tokens: &[Token]) -> Vec<usize> {
         .collect()
 }
 
-pub(super) fn tok_str<'a>(src: &'a str, tokens: &[Token], sig: &[usize], pos: usize) -> Option<&'a str> {
+pub(super) fn tok_str<'a>(
+    src: &'a str,
+    tokens: &[Token],
+    sig: &[usize],
+    pos: usize,
+) -> Option<&'a str> {
     sig.get(pos).map(|&idx| tokens[idx].slice(src))
 }
 
