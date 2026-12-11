@@ -784,7 +784,7 @@ return {}
         proc = subprocess.run([sys.executable, str(query_script), "mcp", str(self.fixture.root)], input=stdin_jsonl, capture_output=True, text=True, check=True)
         responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
         self.assertEqual([r["id"] for r in responses], [1, 2, 3, 4, 5])
-        self.assertEqual(len(responses[1]["result"]["tools"]), 17)
+        self.assertEqual(len(responses[1]["result"]["tools"]), 20)
         self.assertIn("DoSwing", responses[2]["result"]["content"][0]["text"])
         self.assertIn("Game Brain", responses[4]["result"]["contents"][0]["text"])
 
@@ -1481,7 +1481,7 @@ return {}
         self.assertEqual(cls_res["count"], 1)
         # Still never needed to deserialize graph.json!
         self.assertFalse(fast_idx._full_loaded)
-        self.assertEqual(len(MCP_TOOLS), 17)
+        self.assertEqual(len(MCP_TOOLS), 20)
         if fast_idx._db:
             fast_idx._db.close()
 
@@ -1932,6 +1932,193 @@ return {}
             )
         if idx._db:
             idx._db.close()
+
+
+    def _mcp_session(self, workspace, requests, protocol="2025-06-18"):
+        import subprocess
+        query_script = ROOT / "scripts/potassium_ref_query.py"
+        reqs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": protocol}},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"}] + requests
+        proc = subprocess.run([sys.executable, "-I", str(query_script), "mcp", str(workspace)],
+                              input="\n".join(json.dumps(r) for r in reqs) + "\n", capture_output=True, text=True, check=True, timeout=120)
+        return [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+
+    def test_mcp_prompts_resources_negotiation(self):
+        self.fixture.add("grapple", "Grapple", "specials", 'local Action = game:GetService("ReplicatedStorage").Remotes.Action\nAction:FireServer("Launch", 42)\nreturn {}\n')
+        self.fixture.write().graph()
+        reqs = [
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": 3, "method": "prompts/list"},
+            {"jsonrpc": "2.0", "id": 4, "method": "prompts/get", "params": {"name": "reverse-feature", "arguments": {"feature": "Launch"}}},
+            {"jsonrpc": "2.0", "id": 5, "method": "prompts/get", "params": {"name": "reverse-feature", "arguments": {}}},
+            {"jsonrpc": "2.0", "id": 6, "method": "prompts/get", "params": {"name": "nope"}},
+            {"jsonrpc": "2.0", "id": 7, "method": "resources/list"},
+            {"jsonrpc": "2.0", "id": 8, "method": "resources/read", "params": {"uri": "ref:///../graph.json"}},
+            {"jsonrpc": "2.0", "id": 9, "method": "resources/templates/list"},
+            {"jsonrpc": "2.0", "id": 10, "method": "bogus/method"},
+        ] + [{"jsonrpc": "2.0", "id": 20 + i, "method": "prompts/get", "params": {"name": n, "arguments": {}}} for i, n in enumerate(("onboard-game", "patch-diff", "audit-anticheat"))]
+        out = {r["id"]: r for r in self._mcp_session(self.fixture.root, reqs)}
+        init = out[1]["result"]
+        self.assertEqual(init["protocolVersion"], "2025-06-18")
+        self.assertLessEqual(len(init["instructions"]), 600)
+        self.assertTrue(init["capabilities"]["resources"]["listChanged"])
+        old = {r["id"]: r for r in self._mcp_session(self.fixture.root, [], protocol="1999-01-01")}
+        self.assertEqual(old[1]["result"]["protocolVersion"], "2025-11-25")
+        tools = out[2]["result"]["tools"]
+        self.assertEqual(len(tools), 20)
+        self.assertTrue(all(t["annotations"]["readOnlyHint"] is True for t in tools))
+        self.assertEqual([p["name"] for p in out[3]["result"]["prompts"]], ["audit-anticheat", "onboard-game", "patch-diff", "reverse-feature"])
+        text = out[4]["result"]["messages"][0]["content"]["text"]
+        self.assertIn("get_feature_brief", text)
+        self.assertIn('"Launch"', text)
+        self.assertEqual(out[5]["error"]["code"], -32602)
+        self.assertEqual(out[6]["error"]["code"], -32602)
+        for rid in (20, 21, 22):
+            self.assertLessEqual(len(out[rid]["result"]["messages"][0]["content"]["text"].encode("utf-8")), 2000)
+        self.assertIn("get_game_brain", out[20]["result"]["messages"][0]["content"]["text"])
+        listed = sorted(r["name"] for r in out[7]["result"]["resources"])
+        self.assertEqual(listed, sorted(p.name for p in (self.fixture.root / "_ref").glob("*.md")))
+        self.assertIn("AGENT-QUICKSTART.md", listed)
+        self.assertEqual(out[8]["error"]["code"], -32002)
+        self.assertEqual(out[9]["result"], {"resourceTemplates": []})
+        self.assertEqual(out[10]["error"]["code"], -32601)
+
+    def test_mcp_hot_reload_live_generations(self):
+        import subprocess
+        import threading
+        self.fixture.add("grapple", "Grapple", "specials", "return {}\n")
+        self.fixture.write().graph()
+        fx2 = Fixture(self.base / "export2")
+        fx2.add("grapple", "Grapple", "specials", "return {}\n")
+        fx2.add("newgen", "NewGen2Thing", "specials", "return {}\n")
+        fx2.write().graph()
+        live = self.base / "live"
+        live.mkdir()
+        shutil.copytree(self.fixture.root, live / "gen-000001")
+
+        def write_status(doc):
+            tmp = live / "live-status.json.tmp"
+            tmp.write_text(json.dumps(doc), encoding="utf-8")
+            os.replace(tmp, live / "live-status.json")
+
+        write_status({"generation": 1, "workspace": "gen-000001", "scripts": 2, "remotes": 4})
+        proc = subprocess.Popen([sys.executable, "-I", str(ROOT / "scripts/potassium_ref_query.py"), "mcp", str(live)],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        watchdog = threading.Timer(90, proc.kill)
+        watchdog.start()
+        counter = [0]
+
+        def send(msg):
+            proc.stdin.write(json.dumps(msg) + "\n")
+            proc.stdin.flush()
+
+        def call(method, params=None):
+            counter[0] += 1
+            send({"jsonrpc": "2.0", "id": counter[0], "method": method, "params": params or {}})
+            seen = []
+            while True:
+                msg = json.loads(proc.stdout.readline())
+                seen.append(msg)
+                if msg.get("id") == counter[0]:
+                    return msg, seen
+
+        def tool(name, args=None):
+            msg, seen = call("tools/call", {"name": name, "arguments": args or {}})
+            return json.loads(msg["result"]["content"][0]["text"]), seen
+
+        try:
+            call("initialize", {"protocolVersion": "2025-11-25"})
+            send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            st, seen = tool("get_live_status")
+            self.assertEqual((st["mode"], st["generation"], st["reloads"], st["workspace"]), ("live", 1, 0, "gen-000001"))
+            self.assertEqual(len(seen), 1)
+            shutil.copytree(fx2.root, live / "gen-000002")
+            (live / "live-diff.md").write_text("# Live diff\n- added NewGen2Thing\n", encoding="utf-8")
+            write_status({"generation": 2, "workspace": "gen-000002", "scripts": 3, "remotes": 4})
+            res, seen = tool("search", {"query": "NewGen2Thing"})
+            self.assertTrue(json.dumps(res).count("NewGen2Thing") >= 1)
+            self.assertEqual(seen[0].get("method"), "notifications/resources/list_changed")
+            st, seen = tool("get_live_status")
+            self.assertEqual((st["generation"], st["reloads"], st["workspace"]), (2, 1, "gen-000002"))
+            self.assertIn("added NewGen2Thing", st["liveDiff"])
+            self.assertEqual(len(seen), 1)
+            listing, _ = call("resources/list")
+            self.assertIn("live:///live-diff.md", [r["uri"] for r in listing["result"]["resources"]])
+            write_status({"generation": 3, "workspace": "../evil", "scripts": 1, "remotes": 1})
+            st, seen = tool("get_live_status")
+            self.assertEqual((st["generation"], st["reloads"]), (2, 1))
+            self.assertEqual(len(seen), 1)
+        finally:
+            try:
+                proc.stdin.close()
+                proc.wait(timeout=30)
+            finally:
+                watchdog.cancel()
+                if proc.poll() is None:
+                    proc.kill()
+                proc.stdout.close()
+
+    def test_feature_brief_and_runtime_snapshot(self):
+        import time
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_query_pkg.index import GameRefIndex, QueryError
+        self.fixture.add("grapple", "Grapple", "specials",
+                         'local Action = game:GetService("ReplicatedStorage").Remotes.Action\nAction:FireServer("Launch", 42)\nreturn {}\n', "LocalScript")
+        self.fixture.add("server", "ActionServer", "specials",
+                         'local Action = game:GetService("ReplicatedStorage").Remotes.Action\nAction.OnServerEvent:Connect(function(player, cmd, n)\n    if cmd == "Launch" then\n        player:Kick("bad")\n    end\nend)\n', "Script")
+        for i in range(6):
+            self.fixture.add(f"launcher{i}", f"Launcher{i}", "specials",
+                             'local Action = game:GetService("ReplicatedStorage").Remotes.Action\n' + "-- padding line to make the source slice larger than the minimum budget\n" * 4 + f'Action:FireServer("Launch", {i})\n', "LocalScript")
+        self.fixture.add("decoy", "Decoy", "specials", "-- Launch is only mentioned in this comment\nlocal x = 1\nreturn x\n")
+        self.fixture.add("ac_client", "Guard", "specials", 'player:Kick("x")\n', "LocalScript")
+        self.fixture.write()
+        mpath = self.fixture.root / "studio-import-manifest.json"
+        mdata = json.loads(mpath.read_text(encoding="utf-8"))
+        live = json.loads((ROOT / "tests/fixtures/live_game_context.json").read_text(encoding="utf-8"))
+        mdata["gameContext"] = live
+        mpath.write_text(json.dumps(mdata), encoding="utf-8")
+        self.fixture.graph()
+        idx = GameRefIndex(self.fixture.root, fast=True)
+        try:
+            start = time.perf_counter()
+            brief = idx.get_feature_brief("Launch")
+            self.assertLess(time.perf_counter() - start, 0.3)
+            self.assertNotEqual(brief.get("matched"), False)
+            self.assertTrue(any("Action" in r["logicalPath"] for r in brief["remotes"]))
+            self.assertFalse(any("Decoy" in r["logicalPath"] or any("Decoy" in s["script"] for s in r["sends"] + r["listeners"]) for r in brief["remotes"]))
+            self.assertTrue(brief["sourceSlices"])
+            self.assertIn("FireServer", json.dumps(brief["sourceSlices"]))
+            raw = json.dumps(brief, ensure_ascii=False, separators=(",", ":"))
+            self.assertLessEqual(len(raw.encode("utf-8")), 8000)
+            self.assertEqual(raw, json.dumps(idx.get_feature_brief("Launch"), ensure_ascii=False, separators=(",", ":")))
+            small = idx.get_feature_brief("Launch", 2000)
+            self.assertLessEqual(len(json.dumps(small, ensure_ascii=False, separators=(",", ":")).encode("utf-8")), 2000)
+            self.assertTrue(idx.get_feature_brief("Launch", 2000)["coverage"]["truncated"])
+            self.assertIs(idx.get_feature_brief("zzzNoSuchFeature")["matched"], False)
+            with self.assertRaises(QueryError):
+                idx.get_feature_brief("  ")
+            start = time.perf_counter()
+            snap = idx.get_runtime_snapshot("", "modules")
+            self.assertLess(time.perf_counter() - start, 0.3)
+            self.assertTrue(snap["available"])
+            self.assertEqual(len(snap["modules"]), len(live["moduleSnapshots"]))
+            self.assertEqual(snap["totals"]["modules"], len(live["moduleSnapshots"]))
+            self.assertEqual(set(idx.get_runtime_snapshot("", "all")["totals"]), {"modules", "config", "attributes", "connections", "scripts"})
+            with self.assertRaises(QueryError):
+                idx.get_runtime_snapshot("", "bogus")
+            self.assertFalse(idx._full_loaded, "feature brief / runtime snapshot must not load graph.json")
+        finally:
+            if idx._db:
+                idx._db.close()
+        bare = Fixture(self.base / "nogc")
+        bare.add("grapple", "Grapple", "specials", "return {}\n")
+        bare.write().graph()
+        idx2 = GameRefIndex(bare.root, fast=True)
+        try:
+            self.assertFalse(idx2.get_runtime_snapshot()["available"])
+        finally:
+            if idx2._db:
+                idx2._db.close()
 
 
     def test_live_exporter_wire_format_gamecontext(self):

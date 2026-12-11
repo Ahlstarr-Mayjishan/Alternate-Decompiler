@@ -1,9 +1,19 @@
 """Zero-dependency Stdio MCP Server (JSON-RPC 2.0, newline & Content-Length framing)."""
 from __future__ import annotations
 import json
+import os
 from pathlib import Path
+import re
 import sys
-from .index import MCP_PROTOCOL_VERSION, VERSION, GameRefIndex, QueryError
+from .index import MCP_PROTOCOL_VERSION, VERSION, GameRefIndex, QueryError  # noqa: F401  (MCP_PROTOCOL_VERSION kept for compat)
+
+SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+SERVER_INSTRUCTIONS = (
+    "Potassium game-reference brain for an exported Roblox game. Start with prompt `onboard-game` or tool `get_game_brain`. "
+    "For any 'how does feature/action X work' question call `get_feature_brief` first (remotes, packets, flows, anti-cheat, "
+    "runtime values and source slices in one call), then drill down with get_protocol / trace / get_script. "
+    "In Live Mode call `get_live_status` to see the current generation and what changed. All tools are read-only."
+)
 
 _ALL_TOOLS = [
     {
@@ -358,8 +368,42 @@ _COMPOSITE_TOOLS = [
     },
 ]
 
+_BRAIN_TOOLS = [
+    {
+        "name": "get_feature_brief",
+        "description": "One-shot synthesis for any feature/action question (e.g. 'dash', 'Shop', a remote, packet or script name): matching remotes with senders/listeners, binary packets, execution and live flows, State Bus keys, anti-cheat findings touching it, live runtime module snapshots, and a few source slices. Bounded by budget_bytes.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Feature, remote, command, packet, attribute or script substring (case-insensitive)."},
+                "budget_bytes": {"type": "integer", "description": "Max JSON size of the reply, clamped to 2000..16000 (default 8000).", "default": 8000},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "get_runtime_snapshot",
+        "description": "Read-only view of live gameContext captured by the in-game exporter: runtime module config snapshots, config Values, Roblox attributes, active getconnections/remote bindings, loaded modules and running scripts.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Optional substring filter.", "default": ""},
+                "kind": {"type": "string", "enum": ["modules", "config", "attributes", "connections", "scripts", "all"], "default": "all"},
+                "limit": {"type": "integer", "description": "Max items per section (1..80, default 20).", "default": 20},
+            },
+        },
+    },
+    {
+        "name": "get_live_status",
+        "description": "Live Mode status of this MCP server: mode (live|static), current generation, active workspace folder, script/remote counts, number of hot reloads, and the latest live-diff.md text (what changed since the previous generation).",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+]
+
 # Visible tools: everything not folded into a composite, plus the composites. Folded names stay callable (deprecated aliases).
-MCP_TOOLS = [t for t in _ALL_TOOLS if t["name"] not in _CONSOLIDATED] + _COMPOSITE_TOOLS
+MCP_TOOLS = [t for t in _ALL_TOOLS if t["name"] not in _CONSOLIDATED] + _COMPOSITE_TOOLS + _BRAIN_TOOLS
+for _tool in MCP_TOOLS:
+    _tool["annotations"] = {"readOnlyHint": True, "openWorldHint": False}
 
 
 def _dispatch_tool(index: GameRefIndex, name: str, args: dict) -> dict:
@@ -461,6 +505,12 @@ def _dispatch_legacy(index: GameRefIndex, name: str, args: dict) -> dict:
         return index.get_anti_cheat_map(
             str(args.get("category", "")), str(args.get("side", "")), str(args.get("query", "")), int(args.get("limit", 40))
         )
+    if name == "get_feature_brief":
+        return index.get_feature_brief(str(args.get("query", "")), int(args.get("budget_bytes", 8000)))
+    if name == "get_runtime_snapshot":
+        return index.get_runtime_snapshot(str(args.get("query", "")), str(args.get("kind", "all")), int(args.get("limit", 20)))
+    if name == "get_live_status":
+        raise QueryError("get_live_status is served by the MCP server loop only")
     raise QueryError(f"Unknown tool: {name}")
 
 
@@ -501,11 +551,270 @@ def _write_mcp_message(stream, msg: dict, framing: str) -> None:
     stream.flush()
 
 
+
+
+_GEN_RE = re.compile(r"^gen-\d{6}$")
+_LIVE_DIFF_MAX_BYTES = 6000
+
+
+def _stat_sig(path: Path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def _ref_dir_of(active: Path) -> Path:
+    return active if active.name == "_ref" and (active / "graph.json").is_file() else active / "_ref"
+
+
+class _IndexHolder:
+    """Owns the current GameRefIndex and hot-reloads it when the converted workspace (or live generation) changes."""
+
+    def __init__(self, path: str | Path):
+        self.path = Path(os.path.abspath(str(path)))
+        self.reloads = 0
+        self.changed = False
+        self._live: dict | None = None
+        self._active: Path | None = None
+        self.index: GameRefIndex | None = None
+        self._sig = None
+        resolved = self._resolve()
+        if resolved is None:
+            raise QueryError(f"Invalid live-status.json under {self.path}")
+        active, live = resolved
+        self.index = GameRefIndex(active, fast=True)
+        self._active, self._live = active, live
+        self._sig = self._signature(active, live is not None)
+
+    @property
+    def is_live(self) -> bool:
+        return self._live is not None
+
+    def _resolve(self):
+        """Return (active workspace path, live info or None), or None when live-status.json is unusable."""
+        status_file = self.path / "live-status.json"
+        if not status_file.is_file():
+            return self.path, None
+        try:
+            data = json.loads(status_file.read_text(encoding="utf-8"))
+            name = data["workspace"]
+            if not isinstance(name, str) or not _GEN_RE.match(name):
+                return None
+            return self.path / name, {
+                "generation": int(data.get("generation")) if data.get("generation") is not None else None,
+                "scripts": int(data["scripts"]) if isinstance(data.get("scripts"), int) else None,
+                "remotes": int(data["remotes"]) if isinstance(data.get("remotes"), int) else None,
+            }
+        except Exception:
+            return None
+
+    def _signature(self, active: Path, live: bool):
+        ref = _ref_dir_of(active)
+        return (
+            _stat_sig(self.path / "live-status.json") if live else None,
+            _stat_sig(ref / "graph.json"),
+            _stat_sig(ref / "query.sqlite"),
+        )
+
+    def get(self) -> GameRefIndex:
+        try:
+            resolved = self._resolve()
+            if resolved is None:
+                return self.index
+            active, live = resolved
+            sig = self._signature(active, live is not None)
+            if sig == self._sig:
+                return self.index
+            new = GameRefIndex(active, fast=True)
+        except Exception:
+            return self.index
+        old = self.index
+        self.index, self._sig, self._active, self._live = new, sig, active, live
+        self.reloads += 1
+        self.changed = True
+        try:
+            if old is not None and old._db is not None:
+                old._db.close()
+        except Exception:
+            pass
+        return self.index
+
+    def status(self) -> dict:
+        live = self._live
+        return {
+            "mode": "live" if live is not None else "static",
+            "generation": live.get("generation") if live else None,
+            "workspace": self.index.workspace.name,
+            "scripts": live.get("scripts") if live else None,
+            "remotes": live.get("remotes") if live else None,
+            "reloads": self.reloads,
+        }
+
+
+class _RpcError(Exception):
+    def __init__(self, code: int, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+def _live_status(holder: _IndexHolder) -> dict:
+    out = holder.status()
+    if holder.is_live:
+        diff, truncated = "", False
+        try:
+            data = (holder.path / "live-diff.md").read_bytes()
+            if len(data) > _LIVE_DIFF_MAX_BYTES:
+                data = data[:_LIVE_DIFF_MAX_BYTES]
+                cut = data.rfind(b"\n")
+                if cut > 0:
+                    data = data[:cut]
+                truncated = True
+            diff = data.decode("utf-8", errors="ignore")
+        except OSError:
+            pass
+        out["liveDiff"] = diff
+        out["liveDiffTruncated"] = truncated
+    else:
+        out["liveDiff"] = None
+        out["hint"] = 'Static workspace (no live-status.json). Use get_update_diff {"old_workspace": "<previous converted workspace>", "as_markdown": true} to compare updates.'
+    return out
+
+
+def _resource_listing(holder: _IndexHolder) -> list[dict]:
+    """Every resource currently served: _ref/*.md (sorted) then live files. Each entry carries its real path."""
+    entries: list[dict] = []
+    ref = holder.index.ref
+    try:
+        names = sorted(p.name for p in ref.iterdir() if p.is_file() and p.suffix.lower() == ".md")
+    except OSError:
+        names = []
+    for name in names:
+        entry = {"uri": f"ref:///{name}", "name": name, "mimeType": "text/markdown", "_path": ref / name}
+        try:
+            with open(ref / name, "rb") as fh:
+                head = fh.read(200).decode("utf-8", errors="replace")
+            for line in head.splitlines():
+                if line.startswith("#"):
+                    entry["description"] = line.lstrip("#").strip()
+                    break
+        except OSError:
+            pass
+        entries.append(entry)
+    if holder.is_live:
+        if (holder.path / "live-diff.md").is_file():
+            entries.append({"uri": "live:///live-diff.md", "name": "live-diff.md", "mimeType": "text/markdown", "_path": holder.path / "live-diff.md"})
+        if (holder.path / "live-status.json").is_file():
+            entries.append({"uri": "live:///live-status.json", "name": "live-status.json", "mimeType": "application/json", "_path": holder.path / "live-status.json"})
+    return entries
+
+
+def _j(value) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+_PROMPTS = [
+    {
+        "name": "audit-anticheat",
+        "title": "Audit anti-cheat",
+        "description": "Map client/server integrity checks, runtime hooks and which server scripts re-validate.",
+        "arguments": [{"name": "focus", "description": "Optional anti-cheat category or script substring.", "required": False}],
+    },
+    {
+        "name": "onboard-game",
+        "title": "Onboard to this game",
+        "description": "Fast orientation: architecture, live status, features, protocols and integrity checks.",
+        "arguments": [],
+    },
+    {
+        "name": "patch-diff",
+        "title": "Diff a game update",
+        "description": "Find what changed since the previous version and explain impact per remote/script.",
+        "arguments": [{"name": "old_workspace", "description": "Optional path to the previous converted workspace.", "required": False}],
+    },
+    {
+        "name": "reverse-feature",
+        "title": "Reverse-engineer a feature",
+        "description": "Trace one feature (action, shop, dash, remote or packet) from client input to server validation.",
+        "arguments": [{"name": "feature", "description": "Feature, remote or packet name, e.g. \"dash\" or \"Shop\".", "required": True}],
+    },
+]
+
+
+def _prompt_text(name: str, args: dict) -> str:
+    def arg(key: str) -> str:
+        return str(args.get(key) or "").strip()[:200]
+
+    if name == "reverse-feature":
+        f = arg("feature")
+        steps = [
+            f"1. get_feature_brief {_j({'query': f})} - one-shot map of remotes, packets, flows, anti-cheat and source slices.",
+            f"2. If a remote is listed, get_protocol {_j({'kind': 'remote', 'query': f})}; for binary packets use get_protocol {_j({'kind': 'packet', 'query': f})}.",
+            f"3. trace {_j({'mode': 'callers', 'query': f})} to find the UI/Input entry that fires it; trace {_j({'mode': 'impact', 'query': f})} for blast radius.",
+            f"4. get_script {_j({'view': 'lines', 'query': '<script from step 1>', 'start_line': 1, 'end_line': 80})} for the exact cited lines (sender, then server listener).",
+            "5. Answer with: what the client sends (args, trigger), what the server validates, which anti-cheat checks touch it, and mark everything you did not see in source as [RUNTIME-ONLY] or unverified.",
+        ]
+        return f"Reverse-engineer the feature {_j(f)} using these exact calls:\n" + "\n".join(steps)
+    if name == "onboard-game":
+        steps = [
+            "1. get_game_brain {} - architecture, hubs, top remotes.",
+            "2. get_live_status {} - is a Live Mode generation active, and what changed.",
+            '3. Read resource ref:///AGENT-QUICKSTART.md (resources/read).',
+            "4. get_feature_clusters {} - functional subsystems with entry scripts.",
+            '5. get_protocol {"kind":"remote","limit":10} and get_protocol {"kind":"packet","limit":10} - network surface.',
+            "6. get_anti_cheat_map {} - integrity checks and server validators.",
+            "7. Summarize: genre/core loop, main features, network model, integrity model, and what to inspect next.",
+        ]
+        return "Onboard to this game with these exact calls:\n" + "\n".join(steps)
+    if name == "audit-anticheat":
+        focus = arg("focus")
+        ac_args = {"category": focus} if focus in {"kick", "property-watch", "property-compare", "movement-delta", "heartbeat-watchdog", "time-delta", "hook-trap", "log-watch", "instance-watch", "rate-limit"} else ({"query": focus} if focus else {})
+        steps = [
+            f"1. get_anti_cheat_map {_j(ac_args)} - findings with script:line evidence and serverValidators.",
+            '2. get_runtime_snapshot {"kind":"connections"} - which checks are actually connected at runtime.',
+            f"3. trace {_j({'mode': 'impact', 'query': '<each server validator>'})} - what each validator protects.",
+            f"4. get_script {_j({'view': 'lines', 'query': '<finding script>', 'start_line': 1, 'end_line': 80})} around each cited line.",
+            "5. Report per check: side, trigger, punishment, how a client could be affected; label unverified items.",
+        ]
+        return (f"Audit anti-cheat (focus {_j(focus)}) with these exact calls:\n" if focus else "Audit anti-cheat with these exact calls:\n") + "\n".join(steps)
+    if name == "patch-diff":
+        old = arg("old_workspace")
+        first = (
+            f"1. get_update_diff {_j({'old_workspace': old, 'as_markdown': True})} - semantic diff against the previous workspace."
+            if old else
+            '1. get_live_status {} in Live Mode (read liveDiff); otherwise get_update_diff {"old_workspace": "<previous converted workspace>", "as_markdown": true}.'
+        )
+        steps = [
+            first,
+            f"2. get_feature_brief {_j({'query': '<each changed remote or script>'})} for every added/changed remote and script.",
+            "3. Summarize added/removed remotes and commands, changed balance values, and new anti-cheat checks.",
+        ]
+        return "Explain what changed in this game update with these exact calls:\n" + "\n".join(steps)
+    raise _RpcError(-32602, f"Unknown prompt: {name}")
+
+
+def _get_prompt(params: dict) -> dict:
+    name = str(params.get("name", ""))
+    spec = next((p for p in _PROMPTS if p["name"] == name), None)
+    if spec is None:
+        raise _RpcError(-32602, f"Unknown prompt: {name}")
+    args = params.get("arguments") or {}
+    if not isinstance(args, dict):
+        raise _RpcError(-32602, "Prompt arguments must be an object")
+    for a in spec["arguments"]:
+        if a["required"] and not str(args.get(a["name"]) or "").strip():
+            raise _RpcError(-32602, f"Missing required argument: {a['name']}")
+    text = _prompt_text(name, args)
+    return {"description": spec["description"], "messages": [{"role": "user", "content": {"type": "text", "text": text}}]}
+
+
 def serve_mcp(workspace: str | Path) -> int:
-    index = GameRefIndex(workspace)
+    holder = _IndexHolder(workspace)
     stdin = sys.stdin.buffer
     stdout = sys.stdout.buffer
-    doc_names = ("GAME-BRAIN.md", "INTERACTION-SURFACE.md", "GRAPHS.md", "UI-MAP.md", "DATA-SCHEMAS.md", "WORLD-TREE.md", "UI-TREE.md", "FLOWS.md", "PROTOCOL.md", "STATE-BUS.md", "CLASSES.md", "MECHANICS.md", "REMOTES.md", "INDEX.md", "AGENT-QUICKSTART.md")
+    initialized = False
+    refreshing = {"tools/call", "resources/list", "resources/read", "prompts/get"}
 
     while True:
         try:
@@ -521,13 +830,24 @@ def serve_mcp(workspace: str | Path) -> int:
         params = req.get("params") or {}
         if req_id is None:
             # JSON-RPC notification (no response expected).
+            if method == "notifications/initialized":
+                initialized = True
             continue
         try:
+            index = holder.index
+            if method in refreshing:
+                index = holder.get()
+                if holder.changed:
+                    holder.changed = False
+                    if initialized:
+                        _write_mcp_message(stdout, {"jsonrpc": "2.0", "method": "notifications/resources/list_changed"}, framing)
             if method == "initialize":
+                wanted = str(params.get("protocolVersion", ""))
                 result = {
-                    "protocolVersion": MCP_PROTOCOL_VERSION,
-                    "capabilities": {"tools": {}, "resources": {}},
+                    "protocolVersion": wanted if wanted in SUPPORTED_PROTOCOL_VERSIONS else SUPPORTED_PROTOCOL_VERSIONS[0],
+                    "capabilities": {"tools": {"listChanged": False}, "resources": {"listChanged": True}, "prompts": {"listChanged": False}},
                     "serverInfo": {"name": "potassium-rojo-ref", "version": VERSION},
+                    "instructions": SERVER_INSTRUCTIONS,
                 }
             elif method == "ping":
                 result = {}
@@ -536,34 +856,35 @@ def serve_mcp(workspace: str | Path) -> int:
             elif method == "tools/call":
                 tname = params.get("name", "")
                 targs = params.get("arguments") or {}
-                data = _dispatch_tool(index, tname, targs)
+                data = _live_status(holder) if tname == "get_live_status" else _dispatch_tool(index, tname, targs)
                 # Use compact JSON encoding to minimize LLM token consumption per MCP tool call.
                 result = {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, separators=(",", ":"))}], "isError": False}
             elif method == "resources/list":
-                resources = []
-                for dname in doc_names:
-                    if (index.ref / dname).is_file():
-                        resources.append({
-                            "uri": f"ref:///{dname}",
-                            "name": dname,
-                            "mimeType": "text/markdown",
-                        })
-                result = {"resources": resources}
+                result = {"resources": [{k: v for k, v in e.items() if k != "_path"} for e in _resource_listing(holder)]}
+            elif method == "resources/templates/list":
+                result = {"resourceTemplates": []}
             elif method == "resources/read":
                 uri = str(params.get("uri", ""))
-                dname = uri.removeprefix("ref:///")
-                if dname not in doc_names or not (index.ref / dname).is_file():
-                    raise QueryError(f"Unknown resource: {uri}")
-                text = (index.ref / dname).read_text(encoding="utf-8")
-                result = {"contents": [{"uri": uri, "mimeType": "text/markdown", "text": text}]}
+                entry = next((e for e in _resource_listing(holder) if e["uri"] == uri), None)
+                if entry is None:
+                    raise _RpcError(-32002, f"Unknown resource: {uri}")
+                try:
+                    text = entry["_path"].read_text(encoding="utf-8", errors="replace")
+                except OSError as err:
+                    raise _RpcError(-32002, f"Resource unavailable: {uri}") from err
+                result = {"contents": [{"uri": uri, "mimeType": entry["mimeType"], "text": text}]}
+            elif method == "prompts/list":
+                result = {"prompts": sorted(_PROMPTS, key=lambda p: p["name"])}
+            elif method == "prompts/get":
+                result = _get_prompt(params)
             else:
                 _write_mcp_message(stdout, {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}, framing)
                 continue
             _write_mcp_message(stdout, {"jsonrpc": "2.0", "id": req_id, "result": result}, framing)
+        except _RpcError as err:
+            _write_mcp_message(stdout, {"jsonrpc": "2.0", "id": req_id, "error": {"code": err.code, "message": str(err)}}, framing)
         except Exception as err:
             if method == "tools/call":
                 _write_mcp_message(stdout, {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": str(err)}], "isError": True}}, framing)
             else:
                 _write_mcp_message(stdout, {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(err)}}, framing)
-
-

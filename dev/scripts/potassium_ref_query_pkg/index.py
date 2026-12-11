@@ -1143,4 +1143,372 @@ class GameRefIndex:
             diff["markdown"] = format_diff_markdown(diff)
         return diff
 
+    # ------------------------------------------------------------------
+    # Wave 1: one-shot feature brief + live runtime snapshot (sqlite-backed, no full graph load)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _json_size(obj) -> int:
+        return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+    @staticmethod
+    def _cap_strings(obj, limit: int) -> bool:
+        """Truncate every string longer than `limit` in place (dict/list values). Returns True if anything changed."""
+        changed = False
+        if isinstance(obj, dict):
+            for k in list(obj):
+                v = obj[k]
+                if isinstance(v, str):
+                    if len(v) > limit:
+                        obj[k] = v[:limit] + "…"
+                        changed = True
+                elif isinstance(v, (dict, list)):
+                    changed |= GameRefIndex._cap_strings(v, limit)
+        elif isinstance(obj, list):
+            for i, v in enumerate(obj):
+                if isinstance(v, str):
+                    if len(v) > limit:
+                        obj[i] = v[:limit] + "…"
+                        changed = True
+                elif isinstance(v, (dict, list)):
+                    changed |= GameRefIndex._cap_strings(v, limit)
+        return changed
+
+    def _read_lines_light(self, script_id: str, start: int, end: int) -> dict | None:
+        """Slice original source lines without forcing graph.json (uses the sqlite script row)."""
+        matched = self._match_scripts(script_id, limit=1)
+        if not matched:
+            return None
+        node = matched[0]
+        path = self._safe_readable_path(node.get("readableFile"))
+        if path is None:
+            return None
+        body = path.read_text(encoding="utf-8", errors="replace").splitlines()[self.header_lines:]
+        total = len(body)
+        s = max(1, int(start))
+        e = min(total, max(s, min(int(end), s + MAX_SLICE_LINES - 1)))
+        if total == 0 or s > total:
+            return None
+        text = "\n".join(f"{ln:5d}: {body[ln - 1][:200]}" for ln in range(s, e + 1))
+        return {"script": node["logicalPath"], "startLine": s, "endLine": e, "text": text}
+
+    @staticmethod
+    def _flatten_live_flows(raw) -> list:
+        if isinstance(raw, dict):
+            for key in ("items", "flows", "verifiedLiveFlows"):
+                if isinstance(raw.get(key), list):
+                    return raw[key]
+            for val in raw.values():
+                if isinstance(val, list):
+                    return val
+            return []
+        return raw if isinstance(raw, list) else []
+
+    def get_feature_brief(self, query: str, budget_bytes: int = 8000) -> dict:
+        """One-shot synthesis for 'how does feature X work': remotes, packets, flows, state keys, anti-cheat, runtime, source slices."""
+        q = str(query or "").strip().lower()
+        if not q:
+            raise QueryError("get_feature_brief requires a non-empty query")
+        budget = max(2000, min(int(budget_bytes), 16000))
+        logical_cache: dict[str, str] = {}
+
+        def lg(sid: str) -> str:
+            if sid not in logical_cache:
+                logical_cache[sid] = self._logical(sid)
+            return logical_cache[sid]
+
+        def site(s: dict) -> dict:
+            return {"script": lg(s.get("script", "")), "line": int(s.get("line") or 0), "api": str(s.get("api") or "")}
+
+        script_ids: set[str] = set()
+        sites_server: list[tuple[str, int]] = []
+        sites_send: list[tuple[str, int]] = []
+
+        # remotes
+        remotes = []
+        for p in self._meta("protocol", []) or []:
+            sends = p.get("sends") or []
+            listeners = p.get("listeners") or []
+            hit = q in str(p.get("logicalPath", "")).lower() or any(q in str(c).lower() for c in p.get("commands") or [])
+            if not hit:
+                hit = any(q in lg(s.get("script", "")).lower() for s in list(sends) + list(listeners))
+            if not hit:
+                continue
+            sends_s = sorted((site(s) for s in sends), key=lambda x: (x["script"], x["line"], x["api"]))
+            lis_s = sorted((site(s) for s in listeners), key=lambda x: (x["script"], x["line"], x["api"]))
+            remotes.append({
+                "logicalPath": p.get("logicalPath"),
+                "className": p.get("className"),
+                "commands": sorted(str(c) for c in p.get("commands") or [])[:12],
+                "inferred": bool(p.get("inferred")),
+                "observedSamples": len(p.get("observedSamples") or []),
+                "sends": sends_s[:8],
+                "listeners": lis_s[:8],
+            })
+            for s in sends:
+                script_ids.add(s.get("script", ""))
+                sites_send.append((s.get("script", ""), int(s.get("line") or 0)))
+            for s in listeners:
+                script_ids.add(s.get("script", ""))
+                (sites_server if str(s.get("api", "")).startswith("OnServer") else sites_send).append((s.get("script", ""), int(s.get("line") or 0)))
+        remotes.sort(key=lambda r: (str(r["logicalPath"]), str(r["className"])))
+
+        # packets
+        packets = []
+        for p in self._meta("packets", []) or []:
+            pscripts = [lg(s) for s in p.get("scripts") or []]
+            if q in str(p.get("name", "")).lower() or q in str(p.get("namespace") or "").lower() or any(q in s.lower() for s in pscripts):
+                packets.append({k: p.get(k) for k in ("id", "name", "namespace", "framework", "direction", "fields", "reliability")})
+                script_ids.update(p.get("scripts") or [])
+        packets.sort(key=lambda p: (str(p.get("namespace") or ""), str(p.get("name")), str(p.get("id"))))
+
+        # verified live flows (list of strings, list of dicts, or dict wrapping a list)
+        live_flows = []
+        for item in self._flatten_live_flows(self._meta("verifiedLiveFlows", None)):
+            text = json.dumps(item, ensure_ascii=False, sort_keys=True)
+            if q in text.lower():
+                rec = item if isinstance(item, dict) else {"path": item}
+                live_flows.append({k: rec[k] for k in ("triggerKind", "trigger", "scriptPath", "funcName", "line", "remotes", "hasSendApi", "path") if k in rec})
+        live_flows.sort(key=lambda x: json.dumps(x, ensure_ascii=False, sort_keys=True))
+
+        # static flows
+        flows = []
+        for fl in self._meta("flows", []) or []:
+            if q in json.dumps(fl, ensure_ascii=False).lower():
+                flows.append({
+                    "logicalPath": fl.get("logicalPath"),
+                    **{k: sorted(str(x) for x in (fl.get(k) or []))[:8] for k in ("triggers", "remotesSent", "remotesListened", "gameplaySignals", "attributes")},
+                })
+                if fl.get("script"):
+                    script_ids.add(fl["script"])
+        flows.sort(key=lambda f: str(f["logicalPath"]))
+        flows = flows[:8]
+
+        # state bus
+        sb = self.get_state_bus(query, 10)
+
+        def sb_items(items):
+            out = []
+            for it in sorted(items, key=lambda i: str(i.get("key"))):
+                rec = {"key": it.get("key"), "crossScriptBus": bool(it.get("crossScriptBus"))}
+                for bucket in ("writers", "readers", "listeners"):
+                    rec[bucket] = sorted({x.get("logicalPath", "") for x in it.get(bucket, []) if isinstance(x, dict)})[:6]
+                out.append(rec)
+            return out[:6]
+
+        state_bus = {"attributes": sb_items(sb.get("attributes") or []), "tags": sb_items(sb.get("tags") or [])}
+
+        # runtime snapshots
+        snap = self.get_runtime_snapshot(q, "modules", 6)
+        runtime = list(snap.get("modules") or []) if snap.get("available") else []
+
+        # scripts
+        script_paths = {lg(s) for s in script_ids if s}
+        for m in self._match_scripts(q, 8):
+            script_paths.add(m["logicalPath"])
+            script_ids.add(m["id"])
+        for sbk in ("attributes", "tags"):
+            for it in state_bus[sbk]:
+                for bucket in ("writers", "readers", "listeners"):
+                    script_paths.update(x for x in it[bucket] if x)
+
+        # anti-cheat
+        anti = []
+        for f in (self._meta("antiCheat", {}) or {}).get("findings") or []:
+            sp = lg(f.get("script", ""))
+            ev = str(f.get("evidence", ""))
+            direct = q in sp.lower() or q in ev.lower()
+            if direct or f.get("script") in script_ids or sp in script_paths:
+                rank = 0 if direct else 1
+                anti.append((rank, {"category": f.get("category"), "side": f.get("side"), "script": sp, "line": f.get("line"), "evidence": ev}))
+        anti.sort(key=lambda a: (a[0], str(a[1]["script"]), int(a[1]["line"] or 0), str(a[1]["category"])))
+        anti_total = len(anti)
+        anti = [row for _, row in anti[:12]]
+
+        # pitfalls
+        pit = []
+        pf = self._meta("pitfalls", None)
+        if isinstance(pf, list):
+            for item in pf:
+                if q in json.dumps(item, ensure_ascii=False).lower():
+                    pit.append(item)
+        pit.sort(key=lambda x: json.dumps(x, ensure_ascii=False, sort_keys=True))
+        pit = pit[:5]
+
+        # source slices: server-side listeners first, then sends
+        slices = []
+        seen_sites = set()
+        for sid, line in sorted(set(sites_server)) + sorted(set(sites_send)):
+            if len(slices) >= 4:
+                break
+            if not sid or line <= 0 or (sid, line) in seen_sites:
+                continue
+            seen_sites.add((sid, line))
+            try:
+                sl = self._read_lines_light(sid, line - 3, line + 5)
+            except (QueryError, OSError):
+                sl = None
+            if sl:
+                slices.append(sl)
+
+        coverage = {
+            "remotes": len(remotes), "packets": len(packets), "verifiedLiveFlows": len(live_flows), "flows": len(flows),
+            "stateBusAttributes": len(state_bus["attributes"]), "stateBusTags": len(state_bus["tags"]),
+            "antiCheat": anti_total, "runtimeSnapshots": len(runtime), "scripts": len(script_paths),
+            "sourceSlices": len(slices), "pitfalls": len(pit), "truncated": False,
+        }
+        if not any(coverage[k] for k in coverage if k != "truncated"):
+            return {
+                "query": query, "matched": False,
+                "hint": "No remote, packet, flow, state key or script matched; try search {\"mode\":\"text\",\"query\":\"<regex>\"} or get_feature_clusters {}",
+            }
+        scripts = sorted(script_paths)[:20]
+        nxt = []
+        if remotes:
+            nxt.append(f"get_protocol {json.dumps({'kind': 'remote', 'query': remotes[0]['logicalPath']}, ensure_ascii=False)}")
+        if packets:
+            nxt.append(f"get_protocol {json.dumps({'kind': 'packet', 'query': str(packets[0]['name'])}, ensure_ascii=False)}")
+        if scripts:
+            nxt.append(f"get_script {json.dumps({'view': 'dossier', 'query': scripts[0]}, ensure_ascii=False)}")
+        if not nxt:
+            nxt.append(f"search {json.dumps({'mode': 'text', 'query': str(query)}, ensure_ascii=False)}")
+        result = {
+            "query": query, "matched": True, "remotes": remotes, "packets": packets, "verifiedLiveFlows": live_flows,
+            "flows": flows, "stateBus": state_bus, "antiCheat": anti, "runtimeSnapshots": runtime, "scripts": scripts,
+            "sourceSlices": slices, "pitfalls": pit, "coverage": coverage, "next": nxt[:3],
+        }
+
+        def lists():
+            return [
+                (result, "flows"), (result, "antiCheat"), (state_bus, "attributes"), (state_bus, "tags"), (result, "runtimeSnapshots"),
+                (result, "verifiedLiveFlows"), (result, "packets"), (result, "remotes"), (result, "scripts"),
+            ]
+
+        def mark():
+            coverage["truncated"] = True
+
+        while self._json_size(result) > budget:
+            mark()
+            cands = [(len(c[k]), i, c, k) for i, (c, k) in enumerate(lists()) if len(c[k]) > 1]
+            if cands:
+                _, _, c, k = max(cands, key=lambda t: (t[0], -t[1]))
+                c[k] = c[k][: max(1, (len(c[k]) + 1) // 2)]
+                continue
+            if self._cap_strings(result, 300):
+                continue
+            if result["sourceSlices"]:
+                result["sourceSlices"].pop()
+                continue
+            if self._cap_strings(result, 80):
+                continue
+            nonempty = [(c, k) for c, k in lists() + [(result, "pitfalls")] if c[k]]
+            if not nonempty:
+                break
+            c, k = nonempty[0] if len(nonempty) == 1 else min(nonempty, key=lambda ck: len(json.dumps(ck[0][ck[1]], ensure_ascii=False)))
+            c[k] = []
+        return result
+
+    def get_runtime_snapshot(self, query: str = "", kind: str = "all", limit: int = 20) -> dict:
+        """Read-only view of the live `gameContext` captured by the in-game exporter."""
+        ctx = (self._meta("mechanics", {}) or {}).get("gameContext")
+        if not isinstance(ctx, dict):
+            return {"available": False, "note": "No live gameContext in this export; re-export with the latest Potassium Decompiler.luau"}
+        kind = str(kind or "all").strip().lower()
+        kinds = ("modules", "config", "attributes", "connections", "scripts")
+        if kind != "all" and kind not in kinds:
+            raise QueryError(f"Unknown kind: {kind}; expected modules|config|attributes|connections|scripts|all")
+        q = str(query or "").strip().lower()
+        lim = max(1, min(int(limit), 80))
+        want = kinds if kind == "all" else (kind,)
+
+        def txt(x) -> str:
+            return json.dumps(x, ensure_ascii=False, sort_keys=True)
+
+        def lst(key) -> list:
+            v = ctx.get(key)
+            return v if isinstance(v, list) else []
+
+        def cap_val(v):
+            if isinstance(v, str):
+                return v if len(v) <= 120 else v[:120] + "…"
+            if isinstance(v, (dict, list)):
+                t = txt(v)
+                return v if len(t) <= 120 else t[:120] + "…"
+            return v
+
+        out: dict = {"available": True, "query": query, "kind": kind, "totals": {}}
+        if "modules" in want:
+            snaps = [r for r in lst("moduleSnapshots") if isinstance(r, dict)]
+            out["totals"]["modules"] = len(snaps)
+            rows = []
+            for r in snaps:
+                val = r.get("value") if isinstance(r.get("value"), dict) else {}
+                path = str(r.get("path", ""))
+                if q and q not in path.lower() and not any(q in str(k).lower() for k in val):
+                    continue
+                keys = sorted(val, key=str)
+                rows.append({"path": path, "keys": len(val), "value": {str(k): cap_val(val[k]) for k in keys[:40]}})
+            rows.sort(key=lambda r: r["path"])
+            out["modules"] = rows[:lim]
+        if "config" in want:
+            vals = lst("configValues")
+            out["totals"]["config"] = len(vals)
+            rows = [v for v in vals if not q or q in txt(v).lower()]
+            rows.sort(key=txt)
+            out["config"] = rows[:lim]
+        if "attributes" in want:
+            owners = (
+                ("character", "characterAttributes"), ("localPlayer", "playerAttributes"), ("players", "playersAttributes"),
+                ("replicatedStorage", "replicatedStorageAttributes"), ("workspace", "workspaceAttributes"),
+            )
+            total = 0
+            attrs: dict = {}
+            for owner, key in owners:
+                amap = ctx.get(key)
+                if not isinstance(amap, dict):
+                    continue
+                total += len(amap)
+                picked = {str(k): amap[k] for k in sorted(amap, key=str) if not q or q in str(k).lower()}
+                if picked:
+                    attrs[owner] = dict(list(picked.items())[:lim])
+            out["totals"]["attributes"] = total
+            out["attributes"] = attrs
+        if "connections" in want:
+            conns = lst("runtimeConnections")
+            binds = lst("runtimeRemoteBindings")
+            out["totals"]["connections"] = len(conns) + len(binds)
+            rows = []
+            for label, items in (("connection", conns), ("binding", binds)):
+                for it in items:
+                    if not q or q in txt(it).lower():
+                        rows.append({"kind": label, **it} if isinstance(it, dict) else {"kind": label, "value": it})
+            rows.sort(key=txt)
+            out["connections"] = rows[:lim]
+        if "scripts" in want:
+            mods, runs = lst("loadedModules"), lst("runningScripts")
+            out["totals"]["scripts"] = len(mods) + len(runs)
+            out["scripts"] = {
+                "loadedModules": sorted((m for m in mods if not q or q in txt(m).lower()), key=txt)[:lim],
+                "runningScripts": sorted((m for m in runs if not q or q in txt(m).lower()), key=txt)[:lim],
+            }
+
+        def containers():
+            res = []
+            for key in ("modules", "config", "connections"):
+                if isinstance(out.get(key), list):
+                    res.append((out, key))
+            if isinstance(out.get("scripts"), dict):
+                res.extend((out["scripts"], k) for k in ("loadedModules", "runningScripts"))
+            return res
+
+        while self._json_size(out) > 12000:
+            cands = [(len(c[k]), i, c, k) for i, (c, k) in enumerate(containers()) if len(c[k]) > 1]
+            if cands:
+                _, _, c, k = max(cands, key=lambda t: (t[0], -t[1]))
+                c[k] = c[k][: max(1, (len(c[k]) + 1) // 2)]
+                continue
+            if self._cap_strings(out, 120) or self._cap_strings(out, 40):
+                continue
+            break
+        return out
+
 
