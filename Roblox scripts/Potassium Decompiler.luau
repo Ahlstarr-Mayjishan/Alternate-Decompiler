@@ -26,7 +26,8 @@ local CONFIG = {
 	Headless = options.Headless == true,
 	OutputRoot = options.OutputRoot or ("potassium_export_" .. tostring(game.PlaceId)),
 	YieldEvery = options.YieldEvery or 8,
-	CooldownSeconds = options.CooldownSeconds or 0.02,
+	CooldownSeconds = type(options.CooldownSeconds) == "number" and math.max(options.CooldownSeconds, 0) or 0,
+	FrameBudgetMs = math.clamp(type(options.FrameBudgetMs) == "number" and options.FrameBudgetMs or 8, 2, 20),
 	VerifySeconds = options.VerifySeconds or 30,
 	Root = options.Root or game,
 	DecompileMode = normalizeDecompileMode(options.DecompileMode),
@@ -427,6 +428,8 @@ local function collect(outputDirectory)
 		bytecodeAttached = 0,
 		decompileMode = CONFIG.DecompileMode,
 		degradedToBytecode = false,
+		frameBudgetMs = CONFIG.FrameBudgetMs,
+		cooldownSeconds = CONFIG.CooldownSeconds,
 		excludedSystemScripts = excludedScripts,
 		excludedSystemRemotes = excludedRemotes,
 	}
@@ -498,6 +501,7 @@ local function collect(outputDirectory)
 		0
 	)
 	local sources, sourceByText, hashCache, records = {}, {}, {}, {}
+	local frameStart = os.clock()
 	for index, instance in ipairs(scripts) do
 		local node = hierarchyNode(instance)
 		local props = {}
@@ -596,7 +600,9 @@ local function collect(outputDirectory)
 							end
 						end
 					end
-					task.wait(CONFIG.CooldownSeconds)
+					if CONFIG.CooldownSeconds > 0 then
+						task.wait(CONFIG.CooldownSeconds)
+					end
 				end
 			else
 				sourceStatus = "unavailable"
@@ -711,7 +717,7 @@ local function collect(outputDirectory)
 			robloxPath = if source then nil else fullName(instance),
 			runContext = props.RunContext,
 		})
-		if index % CONFIG.YieldEvery == 0 or index == #scripts or (type(source) == "string" and #source > 32768) then
+		if index % CONFIG.YieldEvery == 0 or index == #scripts then
 			status(
 				("Scripts %d/%d · missing source %d · decompile failed %d · remotes %d"):format(
 					index,
@@ -722,7 +728,14 @@ local function collect(outputDirectory)
 				),
 				index / math.max(#scripts, 1)
 			)
+		end
+		if
+			(os.clock() - frameStart) * 1000 >= CONFIG.FrameBudgetMs
+			or index == #scripts
+			or (type(source) == "string" and #source > 32768)
+		then
 			task.wait()
+			frameStart = os.clock()
 		end
 		-- No failure counter can terminate this loop.
 	end
