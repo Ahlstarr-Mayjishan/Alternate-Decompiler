@@ -421,6 +421,12 @@ return {}
                 self.assertEqual(len(header), ref.HEADER_LINES + 1)
                 self.assertTrue(all(line.startswith(b"-- ") for line in header[:-1]))
 
+    def test_quickstart_tool_list_matches_mcp_server(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_query_pkg import mcp
+        render = importlib.import_module("potassium_ref_pkg.render")
+        self.assertEqual(tuple(t["name"] for t in mcp.MCP_TOOLS), render.MCP_VISIBLE_TOOLS)
+
     def test_all_generated_markdown_links_are_relative_to_their_page(self):
         from urllib.parse import unquote
         import re

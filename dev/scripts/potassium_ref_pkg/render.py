@@ -18,6 +18,31 @@ from .surface import render_interaction_surface_md
 from .ui_map import render_ui_map_markdown
 
 
+# Visible MCP tools, in MCP_TOOLS order (kept in sync by tests/reference_analysis.py).
+MCP_VISIBLE_TOOLS = (
+    "get_game_brain",
+    "get_mechanics",
+    "get_execution_flows",
+    "get_feature_clusters",
+    "inspect_data_table",
+    "get_state_bus",
+    "get_classes",
+    "get_decompile_health",
+    "render_subgraph",
+    "get_ui_map",
+    "get_update_diff",
+    "get_anti_cheat_map",
+    "get_interaction_surface",
+    "get_protocol",
+    "trace",
+    "search",
+    "get_script",
+    "get_feature_brief",
+    "get_runtime_snapshot",
+    "get_live_status",
+)
+
+
 def _format_inferred_tuple(sends):
     """Synthesize a concise C->S inferred argument tuple signature across callsites (marking optional trailing args with `?`)."""
     if not sends:
@@ -1037,7 +1062,7 @@ def render(directory, export, graph, hashes):
     write_file(directory, "mcp-snippet.json", json.dumps(mcp_cfg, ensure_ascii=False, indent=2) + "\n")
 
     quickstart = (
-        "# AI Agent Quickstart (21-Tool MCP, Fast SQLite CLI, Action Surface & Verified Graphs)\n\n"
+        f"# AI Agent Quickstart ({len(MCP_VISIBLE_TOOLS)}-Tool MCP, Fast SQLite CLI, Action Surface & Verified Graphs)\n\n"
         "This workspace includes an indexed static knowledge graph (`graph.json`), verified Mermaid diagrams (`GRAPHS.md`), "
         "and auto-provisioned MCP configs for all major AI agents.\n\n"
         "## 1. Auto-Configured MCP Files (Zero Setup)\n\n"
@@ -1053,10 +1078,9 @@ def render(directory, export, graph, hashes):
         "```json\n"
         + json.dumps(mcp_cfg, ensure_ascii=False, indent=2)
         + "\n```\n\n"
-        "Exposed MCP tools (21): `get_game_brain`, `get_interaction_surface`, `get_feature_clusters`, `render_subgraph`, `find_shortest_path`, "
-        "`analyze_impact`, `get_ui_map`, `get_update_diff`, `get_remote_protocol`, `find_remote_callers_deep`, "
-        "`trace_dependencies`, `get_mechanics`, `get_execution_flows`, `get_state_bus`, `get_classes`, "
-        "`get_script_dossier`, `get_decompile_health`, `find_symbol`, `inspect_data_table`, `search_scripts`, `read_script_lines`.\n\n"
+        f"Exposed MCP tools ({len(MCP_VISIBLE_TOOLS)}): "
+        + ", ".join(f"`{name}`" for name in MCP_VISIBLE_TOOLS)
+        + ". Start with prompt `onboard-game` or `get_feature_brief {{\"query\": \"<feature>\"}}` for any feature question; deprecated aliases stay callable.\n\n"
         "## 3. Token-Minimal CLI Queries, Graphs, Polishing & Bytecode CFG\n\n"
         "```powershell\n"
         f'"{exe_cmd}" --query "{ws_path}" graph <target> 2 mermaid\n'

@@ -16,7 +16,7 @@ Potassium Live.luau  --file batches-->  potassium_live.py  --> out/gen-000001, g
    python dev\scripts\potassium_live.py "<workspace>\AHL Live\mygame" --out D:\live-out --exe .\potassium-rojo-tui.exe --ws-port 47831
    ```
    Each time new data stops arriving for `--quiet` s (or every `--max-wait` s while it streams) it builds `gen-N`
-   with `--convert-native` (which already analyses it) and writes `live-diff.md` via `--diff gen-(N-1) gen-N`. Point MCP/queries at the workspace named in `live-status.json`.
+   with `--convert-native` (which already analyses it) and writes `live-diff.md` via `--diff gen-(N-1) gen-N`. Point `--mcp` at the live output folder itself (the one holding `live-status.json`): the server follows new `gen-N` generations without a restart, sends `notifications/resources/list_changed`, exposes `get_live_status` (generation + bounded live diff) and resource `live:///live-diff.md`. CLI `--query` still takes a concrete `gen-N` folder.
 
 Behaviour and limits:
 - Discovery: `getscripts` + `getloadedmodules` poll (default 2 s), `DescendantAdded` for scripts/remotes, `getscripthash` change detection (re-decompiles a script whose hash changed; receiver keeps the highest `rev` per `liveId`).

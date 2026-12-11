@@ -46,10 +46,10 @@ dev/
     │   ├── render.py             # GAME-BRAIN, GRAPHS, FLOWS, PROTOCOL, STATE-BUS, CLASSES, MECHANICS
     │   └── storage.py            # Atomic JSON/Markdown writers, watch mode, CLI orchestration
     ├── potassium_ref_query.py    # Thin entrypoint for --query and --mcp
-    └── potassium_ref_query_pkg/  # 18-tool AI query engine + compact stdio MCP server
+    └── potassium_ref_query_pkg/  # 20-tool AI query engine + compact stdio MCP server
         ├── graph_ops.py          # TypedGraph: render_subgraph, find_shortest_path, analyze_impact
         ├── index.py              # WorkspaceIndex (clusters, callers, table, statebus, classes, dossier, health)
-        ├── mcp.py                # Compact JSON-RPC 2.0 stdio MCP server (18 tools + 10 resources)
+        ├── mcp.py                # Compact JSON-RPC 2.0 stdio MCP server (20 tools + 4 prompts + every _ref/*.md as a resource, hot-reload)
         └── cli.py                # CLI dispatch (`--query <ws> <subcommand> [--compact]`)
 ```
 
