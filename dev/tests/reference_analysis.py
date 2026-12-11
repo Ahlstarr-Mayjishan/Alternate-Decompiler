@@ -1742,6 +1742,94 @@ return {}
         self.assertLessEqual(len(gb_md.encode("utf-8")), ref.PAGE_BYTES)
 
 
+    def test_readability_split_excludes_missing_source(self):
+        self.fixture.add("rd_a", "ReadA", "specials", 'local M = {}\nfunction M.Run() return 1 end\nreturn M\n')
+        self.fixture.add("rd_b", "ReadB", "specials", 'local M = {}\nfunction M.Go() return 2 end\nreturn M\n')
+        self.fixture.add("rd_srv", "ServerOnly", "root", "-- Source unavailable in export.\n", "Script", status="failed", error="unavailable")
+        self.fixture.write()
+        graph = self.fixture.graph()
+        health = graph["decompileHealth"]
+        per = health["perScript"]
+        missing = [k for k, v in per.items() if v["provenance"] == "missing-source"]
+        self.assertEqual(missing, ["rd_srv"])
+        total = health["uniqueScripts"]
+        sourced = [v["readabilityScore"] for k, v in per.items() if k != "rd_srv"]
+        self.assertEqual(health["missingSourceCount"], 1)
+        self.assertEqual(health["decompiledReadability"], round(sum(sourced) / len(sourced), 1))
+        self.assertEqual(health["sourceCoverage"], round(100 * (total - 1) / total, 1))
+        self.assertEqual(health["averageReadability"], round(sum(sourced) / total, 1))
+        self.assertGreater(health["decompiledReadability"], health["averageReadability"])
+        gb_md = (self.fixture.root / "_ref/GAME-BRAIN.md").read_text(encoding="utf-8")
+        self.assertIn("on decompiled sources", gb_md)
+        self.assertLessEqual(len(gb_md.encode("utf-8")), ref.PAGE_BYTES)
+
+    def _unresolved_member_owner(self, graph, script_id):
+        return [u for u in graph["unresolved"] if u["script"] == script_id and u["kind"] == "remote"]
+
+    def test_script_local_field_bindable_positive(self):
+        source = '''local Sched = {}
+Sched.__index = Sched
+function Sched.new()
+    local self = setmetatable({}, Sched)
+    self._Hold = Instance.new("BindableEvent")
+    return self
+end
+function Sched:Wait() self._Hold.Event:Wait() end
+function Sched:Release() self._Hold:Fire() end
+return Sched
+'''
+        graph, analysis = self.analyze(source, "LocalScript")
+        self.assertEqual(self._unresolved_member_owner(graph, "grapple"), [])
+        self.assertFalse(any(u["script"] == "grapple" and u["line"] in {8, 9} for u in graph["unresolved"]))
+
+    def test_script_local_field_bindable_negatives(self):
+        cases = {
+            "mixed": 'local a, b = {}, {}\na._E = Instance.new("BindableEvent")\nb._E = workspace.Thing\nlocal function f(x) x._E:Fire() end\nreturn f\n',
+            "nilled": 'local t = {}\nt._E = Instance.new("BindableEvent")\nt._E = nil\nlocal function f(x) x._E:Fire() end\nreturn f\n',
+            "kinds": 'local a, b = {}, {}\na._E = Instance.new("BindableEvent")\nb._E = Instance.new("BindableFunction")\nlocal function f(x) x._E:Fire() end\nreturn f\n',
+        }
+        for name, source in cases.items():
+            with self.subTest(case=name):
+                fixture = Fixture(self.base / f"neg-{name}")
+                fixture.add("grapple", "Grapple", "specials", source, "LocalScript")
+                fixture.write()
+                graph = fixture.graph()
+                self.assertTrue(self._unresolved_member_owner(graph, "grapple"))
+        # Remote-name collision: a RemoteEvent named Hit exists, so the unknown owner may be real.
+        fixture = Fixture(self.base / "neg-collide")
+        fixture.nodes.append(dict(id="hit", name="Hit", className="RemoteEvent", parentId="remotes"))
+        fixture.add("grapple", "Grapple", "specials",
+                    'local S = {}\nfunction S.new() local self = {} self.Hit = Instance.new("BindableEvent") return self end\n'
+                    'local function f(obj) obj.Hit:FireServer(1) end\nreturn f\n', "LocalScript")
+        fixture.write()
+        graph = fixture.graph()
+        text = json.dumps(graph["scripts"]["grapple"])
+        self.assertNotIn("script-local-field-bindable", text)
+        self.assertTrue(self._unresolved_member_owner(graph, "grapple"))
+        # Cross-script: inference is per script.
+        fixture = Fixture(self.base / "neg-cross")
+        fixture.add("a_scr", "A", "specials", 'local t = {}\nt._E = Instance.new("BindableEvent")\nreturn t\n', "LocalScript")
+        fixture.add("b_scr", "B", "specials", 'local function f(x) x._E:Fire() end\nreturn f\n', "LocalScript")
+        fixture.write()
+        graph = fixture.graph()
+        self.assertTrue(self._unresolved_member_owner(graph, "b_scr"))
+
+    def test_script_local_field_bindable_reentrant_resolve_does_not_recurse(self):
+        source = (
+            'local cfg = getConfig()\n'
+            'local obj = {}\n'
+            'obj.Ev = Instance.new(cfg.Kind)\n'
+            'obj.Ev:Fire(1)\n'
+            'local function f(p) p.Ev:Fire(2) end\n'
+            'return {}\n'
+        )
+        fixture = Fixture(self.base / "reentrant-field-bindable")
+        fixture.add("grapple", "Grapple", "specials", source, "LocalScript")
+        fixture.write()
+        graph = fixture.graph()
+        self.assertNotIn("script-local-field-bindable", json.dumps(graph["scripts"]["grapple"]))
+        self.assertTrue(any(u["line"] in {4, 5} for u in self._unresolved_member_owner(graph, "grapple")))
+
     def test_family6_packet_codec_bytenet_and_generic_buffer(self):
         self.fixture.add(
             "bn_defs", "Packets", "specials",

@@ -356,6 +356,8 @@ def aggregate_semantics(export, scripts_map, hubs, clone_to_canonical, is_librar
     total_anon = 0
     score_sum = 0
     scored_files = 0
+    src_score_sum = 0
+    src_files = 0
     low_readability = []
     missing_or_fallback = []
     per_script_health = {}
@@ -376,6 +378,9 @@ def aggregate_semantics(export, scripts_map, hubs, clone_to_canonical, is_librar
         total_anon += h["anonLocals"]
         score_sum += h["readabilityScore"]
         scored_files += 1
+        if h["provenance"] != "missing-source":
+            src_score_sum += h["readabilityScore"]
+            src_files += 1
 
         rank_idx, pr_score, in_deg = hub_rank.get(node.id, (9999, 0.0, 0))
         if h["provenance"] in {"missing-source", "pass4-bytecode-disasm"}:
@@ -541,6 +546,9 @@ def aggregate_semantics(export, scripts_map, hubs, clone_to_canonical, is_librar
         "uniqueScripts": scored_files,
         "provenanceCounts": dict(sorted(provenance_counts.items())),
         "averageReadability": round(score_sum / scored_files, 1) if scored_files else 0.0,
+        "decompiledReadability": round(src_score_sum / src_files, 1) if src_files else 0.0,
+        "sourceCoverage": round(100 * src_files / scored_files, 1) if scored_files else 0.0,
+        "missingSourceCount": scored_files - src_files,
         "totalAnonLocals": total_anon,
         "missingOrFallbackCount": len(missing_or_fallback),
         "missingOrFallback": missing_or_fallback[:60],

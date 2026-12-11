@@ -16,6 +16,7 @@ class Resolver:
         self.export, self.script, self.parser = export, script, parser
         self.cache = {}
         self._table_fields = None
+        self._field_bindable_kinds = None
         self._resolving_bindings = set()
         self._self_return_table = False  # Sentinel: False = uncomputed, None = none, Expr = table
         self._dead_fn_ranges = None
@@ -185,6 +186,56 @@ class Resolver:
             return out
         finally:
             self._resolving_bindings.discard(binding)
+
+    def _remote_like_names(self):
+        """Names of every Remote/Bindable node in the export (built once per export)."""
+        names = getattr(self.export, "_remote_like_names", None)
+        if names is None:
+            names = frozenset(
+                n.name for n in self.export.nodes.values()
+                if n.cls in {"RemoteEvent", "RemoteFunction", "UnreliableRemoteEvent", "BindableEvent", "BindableFunction"}
+            )
+            self.export._remote_like_names = names
+        return names
+
+    def _bindable_class_of(self, expr):
+        """Return "BindableEvent"/"BindableFunction" if expr is `Instance.new(<that literal>)`, else None."""
+        if expr.kind != "call":
+            return None
+        callee, args, method = expr.data
+        if method or not args or callee.kind != "member":
+            return None
+        owner_expr, cname = callee.data
+        if cname != "new" or owner_expr.kind != "global" or owner_expr.data != "Instance":
+            return None
+        cls_arg = self.resolve(args[0], 1)
+        if cls_arg.kind == "string" and cls_arg.value in {"BindableEvent", "BindableFunction"}:
+            return cls_arg.value
+        return None
+
+    def _script_local_bindable_field(self, name):
+        """Class of `<x>.name` if every assignment to any `.name` in this script is Instance.new(Bindable*), else None."""
+        if self._field_bindable_kinds is None:
+            # Sentinel: a re-entrant call from _bindable_class_of -> resolve sees an empty map instead of rebuilding forever.
+            self._field_bindable_kinds = {}
+            kinds = {}
+            poisoned = set()
+            for left, right in self.parser.assignments:
+                fname = left.data[1]
+                if not isinstance(fname, str):
+                    continue
+                cls = self._bindable_class_of(right)
+                if cls is None:
+                    poisoned.add(fname)
+                else:
+                    kinds.setdefault(fname, set()).add(cls)
+            self._field_bindable_kinds = {
+                f: next(iter(c)) for f, c in kinds.items() if f not in poisoned and len(c) == 1
+            }
+        cls = self._field_bindable_kinds.get(name)
+        if cls is None or name in self._remote_like_names():
+            return None
+        return cls
 
     def _get_table_field_expr(self, table_expr, name):
         """Return the unique static RHS Expr for `table_expr[name]` if never overwritten, else None."""
@@ -420,6 +471,9 @@ class Resolver:
                     autoload = getattr(self.export, "module_autoload_children", {}).get(self.script.id)
                     if autoload and name in autoload:
                         return Resolved("module", autoload[name])
+                local_cls = self._script_local_bindable_field(name)
+                if local_cls is not None:
+                    return Resolved("local_bindable", local_cls, reason="script-local-field-bindable")
                 return Resolved("unknown", reason="Member owner is not a known Instance/table")
             if owner.kind == "module":
                 oop_w = getattr(self.export, "module_oop_remote_wrappers", {}).get(owner.value)
@@ -445,6 +499,10 @@ class Resolver:
                 return self.child(owner, name)
             if owner.kind == "builtin" and owner.value == "table" and name == "freeze":
                 return Resolved("builtin", "table.freeze")
+            if owner.kind == "unknown":
+                local_cls = self._script_local_bindable_field(name)
+                if local_cls is not None:
+                    return Resolved("local_bindable", local_cls, reason="script-local-field-bindable")
             return Resolved("unknown", reason=owner.reason or "Member owner is not a known Instance/table")
         if kind == "call":
             callee, args, method = data
