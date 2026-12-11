@@ -405,6 +405,108 @@ MCP_TOOLS = [t for t in _ALL_TOOLS if t["name"] not in _CONSOLIDATED] + _COMPOSI
 for _tool in MCP_TOOLS:
     _tool["annotations"] = {"readOnlyHint": True, "openWorldHint": False}
 
+# Integer bounds mirror the clamps the index methods apply (default clamp 80/4/10/60; overrides below).
+_LIMIT_MAX_OVERRIDES = {
+    "get_mechanics": 100, "get_execution_flows": 100, "get_feature_clusters": 100, "get_remote_protocol": 100,
+    "find_symbol": 100, "search_scripts": 100, "search": 100, "get_protocol": 100, "get_anti_cheat_map": 120,
+}
+_DEPTH_MAX_OVERRIDES = {"trace": 5, "analyze_impact": 5}
+_BOUND_DEFAULTS = {"limit": 80, "depth": 4, "max_hops": 10, "max_nodes": 60}
+for _tool in _ALL_TOOLS + _COMPOSITE_TOOLS + _BRAIN_TOOLS:
+    for _pname, _pschema in _tool["inputSchema"].get("properties", {}).items():
+        if _pname in _BOUND_DEFAULTS and _pschema.get("type") == "integer":
+            _pschema["minimum"] = 1
+            if _pname == "limit":
+                _pschema["maximum"] = _LIMIT_MAX_OVERRIDES.get(_tool["name"], _BOUND_DEFAULTS["limit"])
+            elif _pname == "depth":
+                _pschema["maximum"] = _DEPTH_MAX_OVERRIDES.get(_tool["name"], _BOUND_DEFAULTS["depth"])
+            else:
+                _pschema["maximum"] = _BOUND_DEFAULTS[_pname]
+
+MAX_RESPONSE_BYTES = 24000
+_BUDGET_HINT = "Response was trimmed; pass a narrower query or smaller limit (or a more specific mode/view) to see more."
+
+
+def _json_bytes(value) -> int:
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _longest_list(root):
+    """(parent, key, length) of the longest list with >1 items; ties go to the first in sorted-key walk order."""
+    best = None
+    stack = [(None, None, root)]
+    while stack:
+        parent, key, node = stack.pop()
+        if isinstance(node, list):
+            if len(node) > 1 and (best is None or len(node) > best[2]):
+                best = (parent, key, len(node))
+            children = [(node, i, v) for i, v in enumerate(node) if isinstance(v, (list, dict))]
+        elif isinstance(node, dict):
+            children = [(node, k, node[k]) for k in sorted(node, key=str) if isinstance(node[k], (list, dict))]
+        else:
+            continue
+        stack.extend(reversed(children))  # pop in original (sorted) order
+    return best
+
+
+def _truncate_strings(node, cap: int):
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        items = enumerate(cur) if isinstance(cur, list) else (list(cur.items()) if isinstance(cur, dict) else ())
+        for k, v in list(items):
+            if isinstance(v, str):
+                if len(v) > cap:
+                    cur[k] = v[:cap] + "\u2026"
+            elif isinstance(v, (list, dict)):
+                stack.append(v)
+
+
+def _fit_budget(data, max_bytes: int = MAX_RESPONSE_BYTES):
+    """Return `data` unchanged when it fits; otherwise a trimmed deep copy carrying a `_budget` note."""
+    original = _json_bytes(data)
+    if original <= max_bytes:
+        return data
+    import copy
+    note = {"truncated": True, "originalBytes": original, "maxBytes": max_bytes, "hint": _BUDGET_HINT}
+    target = max_bytes - _json_bytes({"result": None, "_budget": note}) - 8
+    holder = {"r": copy.deepcopy(data)}
+    size = original
+    while size > target:  # phase 1: halve the longest list
+        hit = _longest_list(holder["r"])
+        if hit is None:
+            break
+        parent, key, n = hit
+        container = holder if parent is None else parent
+        k = "r" if parent is None else key
+        container[k] = container[k][: (n + 1) // 2]
+        size = _json_bytes(holder["r"])
+    for cap in (400, 120):  # phase 2: shorten long strings
+        if size <= target:
+            break
+        _truncate_strings(holder, cap)
+        size = _json_bytes(holder["r"])
+    while size > target:  # phase 3: drop the largest remaining container
+        root = holder["r"]
+        if isinstance(root, dict):
+            cands = [(k, v) for k, v in root.items() if isinstance(v, (list, dict))]
+        elif isinstance(root, list):
+            cands = [(i, v) for i, v in enumerate(root) if isinstance(v, (list, dict))]
+        else:
+            cands = []
+        if not cands:
+            holder["r"] = "<omitted: %d bytes>" % size
+            break
+        sized = [(_json_bytes(v), str(k), k) for k, v in cands]
+        nbytes, _, key = max(sized, key=lambda t: (t[0], t[1]))
+        root[key] = "<omitted: %d bytes>" % nbytes
+        size = _json_bytes(root)
+    out = holder["r"]
+    if isinstance(out, dict):
+        out["_budget"] = note
+        return out
+    return {"result": out, "_budget": note}
+
 
 def _dispatch_tool(index: GameRefIndex, name: str, args: dict) -> dict:
     if name == "get_protocol":
@@ -857,6 +959,7 @@ def serve_mcp(workspace: str | Path) -> int:
                 tname = params.get("name", "")
                 targs = params.get("arguments") or {}
                 data = _live_status(holder) if tname == "get_live_status" else _dispatch_tool(index, tname, targs)
+                data = _fit_budget(data, MAX_RESPONSE_BYTES)
                 # Use compact JSON encoding to minimize LLM token consumption per MCP tool call.
                 result = {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, separators=(",", ":"))}], "isError": False}
             elif method == "resources/list":

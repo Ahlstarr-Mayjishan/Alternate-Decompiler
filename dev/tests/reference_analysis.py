@@ -2257,6 +2257,66 @@ return Sched
             if idx._db:
                 idx._db.close()
 
+    def _tool_text(self, workspace, name, args):
+        reqs = [{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": name, "arguments": args}}]
+        out = {r["id"]: r for r in self._mcp_session(workspace, reqs)}
+        return out[2]["result"]["content"][0]["text"]
+
+    def test_mcp_response_budget_trims_large_results(self):
+        for i in range(120):
+            cmd = f"Command{i:03d}_" + "x" * 300
+            self.fixture.add(f"fire{i}", f"Fire{i}", "specials",
+                             f'local R = game:GetService("ReplicatedStorage").Remotes.Remote{i:03d}\nR:FireServer("{cmd}", {i})\nreturn {{}}\n', "LocalScript")
+        self.fixture.write().graph()
+        big = self._tool_text(self.fixture.root, "get_protocol", {"kind": "remote", "limit": 100})
+        self.assertLessEqual(len(big.encode("utf-8")), 24600)
+        meta = json.loads(big)["_budget"]
+        self.assertTrue(meta["truncated"])
+        self.assertGreater(meta["originalBytes"], 24000)
+        self.assertEqual(big, self._tool_text(self.fixture.root, "get_protocol", {"kind": "remote", "limit": 100}))
+        small = json.loads(self._tool_text(self.fixture.root, "get_protocol", {"kind": "remote", "limit": 1}))
+        self.assertNotIn("_budget", small)
+
+    def test_game_brain_summarizes_game_context(self):
+        live = json.loads((ROOT / "tests/fixtures/live_game_context.json").read_text(encoding="utf-8"))
+        self.fixture.add("brain_probe", "BrainProbe", "specials", "return {}\n", "ModuleScript")
+        self.fixture.write()
+        mpath = self.fixture.root / "studio-import-manifest.json"
+        mdata = json.loads(mpath.read_text(encoding="utf-8"))
+        mdata["gameContext"] = live
+        mpath.write_text(json.dumps(mdata), encoding="utf-8")
+        self.fixture.graph()
+        if str(ROOT / "scripts") not in sys.path:
+            sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_query_pkg.index import GameRefIndex
+        idx = GameRefIndex(self.fixture.root, fast=True)
+        try:
+            brain = idx.get_game_brain()
+        finally:
+            if idx._db:
+                idx._db.close()
+        self.assertNotIn("gameContext", brain)
+        self.assertEqual(brain["gameContextSummary"]["moduleSnapshots"], len(live["moduleSnapshots"]))
+        self.assertIn("get_runtime_snapshot", brain["gameContextSummary"]["hint"])
+        self.assertLess(len(json.dumps(brain, ensure_ascii=False, separators=(",", ":")).encode("utf-8")), 24000)
+
+    def test_fit_budget_unit(self):
+        import copy
+        if str(ROOT / "scripts") not in sys.path:
+            sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_query_pkg import mcp as mcp_mod
+        data = {"a": [{"name": f"item{i}", "text": "y" * 200, "tags": [str(j) for j in range(10)]} for i in range(300)],
+                "b": ["z" * 1000, "w" * 1000], "c": {"k": list(range(5000))}, "d": 7}
+        before = copy.deepcopy(data)
+        out1 = mcp_mod._fit_budget(data, 24000)
+        out2 = mcp_mod._fit_budget(data, 24000)
+        self.assertEqual(data, before)
+        self.assertEqual(out1, out2)
+        self.assertLessEqual(mcp_mod._json_bytes(out1), 24000)
+        self.assertTrue(out1["_budget"]["truncated"])
+        self.assertIs(mcp_mod._fit_budget({"x": [1, 2]}, 24000)["x"] and mcp_mod._fit_budget(before["c"], 10**9), before["c"])
+        self.assertIn("_budget", mcp_mod._fit_budget(list(range(20000)), 24000))
+
     def test_live_exporter_wire_format_gamecontext(self):
         # tests/fixtures/live_game_context.json is a trimmed slice of gameContext written by the real Luau exporter
         # on a live Roblox client; every key it carries must be consumed by the Python analyzer without error.

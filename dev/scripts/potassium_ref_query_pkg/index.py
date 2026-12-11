@@ -236,6 +236,22 @@ class GameRefIndex:
         matches = exact + suffix + contains
         return matches[:limit]
 
+    def _game_context_summary(self) -> dict | None:
+        ctx = self.mechanics.get("gameContext")
+        if not isinstance(ctx, dict):
+            return None
+        counts: dict = {}
+        for key in sorted(ctx, key=str):
+            val = ctx[key]
+            if isinstance(val, (list, dict)):
+                counts[key] = len(val)
+            elif isinstance(val, bool) or (isinstance(val, (int, float)) and not isinstance(val, bool)):
+                counts[key] = val
+            elif isinstance(val, str) and len(val) <= 80:
+                counts[key] = val
+        counts["hint"] = "Use get_runtime_snapshot {kind, query} for live module snapshots, config values, attributes and connections."
+        return counts
+
     def get_game_brain(self) -> dict:
         clone_set = set((self.graph.get("dedup") or {}).get("canonicalMap") or {})
         lib_segs = {"packages", "_index", "devpackages", "wallypackages", "node_modules"}
@@ -288,7 +304,7 @@ class GameRefIndex:
             "mechanicsSummary": mech_counts,
             "networkArchitecture": self._meta("networkArchitecture", None),
             "verifiedLiveFlows": self._meta("verifiedLiveFlows", None),
-            "gameContext": self.mechanics.get("gameContext"),
+            "gameContextSummary": self._game_context_summary(),
         }
 
     def _node_lookup(self, sid: str) -> dict:
@@ -316,6 +332,7 @@ class GameRefIndex:
         return self.edges_by_remote.get(rid, [])
 
     def get_remote_protocol(self, query: str = "", limit: int = 10) -> dict:
+        limit = max(1, min(int(limit), 100))
         q = query.strip().lower()
         proto_list = self._meta("protocol", []) or []
         matches = []
@@ -461,6 +478,7 @@ class GameRefIndex:
         }
 
     def find_symbol(self, query: str, limit: int = 30) -> dict:
+        limit = max(1, min(int(limit), 100))
         q = query.strip().lower()
         if not q:
             return {"query": query, "exports": [], "calls": []}
@@ -497,6 +515,7 @@ class GameRefIndex:
         return {"query": query, "exports": exports, "calls": calls}
 
     def get_mechanics(self, category: str = "all", query: str = "", limit: int = 30) -> dict:
+        limit = max(1, min(int(limit), 100))
         cat = category.strip().lower() or "all"
         q = query.strip().lower()
         mech = self.mechanics
@@ -556,6 +575,7 @@ class GameRefIndex:
         return {"category": cat, "query": query, "results": out}
 
     def get_execution_flows(self, query: str = "", limit: int = 25) -> dict:
+        limit = max(1, min(int(limit), 100))
         q = query.strip().lower()
         hits = []
         for fl in self.flows:
@@ -646,6 +666,7 @@ class GameRefIndex:
 
     def get_feature_clusters(self, limit: int = 16) -> dict:
         """Group non-library, non-clone scripts into functional feature/domain clusters for rapid AI onboarding."""
+        limit = max(1, min(int(limit), 100))
         clone_set = set((self.graph.get("dedup") or {}).get("canonicalMap") or {})
         lib_segs = {"packages", "_index", "devpackages", "wallypackages", "node_modules", "roblox_packages"}
         clusters = collections.defaultdict(lambda: {"scripts": [], "modules": [], "entries": [], "remotes": set(), "hubScore": 0})
