@@ -11,6 +11,8 @@ FAMILY_PROXY = "Metatable Proxy Registry"
 FAMILY_DIRECT = "Direct Instance Remotes"
 FAMILY_BINDABLE = "Local Bindable"
 FAMILY_UNATTRIBUTED = "unattributed"
+SHARED_GLOBALS = frozenset({"shared", "_G"})
+SHARED_EVIDENCE = "static-shared-global"
 
 
 @dataclasses.dataclass(slots=True)
@@ -19,6 +21,7 @@ class Resolved:
     value: object = None
     reason: str = ""
     family: str = ""
+    candidates: tuple = ()
 
 
 class Resolver:
@@ -425,6 +428,11 @@ class Resolver:
             return Resolved("function", expr)
         if kind == "member":
             owner_expr, name = data
+            if (isinstance(name, str) and owner_expr.kind == "global" and owner_expr.data in SHARED_GLOBALS
+                    and owner_expr.data not in self.parser.global_writes):
+                entry = getattr(self.export, "shared_globals", {}).get((owner_expr.data, name))
+                if entry is not None:
+                    return Resolved(entry["kind"], entry["value"], reason=entry["reason"], candidates=entry["candidates"])
             owner = follow(owner_expr)
             if name is None:
                 fam = ""
@@ -518,7 +526,7 @@ class Resolver:
                 local_cls = self._script_local_bindable_field(name)
                 if local_cls is not None:
                     return Resolved("local_bindable", local_cls, reason="script-local-field-bindable")
-            return Resolved("unknown", reason=owner.reason or "Member owner is not a known Instance/table", family=owner.family)
+            return Resolved("unknown", reason=owner.reason or "Member owner is not a known Instance/table", family=owner.family, candidates=owner.candidates)
         if kind == "call":
             callee, args, method = data
             target = follow(callee)

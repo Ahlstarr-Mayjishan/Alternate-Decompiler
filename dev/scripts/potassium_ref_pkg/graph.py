@@ -4,7 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
-from .analyzer import _clean_inline, _extract_module_dispatcher_behaviors, _extract_module_proxy_behaviors, _extract_module_static_exports, analyze_script
+from .analyzer import _clean_inline, build_shared_global_map, _extract_module_dispatcher_behaviors, _extract_module_proxy_behaviors, _extract_module_static_exports, analyze_script
 from .packets import extract_packets
 from .anticheat import build_anti_cheat_map
 from .arch_detect import build_unique_remote_name_map, detect_network_architecture, extract_module_oop_remote_wrappers, extract_service_rpc_map
@@ -383,6 +383,8 @@ def build_graph(export, watch, previous, spy_events=None):
             oop_w = extract_module_oop_remote_wrappers(export, node, parse_cache)
             if oop_w is not None:
                 export.module_oop_remote_wrappers[node.id] = oop_w
+
+    build_shared_global_map(export, parse_cache)
 
     for node in export.scripts:
         analysis, proto_events, mech = analyze_script(export, node, parse_cache)
@@ -830,7 +832,7 @@ def build_graph(export, watch, previous, spy_events=None):
         stats[name] = {"resolved": resolved, "total": total, "percent": round(100 * resolved / total, 2) if total else None}
     # Transparent breakdown of exact vs proxy vs inferred-child vs observed-upvalue, and network vs bindable.
     net_apis = ("FireServer", "InvokeServer", "FireClient", "FireAllClients", "InvokeClient", "OnClientEvent", "OnServerEvent", "OnClientInvoke", "OnServerInvoke")
-    rem_exact = sum(1 for e in edges if e["kind"] == "remote" and e.get("evidence") in {"static-source", "static-proxy-registry", "static-dispatcher-wrapper", "static-knit-rpc", "static-oop-wrapper"})
+    rem_exact = sum(1 for e in edges if e["kind"] == "remote" and e.get("evidence") in {"static-source", "static-shared-global", "static-proxy-registry", "static-dispatcher-wrapper", "static-knit-rpc", "static-oop-wrapper"})
     rem_proxy = sum(1 for e in edges if e["kind"] == "remote" and e.get("evidence") == "static-proxy-registry")
     rem_dispatcher = sum(1 for e in edges if e["kind"] == "remote" and e.get("evidence") == "static-dispatcher-wrapper")
     rem_knit = sum(1 for e in edges if e["kind"] == "remote" and e.get("evidence") == "static-knit-rpc")
@@ -845,6 +847,7 @@ def build_graph(export, watch, previous, spy_events=None):
         "static-dispatcher-wrapper": "Centralized Function Dispatcher", "static-dispatcher-inferred": "Centralized Function Dispatcher",
         "static-proxy-registry": "Metatable Proxy Registry", "static-proxy-inferred": "Metatable Proxy Registry",
         "static-source": "Direct Instance Remotes", "static-inferred-child": "Direct Instance Remotes",
+        "static-shared-global": "Direct Instance Remotes",
     }
     fam_names = ("Centralized Function Dispatcher", "Direct Instance Remotes", "Knit / Service-Proxy RPC", "Local Bindable",
                  "Metatable Proxy Registry", "OOP Remote Wrapper", "unattributed")
@@ -854,7 +857,7 @@ def build_graph(export, watch, previous, spy_events=None):
         if e["kind"] != "remote":
             continue
         ev = e.get("evidence")
-        if ev in {"static-source", "static-inferred-child"} and not e.get("api", "").startswith(net_apis):
+        if ev in {"static-source", "static-inferred-child", "static-shared-global"} and not e.get("api", "").startswith(net_apis):
             fam_res["Local Bindable"] += 1
         elif ev in fam_by_evidence:
             fam_res[fam_by_evidence[ev]] += 1

@@ -228,7 +228,7 @@ def render(directory, export, graph, hashes):
     preview = [f"- {md(shorten(export.nodes[item['id']].logical, 160))} — gửi {len(item['senders'])}, nghe/callback {len(item['listeners'])}; {md(item['server'])}." for item in graph["remotes"][:20]]
     write_file(directory, "REMOTES.md", bounded_preview(remote_doc, preview))
 
-    unresolved_entries = [f"## {md(export.nodes[item['script']].logical)}:{item['line']}\n\n{item['kind']}: {md(item['reason'])}\n\n<pre>{html.escape(item['code'])}</pre>" for item in graph["unresolved"]]
+    unresolved_entries = [f"## {md(export.nodes[item['script']].logical)}:{item['line']}\n\n{item['kind']}: {md(item['reason'])}\n\n{('Candidates: ' + ', '.join(md(c) for c in item['candidates']) + chr(10) + chr(10)) if item.get('candidates') else ''}<pre>{html.escape(item['code'])}</pre>" for item in graph["unresolved"]]
     unresolved_pages = pages(directory, "unresolved/list", "Tham chiếu chưa nối được", unresolved_entries)
     write_file(directory, "UNRESOLVED.md", f"# Unresolved\n\n{len(graph['unresolved'])} items. [All entries with source lines and reasons]({quote(unresolved_pages[0])}).\n\nTargets are never guessed and code is never executed.\n")
 

@@ -267,7 +267,7 @@ def detect_network_architecture(export, edges: list[dict], unresolved: list[dict
     if is_buffer_multiplexer:
         detected.append("Single-Channel Buffer / Packet Multiplexer")
 
-    if evidence_counts["static-source"] > 0 or not detected:
+    if evidence_counts["static-source"] + evidence_counts["static-shared-global"] > 0 or not detected:
         detected.append("Direct Instance Remotes")
 
     # Choose primary family by highest edge share (with buffer multiplexer highlighted if present)
@@ -276,7 +276,7 @@ def detect_network_architecture(export, edges: list[dict], unresolved: list[dict
         ("OOP Remote Wrapper", evidence_counts["static-oop-wrapper"]),
         ("Centralized Function Dispatcher", evidence_counts["static-dispatcher-wrapper"] + evidence_counts["static-dispatcher-inferred"]),
         ("Metatable Proxy Registry", evidence_counts["static-proxy-registry"] + evidence_counts["static-proxy-inferred"]),
-        ("Direct Instance Remotes", evidence_counts["static-source"] + evidence_counts["static-inferred-child"]),
+        ("Direct Instance Remotes", evidence_counts["static-source"] + evidence_counts["static-shared-global"] + evidence_counts["static-inferred-child"]),
     ]
     family_scores.sort(key=lambda kv: -kv[1])
     if is_buffer_multiplexer and family_scores[0][1] < 20:

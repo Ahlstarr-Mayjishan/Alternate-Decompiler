@@ -3,7 +3,7 @@ import json
 import re
 from .luau_parser import Expr, Parser, SyntaxIssue
 from .model import CALLBACK_APIS, EVENT_APIS, REMOTES, SEND_APIS, is_roblox_core_segments, shorten
-from .resolver import FAMILY_BINDABLE, FAMILY_DIRECT, FAMILY_DISPATCHER, FAMILY_UNATTRIBUTED, Resolved, Resolver, _ensure_inferred_remote
+from .resolver import FAMILY_BINDABLE, FAMILY_DIRECT, FAMILY_DISPATCHER, FAMILY_UNATTRIBUTED, SHARED_EVIDENCE, SHARED_GLOBALS, Resolved, Resolver, _ensure_inferred_remote
 
 _TAG_APIS = {"GetTagged", "HasTag", "AddTag", "RemoveTag", "GetInstanceAddedSignal", "GetInstanceRemovedSignal"}
 _ATTR_APIS = {"GetAttribute", "SetAttribute", "GetAttributeChangedSignal"}
@@ -311,6 +311,96 @@ def _extract_func_params(expr, resolver):
     return None
 
 
+def _cached_parse(node, parse_cache):
+    """Parse a script once per content hash; returns (parser, error)."""
+    if parse_cache is not None and node.sha in parse_cache:
+        return parse_cache[node.sha]
+    parser = None
+    cached_error = None
+    try:
+        parser = Parser(node.text)
+        parser.block()
+        # Drop heavy token & scope buffers once AST collections are built.
+        parser.tokens = []
+        parser.scopes = []
+    except (SyntaxIssue, RecursionError) as error:
+        cached_error = error
+    if parse_cache is not None:
+        parse_cache[node.sha] = (parser, cached_error)
+    return parser, cached_error
+
+
+def _reads_shared_global(expr):
+    """True if the member chain is rooted at `shared.K` / `_G.K` (the global tables, not a shadowing local)."""
+    while expr.kind == "member":
+        owner, name = expr.data
+        if owner.kind == "global" and owner.data in SHARED_GLOBALS and isinstance(name, str):
+            return True
+        expr = owner
+    return False
+
+
+def build_shared_global_map(export, parse_cache):
+    """Whole-game map of constant-key `shared.K = v` / `_G.K = v` writes -> a single proven target or an ambiguity.
+
+    The map is published empty first (re-entrancy sentinel): resolving an assignment's RHS may read other
+    shared globals and sees "no assignment" instead of recursing. Output is deterministic and O(total assignments).
+    """
+    export.shared_globals = {}
+    raw = {}  # (table, key) -> {"targets": {path: (kind, value)}, "unknown": int}
+    for node in export.scripts:
+        if node.missing or ("shared" not in node.text and "_G" not in node.text):
+            continue
+        parser, err = _cached_parse(node, parse_cache)
+        if err is not None or parser is None or parser.uses_setfenv:
+            continue
+        resolver = None
+        for left, right in parser.assignments:
+            owner, key = left.data
+            if (owner.kind != "global" or owner.data not in SHARED_GLOBALS or not isinstance(key, str)
+                    or owner.data in parser.global_writes):
+                continue
+            if right.kind in {"string", "literal"}:
+                continue
+            if resolver is None:
+                resolver = Resolver(export, node, parser)
+            res = resolver.resolve(right)
+            slot = raw.setdefault((owner.data, key), {"targets": {}, "unknown": 0})
+            if res.kind in {"string", "literal"}:
+                if not slot["targets"] and not slot["unknown"]:
+                    raw.pop((owner.data, key))
+                continue
+            if res.kind == "node" and res.value in export.nodes:
+                slot["targets"][export.nodes[res.value].logical] = ("node", res.value)
+            elif res.kind == "missing_child":
+                parent_id, parts = res.value
+                base = tuple(export.nodes[parent_id].segments) if parent_id in export.nodes else ()
+                slot["targets"]["/".join(base + tuple(parts))] = ("missing_child", res.value)
+            elif res.kind == "local_bindable":
+                slot["targets"][f"{node.logical}:{right.token.line} (Instance.new)"] = ("local_bindable", res.value)
+            else:
+                slot["unknown"] += 1
+    out = {}
+    for (table, key), slot in sorted(raw.items()):
+        targets, unknown = slot["targets"], slot["unknown"]
+        if not targets and not unknown:
+            continue
+        paths = sorted(targets)
+        if len(paths) == 1 and not unknown:
+            kind, value = targets[paths[0]]
+            out[(table, key)] = {"kind": kind, "value": value, "reason": SHARED_EVIDENCE, "candidates": ()}
+            continue
+        if paths:
+            reason = f"Shared global {key!r} has {len(paths)} candidate targets"
+            if unknown:
+                reason += " and an assignment that is not statically known"
+        else:
+            reason = f"Shared global {key!r} is assigned a value that is not statically known"
+        out[(table, key)] = {"kind": "unknown", "value": None, "reason": reason, "candidates": tuple(paths[:8])}
+    export.shared_globals = out
+    return out
+
+
 def analyze_script(export, node, parse_cache=None):
     result = {"requires": [], "requiredBy": [], "remotes": [], "exports": [],
               "parseStatus": "missing-source" if node.missing else "ok", "exportsStatus": "not-module",
@@ -322,11 +412,13 @@ def analyze_script(export, node, parse_cache=None):
     proto_events = []
     lines = node.text.split("\n")
 
-    def issue(kind, line, reason, family=None):
+    def issue(kind, line, reason, family=None, candidates=()):
         rec = {"script": node.id, "kind": kind, "line": line,
                "code": lines[line - 1] if 0 < line <= len(lines) else "", "reason": reason}
         if kind == "remote":
             rec["family"] = family or FAMILY_UNATTRIBUTED
+            if candidates:
+                rec["candidates"] = list(candidates)
         result["unresolved"].append(rec)
 
     def remote_family(api, hint=""):
@@ -342,21 +434,7 @@ def analyze_script(export, node, parse_cache=None):
             result["exportsStatus"] = "unknown"
         return result, proto_events, mech
 
-    parser = None
-    cached_error = None
-    if parse_cache is not None and node.sha in parse_cache:
-        parser, cached_error = parse_cache[node.sha]
-    else:
-        try:
-            parser = Parser(node.text)
-            parser.block()
-            # Drop heavy token & scope buffers once AST collections are built.
-            parser.tokens = []
-            parser.scopes = []
-        except (SyntaxIssue, RecursionError) as error:
-            cached_error = error
-        if parse_cache is not None:
-            parse_cache[node.sha] = (parser, cached_error)
+    parser, cached_error = _cached_parse(node, parse_cache)
 
     if cached_error is not None:
         result["parseStatus"] = "unsupported-syntax"
@@ -414,7 +492,8 @@ def analyze_script(export, node, parse_cache=None):
             result["deadInlinedHelperSites"] += 1
             return
         result["remoteSites"] += 1
-        ev_kind = "static-proxy-registry" if is_proxy else "static-source"
+        via_shared = owner.reason == SHARED_EVIDENCE or _reads_shared_global(owner_expr)
+        ev_kind = "static-proxy-registry" if is_proxy else (SHARED_EVIDENCE if via_shared else "static-source")
         if owner.kind == "node" and (export.nodes[owner.value].cls in accepted or (is_proxy and export.nodes[owner.value].cls in REMOTES)):
             result["remotes"].append(edge("remote", owner.value, line, api=api, mode=mode, direction=direction, evidence=ev_kind))
             if proto_extra is not None:
@@ -423,14 +502,14 @@ def analyze_script(export, node, parse_cache=None):
         elif owner.kind == "missing_child":
             parent_id, parts = owner.value
             ident = _ensure_inferred_remote(export, parent_id, parts, accepted)
-            inf_ev = "static-proxy-inferred" if is_proxy else "static-inferred-child"
+            inf_ev = "static-proxy-inferred" if is_proxy else (SHARED_EVIDENCE if via_shared else "static-inferred-child")
             result["remotes"].append(edge("remote", ident, line, api=api, mode=mode, direction=direction, evidence=inf_ev))
             if proto_extra is not None:
                 proto_events.append({"remote": ident, "script": node.id, "line": line,
                                      "api": api, "mode": mode, "direction": direction, **proto_extra})
         else:
             reason = owner.reason if owner.kind != "node" else f"Target class is {export.nodes[owner.value].cls}, incompatible with {api}"
-            issue("remote", line, f"{api}: {reason or 'remote target is unknown'}", remote_family(api, owner.family))
+            issue("remote", line, f"{api}: {reason or 'remote target is unknown'}", remote_family(api, owner.family), owner.candidates)
 
     consumed_events = set()
     called_members = {call.data[0] for call in parser.calls if call.data[0].kind == "member"}
@@ -659,7 +738,8 @@ def analyze_script(export, node, parse_cache=None):
                 ident, event_api = event.value
                 _, direction = EVENT_APIS[event_api]
                 result["remoteSites"] += 1
-                result["remotes"].append(edge("remote", ident, call.token.line, api=f"{event_api}:{api}", mode="listen", direction=direction))
+                result["remotes"].append(edge("remote", ident, call.token.line, api=f"{event_api}:{api}", mode="listen", direction=direction,
+                                                evidence=SHARED_EVIDENCE if _reads_shared_global(owner) else "static-source"))
                 proto_events.append({"remote": ident, "script": node.id, "line": call.token.line,
                                      "api": f"{event_api}:{api}", "mode": "listen", "direction": direction,
                                      "params": fn_params})
@@ -670,7 +750,8 @@ def analyze_script(export, node, parse_cache=None):
                 accepted, direction = EVENT_APIS[event_api]
                 ident = _ensure_inferred_remote(export, parent_id, parts, accepted)
                 result["remoteSites"] += 1
-                result["remotes"].append(edge("remote", ident, call.token.line, api=f"{event_api}:{api}", mode="listen", direction=direction, evidence="static-inferred-child"))
+                result["remotes"].append(edge("remote", ident, call.token.line, api=f"{event_api}:{api}", mode="listen", direction=direction,
+                                                evidence=SHARED_EVIDENCE if _reads_shared_global(owner) else "static-inferred-child"))
                 proto_events.append({"remote": ident, "script": node.id, "line": call.token.line,
                                      "api": f"{event_api}:{api}", "mode": "listen", "direction": direction,
                                      "params": fn_params})

@@ -1776,6 +1776,103 @@ return {}
         self.assertIn("Resolution by family", gb)
         self.assertLessEqual(len(gb.encode("utf-8")), 10000)
 
+    def _shared_fixture(self):
+        self.fixture.nodes.append({"id": "rem2", "parentId": "remotes", "name": "Other", "className": "RemoteEvent", "rojoFile": None, "status": "remote", "error": None})
+
+    def _unres_remote(self, graph, script_id):
+        return [u for u in graph["unresolved"] if u["kind"] == "remote" and u["script"] == script_id]
+
+    def test_shared_global_single_assigner_resolves_consumers(self):
+        self.fixture.add(
+            "assigner", "Setup", "specials",
+            'local R = game:GetService("ReplicatedStorage").Remotes\n'
+            'shared.K = R.LocalEvent\n_G["R"] = R.Action\n',
+            cls="LocalScript",
+        )
+        self.fixture.add("c1", "UseShared", "specials", 'shared.K:Fire(1)\nshared.K.Event:Connect(function() end)\n', cls="LocalScript")
+        self.fixture.add("c2", "UseG", "specials", '_G.R:FireServer(2)\n', cls="LocalScript")
+        self.fixture.write()
+        g = self.fixture.graph()
+        shared_edges = [e for e in g["edges"] if e["kind"] == "remote" and e["evidence"] == "static-shared-global"]
+        self.assertEqual({e["api"] for e in shared_edges}, {"Event:Connect", "Fire", "FireServer"})
+        self.assertEqual({(e["source"], e["target"]) for e in shared_edges}, {("c1", "be"), ("c2", "remote")})
+        self.assertEqual(self._unres_remote(g, "c1") + self._unres_remote(g, "c2"), [])
+        fam = g["stats"]["remoteBreakdown"]["byFamily"]
+        self.assertEqual(fam["Direct Instance Remotes"]["resolved"], 1)
+        self.assertEqual(fam["Local Bindable"]["resolved"], 2)
+        self.assertEqual(fam["unattributed"]["unresolved"], 0)
+
+    def test_shared_global_two_assigners_are_ambiguous_with_candidates(self):
+        self._shared_fixture()
+        self.fixture.add("a1", "SetupA", "specials", 'shared.K = game:GetService("ReplicatedStorage").Remotes.Other\n', cls="LocalScript")
+        self.fixture.add("a2", "SetupB", "specials", 'shared.K = game:GetService("ReplicatedStorage").Remotes.Action\n', cls="LocalScript")
+        self.fixture.add("c1", "Use", "specials", 'shared.K:FireServer(1)\nshared.K:Fire(2)\n', cls="LocalScript")
+        self.fixture.write()
+        g = self.fixture.graph()
+        un = self._unres_remote(g, "c1")
+        self.assertEqual(len(un), 2)
+        for u in un:
+            self.assertIn("Shared global 'K' has 2 candidate targets", u["reason"])
+            self.assertEqual(u["candidates"], ["ReplicatedStorage/Remotes/Action", "ReplicatedStorage/Remotes/Other"])
+        self.assertEqual({u["family"] for u in un}, {"Direct Instance Remotes", "Local Bindable"})
+        self.assertFalse([e for e in g["edges"] if e.get("evidence") == "static-shared-global"])
+        text = (self.fixture.root / "_ref/unresolved/list-1.md")
+        if text.is_file():
+            self.assertIn("Candidates: ", text.read_text(encoding="utf-8"))
+
+    def test_shared_global_negatives(self):
+        # Flags, parameters, shadowing locals, computed keys never resolve through the global map.
+        self.fixture.add(
+            "setup", "Setup", "specials",
+            'shared.Flag = true\nlocal function set(p) shared.Param = p end\nset(1)\n'
+            'local name = "Dyn"\nshared[name] = game:GetService("ReplicatedStorage").Remotes.Action\n'
+            'shared.Real = game:GetService("ReplicatedStorage").Remotes.Action\n',
+            cls="LocalScript",
+        )
+        self.fixture.add(
+            "shadow", "Shadow", "specials",
+            'local shared = {}\nshared.Shadowed = game:GetService("ReplicatedStorage").Remotes.Action\nshared.Real:FireServer(1)\n',
+            cls="LocalScript",
+        )
+        self.fixture.add(
+            "use", "Use", "specials",
+            'shared.Flag:Fire()\nshared.Param:FireServer(1)\nshared.Dyn:FireServer(2)\nshared.Shadowed:FireServer(3)\nshared.Real:FireServer(4)\n',
+            cls="LocalScript",
+        )
+        self.fixture.write()
+        g = self.fixture.graph()
+        un = {u["line"]: u for u in self._unres_remote(g, "use")}
+        self.assertEqual(set(un), {1, 2, 3, 4})
+        self.assertIn("Unknown global 'shared'", un[1]["reason"])
+        self.assertIn("assigned a value that is not statically known", un[2]["reason"])
+        self.assertNotIn("candidates", un[2])
+        self.assertIn("Unknown global 'shared'", un[3]["reason"])
+        self.assertIn("Unknown global 'shared'", un[4]["reason"])
+        resolved = [(e["source"], e["line"]) for e in g["edges"] if e.get("evidence") == "static-shared-global"]
+        self.assertEqual(resolved, [("use", 5)])
+        self.assertTrue(self._unres_remote(g, "shadow"))
+        self.assertNotIn("static-shared-global", {e.get("evidence") for e in g["edges"] if e["source"] == "shadow"})
+
+    def test_shared_global_mutual_reads_do_not_recurse(self):
+        self.fixture.add("loop", "Loop", "specials", 'shared.A = shared.B\nshared.B = shared.A\nshared.A:Fire()\nshared.B:Fire()\n', cls="LocalScript")
+        self.fixture.write()
+        g = self.fixture.graph()
+        un = self._unres_remote(g, "loop")
+        self.assertEqual(len(un), 2)
+        self.assertTrue(all("not statically known" in u["reason"] for u in un))
+
+    def test_shared_global_deterministic(self):
+        self._shared_fixture()
+        self.fixture.add("a1", "SetupA", "specials", 'shared.K = game:GetService("ReplicatedStorage").Remotes.Other\nshared.Z = game:GetService("ReplicatedStorage").Remotes.Action\n', cls="LocalScript")
+        self.fixture.add("a2", "SetupB", "specials", 'shared.K = game:GetService("ReplicatedStorage").Remotes.Action\n', cls="LocalScript")
+        self.fixture.add("c1", "Use", "specials", 'shared.K:FireServer(1)\nshared.Z:FireServer(2)\n', cls="LocalScript")
+        self.fixture.write()
+        first = self.fixture.graph()
+        second = self.fixture.graph()
+        self.assertEqual(json.dumps(first["unresolved"], sort_keys=True), json.dumps(second["unresolved"], sort_keys=True))
+        self.assertEqual(json.dumps(first["edges"], sort_keys=True), json.dumps(second["edges"], sort_keys=True))
+        self.assertEqual(first["stats"]["remoteBreakdown"]["byFamily"], second["stats"]["remoteBreakdown"]["byFamily"])
+
     def test_wave14_gc_verified_live_flows_and_runtime_only_fusion(self):
         # 1. Static flow script under StarterPlayerScripts (matched from runtime Players.<Acc>.PlayerScripts)
         self.fixture.nodes.extend([
@@ -2230,8 +2327,60 @@ return Sched
         self.assertEqual(listed, sorted(p.name for p in (self.fixture.root / "_ref").glob("*.md")))
         self.assertIn("AGENT-QUICKSTART.md", listed)
         self.assertEqual(out[8]["error"]["code"], -32002)
-        self.assertEqual(out[9]["result"], {"resourceTemplates": []})
+        self.assertEqual(out[9]["result"]["resourceTemplates"][0]["uriTemplate"], "ref:///{section}/{page}")
         self.assertEqual(out[10]["error"]["code"], -32601)
+
+    def test_mcp_section_page_resource_template(self):
+        self.fixture.add("grapple", "Grapple", "specials", 'local Action = game:GetService("ReplicatedStorage").Remotes.Action\nAction:FireServer("Launch", 42)\nreturn {}\n')
+        self.fixture.write().graph()
+        refdir = self.fixture.root / "_ref"
+        # Guarantee a known sub-page (the fixture may not paginate) without touching existing ones.
+        sub = refdir / "unresolved"
+        sub.mkdir(exist_ok=True)
+        page = sub / "list-1.md"
+        if not page.exists():
+            page.write_bytes("# Unresolved 1\n\ncandidate targets: n/a\n".encode("utf-8"))
+        readable = refdir / "readable"
+        readable.mkdir(exist_ok=True)
+        (readable / "secret.md").write_bytes(b"# readable source\n")
+        uris = [
+            "ref:///unresolved/list-1.md",
+            "ref:///readable/secret.md",
+            "ref:///unresolved/../GAME-BRAIN.md",
+            "ref:///../graph.json",
+            "ref:///unresolved/list-1.md/../x.md",
+            "ref:///UNRESOLVED/list-1.md",
+            "ref:///unresolved/list-1.txt",
+            "ref:///nope/list-1.md",
+            "ref:///unresolved/%2e%2e%2fGAME-BRAIN.md",
+            "ref:///GAME-BRAIN.md",
+        ]
+        reqs = [{"jsonrpc": "2.0", "id": 2, "method": "resources/templates/list"}]
+        reqs += [{"jsonrpc": "2.0", "id": 10 + i, "method": "resources/read", "params": {"uri": u}} for i, u in enumerate(uris)]
+        out = {r["id"]: r for r in self._mcp_session(self.fixture.root, reqs)}
+        tpl = out[2]["result"]["resourceTemplates"]
+        self.assertEqual(len(tpl), 1)
+        self.assertEqual(tpl[0]["uriTemplate"], "ref:///{section}/{page}")
+        self.assertEqual(tpl[0]["mimeType"], "text/markdown")
+        expected = sorted(d.name for d in refdir.iterdir() if d.is_dir() and d.name != "readable" and any(d.glob("*.md")))
+        self.assertIn("unresolved", expected)
+        self.assertIn("Sections: " + ", ".join(expected) + ".", tpl[0]["description"])
+        self.assertNotIn("readable", tpl[0]["description"])
+        self.assertIn("ref:///unresolved/list-1.md", tpl[0]["description"])
+        self.assertEqual(out[10]["result"]["contents"][0]["text"], page.read_bytes().decode("utf-8"))
+        for i in range(1, 9):
+            self.assertEqual(out[10 + i]["error"]["code"], -32002, uris[i])
+        self.assertTrue(out[19]["result"]["contents"][0]["text"].startswith("# Game Brain"))
+
+    def test_arch_detect_shared_global_counts_as_direct(self):
+        from types import SimpleNamespace
+        from potassium_ref_pkg.arch_detect import detect_network_architecture
+        edges = [{"kind": "remote", "evidence": "static-shared-global", "target": "A", "api": "FireServer"}] * 2
+        edges.append({"kind": "remote", "evidence": "static-knit-rpc", "target": "B", "api": "FireServer"})
+        export = SimpleNamespace(scripts=[], nodes={})
+        arch = detect_network_architecture(export, edges, [], {})
+        self.assertIn("Direct Instance Remotes", arch["detectedFamilies"])
+        self.assertEqual(arch["primaryFamily"], "Direct Instance Remotes")
 
     def test_mcp_hot_reload_live_generations(self):
         import subprocess

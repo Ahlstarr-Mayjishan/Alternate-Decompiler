@@ -881,6 +881,62 @@ def _resource_listing(holder: _IndexHolder) -> list[dict]:
     return entries
 
 
+_SECTION_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+_PAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.md$")
+
+
+def _ref_sections(holder: _IndexHolder) -> list[str]:
+    """Sorted _ref subdirectories holding at least one *.md page (excluding readable/)."""
+    out: list[str] = []
+    try:
+        for d in holder.index.ref.iterdir():
+            if d.name == "readable" or not _SECTION_RE.match(d.name) or not d.is_dir():
+                continue
+            try:
+                if any(p.suffix == ".md" and p.is_file() for p in d.iterdir()):
+                    out.append(d.name)
+            except OSError:
+                continue
+    except OSError:
+        return []
+    return sorted(out)
+
+
+def _resource_templates(holder: _IndexHolder) -> list[dict]:
+    sections = ", ".join(_ref_sections(holder)) or "none"
+    return [{
+        "uriTemplate": "ref:///{section}/{page}",
+        "name": "ref-section-page",
+        "title": "Paginated _ref sub-page",
+        "mimeType": "text/markdown",
+        "description": f"Paginated _ref sub-pages linked from the top-level pages. Sections: {sections}. Example: ref:///unresolved/list-1.md",
+    }]
+
+
+def _section_page_path(holder: _IndexHolder, uri: str) -> Path | None:
+    """Resolve ref:///<section>/<page> to a safe regular file, or None."""
+    prefix = "ref:///"
+    if not uri.startswith(prefix) or ".." in uri:
+        return None
+    parts = uri[len(prefix):].split("/")
+    if len(parts) != 2:
+        return None
+    section, page = parts
+    if section == "readable" or not _SECTION_RE.match(section) or not _PAGE_RE.match(page):
+        return None
+    try:
+        ref = holder.index.ref.resolve()
+        sec_dir = (ref / section).resolve()
+        if sec_dir.parent != ref or not sec_dir.is_dir():
+            return None
+        path = sec_dir / page
+        if not path.is_file() or path.resolve().parent != sec_dir:
+            return None
+        return path
+    except OSError:
+        return None
+
+
 def _j(value) -> str:
     return json.dumps(value, ensure_ascii=False)
 
@@ -1034,12 +1090,15 @@ def serve_mcp(workspace: str | Path) -> int:
             elif method == "resources/list":
                 result = {"resources": [{k: v for k, v in e.items() if k != "_path"} for e in _resource_listing(holder)]}
             elif method == "resources/templates/list":
-                result = {"resourceTemplates": []}
+                result = {"resourceTemplates": _resource_templates(holder)}
             elif method == "resources/read":
                 uri = str(params.get("uri", ""))
                 entry = next((e for e in _resource_listing(holder) if e["uri"] == uri), None)
                 if entry is None:
-                    raise _RpcError(-32002, f"Unknown resource: {uri}")
+                    sub = _section_page_path(holder, uri)
+                    if sub is None:
+                        raise _RpcError(-32002, f"Unknown resource: {uri}")
+                    entry = {"_path": sub, "mimeType": "text/markdown"}
                 try:
                     text = entry["_path"].read_text(encoding="utf-8", errors="replace")
                 except OSError as err:
