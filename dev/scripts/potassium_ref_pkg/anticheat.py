@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 
-from .model import PAGE_BYTES, md
+from .model import PAGE_BYTES, _site_rank, digest, md, normalize_logical_path
 
 MAX_PER_SCRIPT_CATEGORY = 6
 MAX_LINE_CHARS = 20_000
@@ -47,7 +47,7 @@ def _side(node) -> str:
 
 
 def build_anti_cheat_map(export) -> dict:
-    findings: list[dict] = []
+    raw: list[tuple[str, str, dict]] = []
     for node in sorted(export.scripts, key=lambda n: (n.segments, n.id)):
         if node.missing or not node.text:
             continue
@@ -55,6 +55,7 @@ def build_anti_cheat_map(export) -> dict:
         if "Roblox" not in text and len(text) < 40:
             continue
         side = _side(node)
+        src_key = digest(text.encode("utf-8", "surrogatepass"))
         per_cat: dict[str, int] = {}
         for lineno, line in enumerate(text.split("\n"), 1):
             if len(line) > MAX_LINE_CHARS or not line.strip() or line.lstrip().startswith("--"):
@@ -64,10 +65,21 @@ def build_anti_cheat_map(export) -> dict:
                     continue
                 if rule.search(line):
                     per_cat[category] = per_cat.get(category, 0) + 1
-                    findings.append({
+                    raw.append((node.logical, src_key, {
                         "category": category, "script": node.id, "line": lineno, "side": side,
                         "evidence": re.sub(r"\s+", " ", line.strip())[:100],
-                    })
+                    }))
+    # Collapse cloned scripts (identical siblings, Players/<Account>/... runtime clones) per (site, line, category).
+    chosen: dict[tuple, tuple] = {}
+    order: list[tuple] = []
+    for logical, src_key, f in raw:
+        key = (src_key, f["line"], f["category"])
+        if key not in chosen:
+            order.append(key)
+            chosen[key] = (logical, f)
+        elif _site_rank(logical) < _site_rank(chosen[key][0]):
+            chosen[key] = (logical, f)
+    findings = [chosen[k][1] for k in order]
     summary: dict[str, dict] = {}
     for f in findings:
         s = summary.setdefault(f["category"], {"count": 0, "client": 0, "server": 0, "shared": 0})
@@ -97,7 +109,7 @@ def render_anti_cheat_markdown(table: dict, name_for_script, max_bytes: int = PA
     order = {"client": 0, "shared": 1, "server": 2}
     shown = 0
     for f in sorted(findings, key=lambda f: (order[f["side"]], f["category"] in {"rate-limit", "heartbeat-watchdog", "time-delta"}, f["category"], f["script"], f["line"])):
-        row = f"- `{f['category']}` ({f['side']}) {md(name_for_script(f['script']))}:{f['line']} — `{md(f['evidence'])}`\n"
+        row = f"- `{f['category']}` ({f['side']}) {md(normalize_logical_path(name_for_script(f['script'])))}:{f['line']} — `{md(f['evidence'])}`\n"
         if len((out + row).encode("utf-8")) > max_bytes - 90:
             out += f"\n... {len(findings) - shown} more finding(s) in graph.json `antiCheat`.\n"
             break

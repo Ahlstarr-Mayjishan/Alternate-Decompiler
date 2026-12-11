@@ -10,8 +10,34 @@ import re
 
 _TOP_ENTRY_RE = re.compile(r'^(?:\t|    )(?:\[\s*"([^"]+)"\s*\]|([A-Za-z_][A-Za-z0-9_]*))\s*=\s*\{\s*$')
 _SUB_TABLE_RE = re.compile(r'^(?:\t\t|        )(?:\[\s*"([^"]+)"\s*\]|([A-Za-z_][A-Za-z0-9_]*))\s*=\s*\{\s*$')
-_SUB_FIELD_RE = re.compile(r'^(?:\t\t|        )(?:\[\s*"([^"]+)"\s*\]|([A-Za-z_][A-Za-z0-9_]*))\s*=\s*([^,\r\n]{1,72})')
-_NESTED_FIELD_RE = re.compile(r'^(?:\t\t\t|            )(?:\[\s*"([^"]+)"\s*\]|([A-Za-z_][A-Za-z0-9_]*))\s*=\s*([^,\r\n]{1,64})')
+def _top_level_value(rhs: str) -> str:
+    """Cut a field's right-hand side at the first `,`/`;`/`--` outside brackets and strings."""
+    depth = 0
+    quote = ""
+    i = 0
+    n = len(rhs)
+    while i < n:
+        ch = rhs[i]
+        if quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+        elif ch in "\"'":
+            quote = ch
+        elif ch in "({[":
+            depth += 1
+        elif ch in ")}]":
+            depth = max(0, depth - 1)
+        elif depth == 0 and (ch in ",;" or rhs.startswith("--", i)):
+            return rhs[:i].strip()
+        i += 1
+    return rhs.strip()
+
+
+_SUB_FIELD_RE = re.compile(r'^(?:\t\t|        )(?:\[\s*"([^"]+)"\s*\]|([A-Za-z_][A-Za-z0-9_]*))\s*=\s*(.+)')
+_NESTED_FIELD_RE = re.compile(r'^(?:\t\t\t|            )(?:\[\s*"([^"]+)"\s*\]|([A-Za-z_][A-Za-z0-9_]*))\s*=\s*(.+)')
 
 
 def _infer_value_type(raw_rhs: str) -> str:
@@ -61,7 +87,7 @@ def extract_table_schema(text: str) -> dict | None:
                         nm = _NESTED_FIELD_RE.match(lines[j])
                         if nm:
                             nk = nm.group(1) or nm.group(2)
-                            nv = nm.group(3).strip().rstrip(";,")
+                            nv = _top_level_value(nm.group(3))
                             nested_schemas.setdefault(nested_name, {}).setdefault(nk, set()).add(_infer_value_type(nv))
                             if len(samples) < 2 and isinstance(sample_fields.get(nested_name), dict) and len(sample_fields[nested_name]) < 8:
                                 sample_fields[nested_name][nk] = nv[:36]
@@ -77,7 +103,7 @@ def extract_table_schema(text: str) -> dict | None:
                     sm = _SUB_FIELD_RE.match(lines[j])
                     if sm:
                         fk = sm.group(1) or sm.group(2)
-                        fv = sm.group(3).strip().rstrip(";,")
+                        fv = _top_level_value(sm.group(3))
                         union_fields.setdefault(fk, set()).add(_infer_value_type(fv))
                         if len(samples) < 2 and len(sample_fields) < 12:
                             sample_fields[fk] = fv[:42]

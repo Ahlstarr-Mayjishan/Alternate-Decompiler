@@ -184,6 +184,107 @@ def normalize_logical_path(path):
     return path
 
 
+def canonical_site_key(logical_path):
+    """Map a logical path to the canonical script path used to dedupe `(script, line)` rows."""
+    norm = normalize_logical_path(logical_path)
+    if not norm:
+        return norm
+    parts = norm.split("/")
+    if len(parts) > 3 and parts[0] == "Players" and parts[1] == "<LocalPlayer>":
+        root = {
+            "PlayerGui": ("StarterGui",),
+            "PlayerScripts": ("StarterPlayer", "StarterPlayerScripts"),
+            "Backpack": ("StarterPack",),
+        }.get(parts[2])
+        if root:
+            return "/".join((*root, *parts[3:]))
+    return norm
+
+
+_KNOWN_SERVICES = {
+    "ReplicatedStorage", "ReplicatedFirst", "ServerScriptService", "ServerStorage", "Lighting",
+    "SoundService", "Chat", "TextChatService", "StarterGui", "StarterPack", "StarterPlayer",
+}
+
+
+def _site_rank(path):
+    """0 Starter*, 1 other known services, 2 Workspace, 3 Players, 4 anything else."""
+    first = (path or "").split("/", 1)[0]
+    if first.startswith("Starter"):
+        return 0
+    if first == "Workspace":
+        return 2
+    if first == "Players":
+        return 3
+    if first in _KNOWN_SERVICES:
+        return 1
+    return 4
+
+
+def source_key_fn(export):
+    """Return `sid -> sha256 of the script source` (None when missing/empty), cached per script id."""
+    cache = {}
+
+    def key(sid):
+        if sid in cache:
+            return cache[sid]
+        node = export.nodes.get(sid) if sid is not None else None
+        text = getattr(node, "text", None) if node is not None else None
+        value = digest(text.encode("utf-8", "surrogatepass")) if text else None
+        cache[sid] = value
+        return value
+
+    return key
+
+
+def dedupe_sites(items, path_of, line_of, extra_of=None, source_key_of=None):
+    """Return items deduped on (source key or canonical_site_key(path), line[, extra]), groups in
+    first-occurrence order; each group is represented by its lowest `_site_rank(path)` item (ties: first)."""
+    order = []
+    chosen = {}
+    for item in items:
+        path = path_of(item)
+        skey = source_key_of(item) if source_key_of is not None else None
+        key = (skey if skey is not None else canonical_site_key(path), line_of(item))
+        if extra_of is not None:
+            key += (extra_of(item),)
+        if key not in chosen:
+            order.append(key)
+            chosen[key] = item
+        elif _site_rank(path) < _site_rank(path_of(chosen[key])):
+            chosen[key] = item
+    return [chosen[k] for k in order]
+
+
+_CODE_SPAN_RE = re.compile(r"(?<!`)`([^`\n]+)`(?!`)")
+
+
+def fix_code_spans(text):
+    """Undo entity escaping inside single-line inline code spans of a rendered Markdown page."""
+    out = []
+    fenced = False
+    for line in text.split("\n"):
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+            out.append(line)
+            continue
+        if fenced or "`" not in line:
+            out.append(line)
+            continue
+        in_table = line.lstrip().startswith("|")
+
+        def repl(m):
+            inner = html.unescape(m.group(1))
+            if in_table:
+                inner = inner.replace("|", "\\|")
+            if "`" in inner:
+                return f"`` {inner} ``"
+            return f"`{inner}`"
+
+        out.append(_CODE_SPAN_RE.sub(repl, line))
+    return "\n".join(out)
+
+
 def shorten_path(path, limit):
     """Shorten a Roblox logical path from the left so the leaf script/remote name stays intact."""
     path = normalize_logical_path(path)
