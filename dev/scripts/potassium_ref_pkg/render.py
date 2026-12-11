@@ -582,6 +582,11 @@ def render(directory, export, graph, hashes):
             arch_line += f"- **Anti-cheat signals**: {len(ac_summary)} in [ANTI-CHEAT-MAP.md](ANTI-CHEAT-MAP.md).\n"
         if graph.get("packets"):
             arch_line += f"- **Binary packets**: {len(graph['packets'])} decoded packet(s) in [PACKETS.md](PACKETS.md).\n"
+        fam_res = [(k, v) for k, v in sorted((net_arch.get("familyResolution") or {}).items())
+                   if v.get("resolved", 0) + v.get("unresolved", 0) > 0]
+        if fam_res:
+            arch_line += "- **Resolution by family**: " + "; ".join(
+                f"{md(k)} {v['resolved']}/{v['resolved'] + v['unresolved']} ({v['percent']}%)" for k, v in fam_res) + ".\n"
         if net_arch.get("multiplexerWarning"):
             arch_line += f"- **Architecture advisory**: {md(net_arch['multiplexerWarning'])} {md(net_arch.get('recommendedWorkflow', ''))}\n"
     missing_server = sum(1 for n in export.nodes.values() if n.cls == "Script" and n.missing)

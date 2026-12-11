@@ -840,6 +840,33 @@ def build_graph(export, watch, previous, spy_events=None):
     net_unres = sum(1 for u in unresolved if u["kind"] == "remote" and u.get("reason", "").startswith(net_apis))
     bind_res = sum(1 for e in edges if e["kind"] == "remote" and e.get("evidence") not in {"observed-upvalue", "observed-live-flow"} and not e.get("api", "").startswith(net_apis))
     bind_unres = sum(1 for u in unresolved if u["kind"] == "remote" and not u.get("reason", "").startswith(net_apis))
+    fam_by_evidence = {
+        "static-knit-rpc": "Knit / Service-Proxy RPC", "static-oop-wrapper": "OOP Remote Wrapper",
+        "static-dispatcher-wrapper": "Centralized Function Dispatcher", "static-dispatcher-inferred": "Centralized Function Dispatcher",
+        "static-proxy-registry": "Metatable Proxy Registry", "static-proxy-inferred": "Metatable Proxy Registry",
+        "static-source": "Direct Instance Remotes", "static-inferred-child": "Direct Instance Remotes",
+    }
+    fam_names = ("Centralized Function Dispatcher", "Direct Instance Remotes", "Knit / Service-Proxy RPC", "Local Bindable",
+                 "Metatable Proxy Registry", "OOP Remote Wrapper", "unattributed")
+    fam_res = dict.fromkeys(fam_names, 0)
+    fam_unres = dict.fromkeys(fam_names, 0)
+    for e in edges:
+        if e["kind"] != "remote":
+            continue
+        ev = e.get("evidence")
+        if ev in {"static-source", "static-inferred-child"} and not e.get("api", "").startswith(net_apis):
+            fam_res["Local Bindable"] += 1
+        elif ev in fam_by_evidence:
+            fam_res[fam_by_evidence[ev]] += 1
+    for u in unresolved:
+        if u["kind"] == "remote":
+            fam = u.get("family")
+            fam_unres[fam if fam in fam_unres else "unattributed"] += 1
+    by_family = {}
+    for name in fam_names:
+        tot = fam_res[name] + fam_unres[name]
+        by_family[name] = {"resolved": fam_res[name], "unresolved": fam_unres[name],
+                           "percent": round(100 * fam_res[name] / tot, 2) if tot else None}
     proxy_plumbing = sum(item.get("proxyWrapperSites", 0) for item in scripts.values())
     dead_inlined = sum(item.get("deadInlinedHelperSites", 0) for item in scripts.values())
     stats["remoteBreakdown"] = {
@@ -854,6 +881,7 @@ def build_graph(export, watch, previous, spy_events=None):
         "observedUpvalueEdges": observed_upvalue_edges,
         "observedLiveFlowEdges": observed_live_flow_edges,
         "network": {"resolved": net_res, "total": net_res + net_unres, "percent": round(100 * net_res / (net_res + net_unres), 2) if (net_res + net_unres) else None},
+        "byFamily": by_family,
         "bindable": {"resolved": bind_res, "total": bind_res + bind_unres, "percent": round(100 * bind_res / (bind_res + bind_unres), 2) if (bind_res + bind_unres) else None},
     }
     nodes = []

@@ -4,11 +4,21 @@ import collections
 import dataclasses
 from .model import EVENT_APIS, SERVICES, Node, digest
 
+FAMILY_KNIT = "Knit / Service-Proxy RPC"
+FAMILY_OOP = "OOP Remote Wrapper"
+FAMILY_DISPATCHER = "Centralized Function Dispatcher"
+FAMILY_PROXY = "Metatable Proxy Registry"
+FAMILY_DIRECT = "Direct Instance Remotes"
+FAMILY_BINDABLE = "Local Bindable"
+FAMILY_UNATTRIBUTED = "unattributed"
+
+
 @dataclasses.dataclass(slots=True)
 class Resolved:
     kind: str
     value: object = None
     reason: str = ""
+    family: str = ""
 
 
 class Resolver:
@@ -417,7 +427,12 @@ class Resolver:
             owner_expr, name = data
             owner = follow(owner_expr)
             if name is None:
-                return Resolved("unknown", reason="Computed child/member name")
+                fam = ""
+                if owner.family:
+                    fam = owner.family
+                elif owner.kind == "module" and owner.value in getattr(self.export, "module_remote_folders", {}):
+                    fam = FAMILY_PROXY
+                return Resolved("unknown", reason="Computed child/member name", family=fam)
             if owner.kind == "node":
                 node = self.export.nodes[owner.value]
                 if name == "Parent":
@@ -455,7 +470,7 @@ class Resolver:
                         return Resolved("service_rpc_method", (svc_info["rf"][name], owner.value, name))
                     if name in svc_info["re"]:
                         return Resolved("service_rpc_signal", (svc_info["re"][name], owner.value, name))
-                return Resolved("unknown", reason=f"Service RPC member {name!r} not found")
+                return Resolved("unknown", reason=f"Service RPC member {name!r} not found", family=FAMILY_KNIT)
             if owner.kind == "table":
                 field_expr = self._get_table_field_expr(owner.value, name)
                 if field_expr is not None:
@@ -503,7 +518,7 @@ class Resolver:
                 local_cls = self._script_local_bindable_field(name)
                 if local_cls is not None:
                     return Resolved("local_bindable", local_cls, reason="script-local-field-bindable")
-            return Resolved("unknown", reason=owner.reason or "Member owner is not a known Instance/table")
+            return Resolved("unknown", reason=owner.reason or "Member owner is not a known Instance/table", family=owner.family)
         if kind == "call":
             callee, args, method = data
             target = follow(callee)
@@ -536,6 +551,9 @@ class Resolver:
                     svc_arg = follow(args[0])
                     if svc_arg.kind == "string" and svc_arg.value in getattr(self.export, "service_rpc_map", {}):
                         return Resolved("service_rpc", svc_arg.value)
+                    if getattr(self.export, "service_rpc_map", None):
+                        # Wrapper-shaped call with a dynamic/unknown service name in a game with proven Knit RPC services.
+                        return Resolved("unknown", reason="Call result is not statically known (no code is executed)", family=FAMILY_KNIT)
                 # Family #5B: OOP Remote Wrapper constructors (`BridgeNet2.ReferenceBridge("Shoot")`, `Net:RemoteEvent("Shoot")`)
                 if target.kind == "module_member" and args:
                     mod_id, sym = target.value
@@ -552,6 +570,7 @@ class Resolver:
                                 return Resolved("oop_remote_handle", (matched_rid, mod_id, False))
                             if oop_w["folder"] is not None:
                                 return Resolved("oop_remote_handle", ((oop_w["folder"], (rname,)), mod_id, True))
+                        return Resolved("unknown", reason="Call result is not statically known (no code is executed)", family=FAMILY_OOP)
                 if name in {"WaitForChild", "FindFirstChild"} and method and args:
                     child = follow(args[0])
                     if child.kind != "string":

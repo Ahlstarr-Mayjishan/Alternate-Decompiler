@@ -1620,6 +1620,162 @@ return {}
         self.assertIn("StockUpdated", proto_md)
         self.assertIn("FireBullet", proto_md)
 
+    def _family_fixture_knit_oop(self):
+        self.fixture.nodes.extend([
+            {"id": "knit_svcs", "parentId": "root", "name": "Services", "className": "Folder", "rojoFile": None, "status": "container", "error": None},
+            {"id": "shop_svc", "parentId": "knit_svcs", "name": "ShopService", "className": "Folder", "rojoFile": None, "status": "container", "error": None},
+            {"id": "shop_rf", "parentId": "shop_svc", "name": "RF", "className": "Folder", "rojoFile": None, "status": "container", "error": None},
+            {"id": "rf_buy", "parentId": "shop_rf", "name": "BuyItem", "className": "RemoteFunction", "rojoFile": None, "status": "remote", "error": None},
+            {"id": "rem_bullet", "parentId": "remotes", "name": "FireBullet", "className": "RemoteEvent", "rojoFile": None, "status": "remote", "error": None},
+        ])
+        self.fixture.add("knit_mod", "Knit", "root", 'local M = {}\nfunction M.GetService(n) return {} end\nreturn M\n')
+        self.fixture.add(
+            "bridge_mod", "BridgeNet2", "root",
+            'local Remotes = game:GetService("ReplicatedStorage").Remotes\n'
+            'local M = {}\nM.__index = M\n'
+            'function M.ReferenceBridge(name)\n    return setmetatable({ _rem = Remotes:FindFirstChild(name) }, M)\nend\n'
+            'function M:Fire(...)\n    self._rem:FireServer(...)\nend\n'
+            'function M:Connect(fn)\n    return self._rem.OnClientEvent:Connect(fn)\nend\n'
+            'return M\n',
+        )
+
+    def _by_family(self):
+        return self.fixture.graph()["stats"]["remoteBreakdown"]["byFamily"]
+
+    def test_family_resolution_knit_dynamic_service_attributed(self):
+        self._family_fixture_knit_oop()
+        self.fixture.add(
+            "client_app", "ShopClient", "specials",
+            'local Knit = require(game:GetService("ReplicatedStorage").Knit)\n'
+            'local ShopService = Knit.GetService("ShopService")\n'
+            'ShopService:BuyItem("Katana", 1)\n'
+            'local dynName = tostring(math.random(1, 3))\n'
+            'Knit.GetService(dynName).Thing:FireServer(1)\n',
+            cls="LocalScript",
+        )
+        self.fixture.write()
+        fam = self._by_family()
+        self.assertEqual(sorted(fam), sorted(["Centralized Function Dispatcher", "Direct Instance Remotes", "Knit / Service-Proxy RPC",
+                                              "Local Bindable", "Metatable Proxy Registry", "OOP Remote Wrapper", "unattributed"]))
+        self.assertEqual(fam["Knit / Service-Proxy RPC"]["resolved"], 1)
+        self.assertEqual(fam["Knit / Service-Proxy RPC"]["unresolved"], 1)
+        self.assertEqual(fam["Knit / Service-Proxy RPC"]["percent"], 50.0)
+        self.assertEqual(fam["Direct Instance Remotes"]["unresolved"], 0)
+        self.assertIsNone(fam["Metatable Proxy Registry"]["percent"])
+
+    def test_family_resolution_oop_dynamic_name_attributed(self):
+        self._family_fixture_knit_oop()
+        self.fixture.add(
+            "client_app", "BulletClient", "specials",
+            'local BridgeNet2 = require(game:GetService("ReplicatedStorage").BridgeNet2)\n'
+            'local B = BridgeNet2.ReferenceBridge("FireBullet")\n'
+            'B:Fire("Headshot")\n'
+            'local dynName = tostring(math.random(1, 3))\n'
+            'local D = BridgeNet2.ReferenceBridge(dynName)\n'
+            'D:Fire("Miss")\n',
+            cls="LocalScript",
+        )
+        self.fixture.write()
+        fam = self._by_family()
+        self.assertEqual(fam["OOP Remote Wrapper"]["resolved"], 1)
+        self.assertEqual(fam["OOP Remote Wrapper"]["unresolved"], 1)
+        self.assertEqual(fam["Knit / Service-Proxy RPC"]["unresolved"], 0)
+
+    def test_family_resolution_dispatcher_dynamic_name_attributed(self):
+        self.fixture.add(
+            "disp_mod", "Events", "root",
+            'local cache = {}\nlocal M = {}\n'
+            'for _, v in pairs(script:GetChildren()) do cache[v.Name] = v end\n'
+            'function M.ClientCall(name, ...)\n    local r = cache[name]\n    r:FireServer(...)\nend\n'
+            'return M\n',
+        )
+        self.fixture.nodes.append(
+            {"id": "d_rem1", "parentId": "disp_mod", "name": "ClaimHive", "className": "RemoteEvent", "rojoFile": None, "status": "remote", "error": None})
+        self.fixture.add(
+            "hive_cli", "HiveClient", "specials",
+            'local Events = require(game:GetService("ReplicatedStorage").Events)\n'
+            'Events.ClientCall("ClaimHive", 3)\n'
+            'local dynName = tostring(math.random(1, 3))\n'
+            'Events.ClientCall(dynName, 4)\n',
+            cls="LocalScript",
+        )
+        self.fixture.write()
+        fam = self._by_family()
+        self.assertEqual(fam["Centralized Function Dispatcher"]["resolved"], 1)
+        self.assertEqual(fam["Centralized Function Dispatcher"]["unresolved"], 1)
+
+    def test_family_resolution_proxy_registry_dynamic_key_attributed(self):
+        self.fixture.nodes.extend([
+            {"id": "util_dir", "parentId": "specials", "name": "UtilityModules", "className": "Folder", "rojoFile": None, "status": "container", "error": None},
+            {"id": "iface_dir", "parentId": "specials", "name": "Interface", "className": "Folder", "rojoFile": None, "status": "container", "error": None},
+        ])
+        self.fixture.add(
+            "client_hub", "Client", "specials",
+            'local M = {}\nlocal cache = {}\n'
+            'for _, c in pairs(script:GetDescendants()) do\n    if c:IsA("ModuleScript") then cache[c.Name] = c end\nend\n'
+            'setmetatable(M, { __index = function(_, k) return require(cache[k]) end })\nreturn M\n',
+        )
+        self.fixture.nodes.append(
+            {"id": "util_sub", "parentId": "client_hub", "name": "UtilityModules", "className": "Folder", "rojoFile": None, "status": "container", "error": None})
+        self.fixture.add(
+            "events_proxy", "Events", "util_sub",
+            'local E = {}\nlocal Remotes = game:GetService("ReplicatedStorage").Remotes\n'
+            'local function AddEvent(name)\n    local r = Remotes:FindFirstChild(name)\n    return r\nend\n'
+            'setmetatable(E, { __index = function(_, k) return AddEvent(k) end })\nreturn E\n',
+        )
+        self.fixture.add(
+            "hud_ctrl", "ShopHUD", "iface_dir",
+            'local Client = require(script.Parent.Parent.Client)\n'
+            'Client.Events.Action:FireServer("Buy")\n'
+            'local dynKey = tostring(math.random(1, 3))\n'
+            'Client.Events[dynKey]:FireServer("Sell")\n'
+            'return {}\n',
+        )
+        self.fixture.write()
+        fam = self._by_family()
+        self.assertEqual(fam["Metatable Proxy Registry"]["resolved"], 1)
+        self.assertEqual(fam["Metatable Proxy Registry"]["unresolved"], 1)
+
+    def test_family_resolution_name_collision_is_not_attributed(self):
+        # Gameplay modules NAMED Knit / Net without any wrapper evidence must not attract Knit/OOP attribution.
+        self.fixture.add("knit_mod", "Knit", "root", 'local M = {}\nfunction M.GetService(n) return {} end\nreturn M\n')
+        self.fixture.add("net_mod", "Net", "root", 'local M = {}\nfunction M:RemoteEvent(n) return {} end\nreturn M\n')
+        self.fixture.add(
+            "client_app", "GameplayClient", "specials",
+            'local Knit = require(game:GetService("ReplicatedStorage").Knit)\n'
+            'local Net = require(game:GetService("ReplicatedStorage").Net)\n'
+            'local dynName = tostring(math.random(1, 3))\n'
+            'Knit.GetService(dynName).Thing:FireServer(1)\n'
+            'Net:RemoteEvent(dynName):FireServer(2)\n',
+            cls="LocalScript",
+        )
+        self.fixture.write()
+        fam = self._by_family()
+        self.assertEqual(fam["Knit / Service-Proxy RPC"], {"resolved": 0, "unresolved": 0, "percent": None})
+        self.assertEqual(fam["OOP Remote Wrapper"], {"resolved": 0, "unresolved": 0, "percent": None})
+        self.assertEqual(fam["Direct Instance Remotes"]["unresolved"], 2)
+
+    def test_family_resolution_deterministic_and_game_brain_bounded(self):
+        self._family_fixture_knit_oop()
+        self.fixture.add(
+            "client_app", "ShopClient", "specials",
+            'local Knit = require(game:GetService("ReplicatedStorage").Knit)\n'
+            'Knit.GetService("ShopService"):BuyItem("Katana", 1)\n'
+            'local dynName = tostring(math.random(1, 3))\n'
+            'Knit.GetService(dynName).Thing:FireServer(1)\n'
+            'game:GetService("ReplicatedStorage").Remotes.FireBullet:FireServer(1)\n',
+            cls="LocalScript",
+        )
+        self.fixture.write()
+        first = self.fixture.graph()
+        second = self.fixture.graph()
+        self.assertEqual(json.dumps(first["stats"]["remoteBreakdown"]["byFamily"], sort_keys=False),
+                         json.dumps(second["stats"]["remoteBreakdown"]["byFamily"], sort_keys=False))
+        self.assertEqual(first["networkArchitecture"]["familyResolution"], first["stats"]["remoteBreakdown"]["byFamily"])
+        gb = (self.fixture.root / "_ref/GAME-BRAIN.md").read_text(encoding="utf-8")
+        self.assertIn("Resolution by family", gb)
+        self.assertLessEqual(len(gb.encode("utf-8")), 10000)
+
     def test_wave14_gc_verified_live_flows_and_runtime_only_fusion(self):
         # 1. Static flow script under StarterPlayerScripts (matched from runtime Players.<Acc>.PlayerScripts)
         self.fixture.nodes.extend([

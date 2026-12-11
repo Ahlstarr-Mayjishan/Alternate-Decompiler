@@ -320,4 +320,5 @@ def detect_network_architecture(export, edges: list[dict], unresolved: list[dict
         "bufferCodecScripts": buffer_scripts,
         "multiplexerWarning": multiplexer_warning,
         "recommendedWorkflow": recommended,
+        "familyResolution": (stats.get("remoteBreakdown") or {}).get("byFamily") or {},
     }

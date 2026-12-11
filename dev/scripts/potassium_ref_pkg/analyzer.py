@@ -3,7 +3,7 @@ import json
 import re
 from .luau_parser import Expr, Parser, SyntaxIssue
 from .model import CALLBACK_APIS, EVENT_APIS, REMOTES, SEND_APIS, is_roblox_core_segments, shorten
-from .resolver import Resolved, Resolver, _ensure_inferred_remote
+from .resolver import FAMILY_BINDABLE, FAMILY_DIRECT, FAMILY_DISPATCHER, FAMILY_UNATTRIBUTED, Resolved, Resolver, _ensure_inferred_remote
 
 _TAG_APIS = {"GetTagged", "HasTag", "AddTag", "RemoveTag", "GetInstanceAddedSignal", "GetInstanceRemovedSignal"}
 _ATTR_APIS = {"GetAttribute", "SetAttribute", "GetAttributeChangedSignal"}
@@ -20,6 +20,8 @@ _NOTABLE_SERVICES = {
 _CMD_FIELD_KEYS = {"action", "type", "command", "cmd", "event", "kind", "op", "method", "name", "id", "request"}
 _CTOR_OWNERS = {"Vector3", "Vector2", "CFrame", "Color3", "UDim2", "UDim", "BrickColor", "Rect", "NumberRange", "NumberSequence", "ColorSequence", "TweenInfo", "RaycastParams", "OverlapParams", "Instance", "buffer", "vector"}
 
+
+_DIRECT_REMOTE_APIS = frozenset({"FireServer", "InvokeServer", "FireClient", "FireAllClients", "InvokeClient", "OnClientEvent", "OnServerEvent", "OnClientInvoke", "OnServerInvoke"})
 
 def _clean_inline(text, limit=64):
     """Sanitize arbitrary code/identifier text for inline markdown/mermaid without breaking links."""
@@ -320,9 +322,19 @@ def analyze_script(export, node, parse_cache=None):
     proto_events = []
     lines = node.text.split("\n")
 
-    def issue(kind, line, reason):
-        result["unresolved"].append({"script": node.id, "kind": kind, "line": line,
-                                     "code": lines[line - 1] if 0 < line <= len(lines) else "", "reason": reason})
+    def issue(kind, line, reason, family=None):
+        rec = {"script": node.id, "kind": kind, "line": line,
+               "code": lines[line - 1] if 0 < line <= len(lines) else "", "reason": reason}
+        if kind == "remote":
+            rec["family"] = family or FAMILY_UNATTRIBUTED
+        result["unresolved"].append(rec)
+
+    def remote_family(api, hint=""):
+        # Conservative attribution: a family-wrapper hint from the resolver wins; else the API shape decides.
+        if hint:
+            return hint
+        api_name = api.split(":", 1)[0]
+        return FAMILY_DIRECT if api_name in _DIRECT_REMOTE_APIS else FAMILY_BINDABLE
 
     if node.missing:
         issue("source", 1, node.error or "Source is missing; this file is an export placeholder")
@@ -418,7 +430,7 @@ def analyze_script(export, node, parse_cache=None):
                                      "api": api, "mode": mode, "direction": direction, **proto_extra})
         else:
             reason = owner.reason if owner.kind != "node" else f"Target class is {export.nodes[owner.value].cls}, incompatible with {api}"
-            issue("remote", line, f"{api}: {reason or 'remote target is unknown'}")
+            issue("remote", line, f"{api}: {reason or 'remote target is unknown'}", remote_family(api, owner.family))
 
     consumed_events = set()
     called_members = {call.data[0] for call in parser.calls if call.data[0].kind == "member"}
@@ -562,7 +574,7 @@ def analyze_script(export, node, parse_cache=None):
                                 "OnClientEvent" if mspec["direction"] == "server->client" else "OnServerEvent"
                             )
                         )
-                        issue("remote", call.token.line, f"{fallback_api}: dynamic remote name in dispatcher call {sym}(...)")
+                        issue("remote", call.token.line, f"{fallback_api}: dynamic remote name in dispatcher call {sym}(...)", FAMILY_DISPATCHER)
         looks_require = callee.kind == "global" and callee.data == "require" or callee.kind == "binding" and callee.data.name == "require"
         if value.kind == "builtin" and value.value == "require" or looks_require:
             result["requireSites"] += 1
@@ -636,7 +648,7 @@ def analyze_script(export, node, parse_cache=None):
                     pass
                 else:
                     result["remoteSites"] += 1
-                    issue("remote", call.token.line, f"{api}: dot call has no proven matching receiver")
+                    issue("remote", call.token.line, f"{api}: dot call has no proven matching receiver", remote_family(api, lhs.family))
         elif api in {"Connect", "Once", "Wait"}:
             event = resolver.resolve(owner)
             fn_params = _extract_func_params(args[0], resolver) if args and api != "Wait" else None

@@ -969,6 +969,7 @@ class GameRefIndex:
             "totalAnonLocals": health.get("totalAnonLocals", 0),
             "provenanceCounts": health.get("provenanceCounts") or {},
             "missingOrFallbackCount": health.get("missingOrFallbackCount", 0),
+            "familyResolution": (self._meta("networkArchitecture", {}) or {}).get("familyResolution") or {},
             "missingOrFallback": missing[:lim],
             "lowReadabilityCritical": low[:lim],
         }
