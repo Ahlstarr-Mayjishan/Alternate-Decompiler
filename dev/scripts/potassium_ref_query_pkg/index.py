@@ -1,6 +1,9 @@
 """In-memory read-only graph & source query index over _ref/graph.json."""
 from __future__ import annotations
+from array import array
 import collections
+import heapq
+from itertools import accumulate
 import json
 import os
 from pathlib import Path
@@ -1182,14 +1185,59 @@ class GameRefIndex:
         path = self._safe_readable_path(node.get("readableFile"))
         if path is None:
             return None
-        body = path.read_text(encoding="utf-8", errors="replace").splitlines()[self.header_lines:]
-        total = len(body)
+        offsets = self._line_offsets(path)
+        if offsets is None:
+            body = path.read_text(encoding="utf-8", errors="replace").splitlines()[self.header_lines:]
+            total = len(body)
+            s = max(1, int(start))
+            e = min(total, max(s, min(int(end), s + MAX_SLICE_LINES - 1)))
+            if total == 0 or s > total:
+                return None
+            text = "\n".join(f"{ln:5d}: {body[ln - 1][:200]}" for ln in range(s, e + 1))
+            return {"script": node["logicalPath"], "startLine": s, "endLine": e, "text": text}
+        offs, nlines, eof = offsets  # raw line k starts at offs[k] + k (offs = cumulative line lengths)
+        total = max(0, nlines - self.header_lines)
         s = max(1, int(start))
         e = min(total, max(s, min(int(end), s + MAX_SLICE_LINES - 1)))
         if total == 0 or s > total:
             return None
-        text = "\n".join(f"{ln:5d}: {body[ln - 1][:200]}" for ln in range(s, e + 1))
+        lo = offs[self.header_lines + s - 1] + self.header_lines + s - 1
+        k = self.header_lines + e
+        hi = eof if k >= nlines else offs[k] + k
+        with open(path, "rb") as fh:
+            fh.seek(lo)
+            chunk = fh.read(hi - lo).decode("utf-8", errors="replace").replace("\r\n", "\n")
+        rows = chunk.split("\n")
+        if rows and rows[-1] == "":
+            rows.pop()
+        text = "\n".join(f"{ln:5d}: {rows[ln - s][:200]}" for ln in range(s, e + 1))
         return {"script": node["logicalPath"], "startLine": s, "endLine": e, "text": text}
+
+    _ODD_BREAKS = (b"\x0b", b"\x0c", b"\x1c", b"\x1d", b"\x1e", b"\xc2\x85", b"\xe2\x80\xa8", b"\xe2\x80\xa9")
+
+    def _line_offsets(self, path: Path):
+        """Cached byte offsets of line starts (plus EOF); None when str.splitlines semantics differ from '\\n' splitting."""
+        cache = self.__dict__.setdefault("_line_offset_cache", collections.OrderedDict())
+        try:
+            st = path.stat()
+            key = (str(path.resolve()), st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+        if key in cache:
+            cache.move_to_end(key)
+            return cache[key]
+        data = path.read_bytes()
+        offsets = None
+        if data.count(b"\r") == data.count(b"\r\n") and not any(b in data for b in self._ODD_BREAKS):
+            parts = data.split(b"\n")
+            if parts and parts[-1] == b"":
+                parts.pop()
+            offsets = (array("Q", accumulate(map(len, parts), initial=0)), len(parts), len(data))
+        del data
+        cache[key] = offsets
+        while len(cache) > 4:
+            cache.popitem(last=False)
+        return offsets
 
     @staticmethod
     def _flatten_live_flows(raw) -> list:
@@ -1202,6 +1250,24 @@ class GameRefIndex:
                     return val
             return []
         return raw if isinstance(raw, list) else []
+
+    def _protocol_pre(self) -> list:
+        """Per-index lazy precompute: (entry, lower logicalPath, lower commands, unique lower send/listener script paths)."""
+        pre = self.__dict__.get("_protocol_pre_cache")
+        if pre is None:
+            logical: dict[str, str] = {}
+            pre = []
+            for p in self._meta("protocol", []) or []:
+                scripts: set[str] = set()
+                for s in list(p.get("sends") or []) + list(p.get("listeners") or []):
+                    sid = s.get("script", "")
+                    if sid not in logical:
+                        logical[sid] = self._logical(sid).lower()
+                    scripts.add(logical[sid])
+                pre.append((p, str(p.get("logicalPath", "")).lower(),
+                            tuple(str(c).lower() for c in p.get("commands") or []), "\n".join(scripts)))
+            self._protocol_pre_cache = pre
+        return pre
 
     def get_feature_brief(self, query: str, budget_bytes: int = 8000) -> dict:
         """One-shot synthesis for 'how does feature X work': remotes, packets, flows, state keys, anti-cheat, runtime, source slices."""
@@ -1219,22 +1285,23 @@ class GameRefIndex:
         def site(s: dict) -> dict:
             return {"script": lg(s.get("script", "")), "line": int(s.get("line") or 0), "api": str(s.get("api") or "")}
 
+        def top_sites(items) -> list:
+            keyed = ((lg(s.get("script", "")), int(s.get("line") or 0), str(s.get("api") or "")) for s in items)
+            return [{"script": k[0], "line": k[1], "api": k[2]} for k in heapq.nsmallest(8, keyed)]
+
         script_ids: set[str] = set()
         sites_server: list[tuple[str, int]] = []
         sites_send: list[tuple[str, int]] = []
 
         # remotes
         remotes = []
-        for p in self._meta("protocol", []) or []:
+        for p, path_l, cmds_l, scripts_l in self._protocol_pre():
+            if not (q in path_l or any(q in c for c in cmds_l) or (q in scripts_l if "\n" not in q else any(q in c for c in scripts_l.split("\n")))):
+                continue
             sends = p.get("sends") or []
             listeners = p.get("listeners") or []
-            hit = q in str(p.get("logicalPath", "")).lower() or any(q in str(c).lower() for c in p.get("commands") or [])
-            if not hit:
-                hit = any(q in lg(s.get("script", "")).lower() for s in list(sends) + list(listeners))
-            if not hit:
-                continue
-            sends_s = sorted((site(s) for s in sends), key=lambda x: (x["script"], x["line"], x["api"]))
-            lis_s = sorted((site(s) for s in listeners), key=lambda x: (x["script"], x["line"], x["api"]))
+            sends_s = top_sites(sends)
+            lis_s = top_sites(listeners)
             remotes.append({
                 "logicalPath": p.get("logicalPath"),
                 "className": p.get("className"),

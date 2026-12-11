@@ -2214,6 +2214,48 @@ return Sched
             if idx2._db:
                 idx2._db.close()
 
+    def test_feature_brief_identical_after_line_offset_cache(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_query_pkg.index import GameRefIndex, MAX_SLICE_LINES
+        body = "".join(f"local v{i} = {i} -- filler é line\r\n" for i in range(400))
+        body += 'local Action = game:GetService("ReplicatedStorage").Remotes.Action\r\nAction:FireServer("Zorblax", 1)\r\nreturn {}'
+        self.fixture.add("bigcrlf", "BigCrlf", "specials", body, "LocalScript")
+        self.fixture.add("lfonly", "LfOnly", "specials", "".join(f"-- l{i}\n" for i in range(30)), "ModuleScript")
+        self.fixture.write()
+        self.fixture.graph()
+        idx = GameRefIndex(self.fixture.root, fast=True)
+        try:
+            first = json.dumps(idx.get_feature_brief("Zorblax"), sort_keys=True)
+            self.assertEqual(first, json.dumps(idx.get_feature_brief("Zorblax"), sort_keys=True))
+            brief = json.loads(first)
+            self.assertTrue(brief["sourceSlices"])
+            for sid in ("bigcrlf", "lfonly"):
+                node = idx._match_scripts(sid, limit=1)[0]
+                path = idx._safe_readable_path(node.get("readableFile"))
+
+                def oracle(start, end):
+                    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[idx.header_lines:]
+                    total = len(lines)
+                    s = max(1, int(start))
+                    e = min(total, max(s, min(int(end), s + MAX_SLICE_LINES - 1)))
+                    if total == 0 or s > total:
+                        return None
+                    return {"script": node["logicalPath"], "startLine": s, "endLine": e,
+                            "text": "\n".join(f"{ln:5d}: {lines[ln - 1][:200]}" for ln in range(s, e + 1))}
+
+                total = len(path.read_text(encoding="utf-8").splitlines()) - idx.header_lines
+                for start, end in ((-2, 4), (1, 5), (total // 2, total // 2 + 8), (total - 3, total + 5), (total, total),
+                                   (total + 1, total + 9), (total + 50, total + 60), (3, 3 + MAX_SLICE_LINES + 20)):
+                    self.assertEqual(idx._read_lines_light(sid, start, end), oracle(start, end), (sid, start, end))
+            self.assertIsNotNone(idx._line_offsets(path))
+            # the slice cited by the brief matches a manual splitlines slice
+            sl = brief["sourceSlices"][0]
+            node = idx._match_scripts("bigcrlf", limit=1)[0]
+            lines = idx._safe_readable_path(node.get("readableFile")).read_text(encoding="utf-8").splitlines()[idx.header_lines:]
+            self.assertEqual(sl["text"], "\n".join(f"{ln:5d}: {lines[ln - 1][:200]}" for ln in range(sl["startLine"], sl["endLine"] + 1)))
+        finally:
+            if idx._db:
+                idx._db.close()
 
     def test_live_exporter_wire_format_gamecontext(self):
         # tests/fixtures/live_game_context.json is a trimmed slice of gameContext written by the real Luau exporter
