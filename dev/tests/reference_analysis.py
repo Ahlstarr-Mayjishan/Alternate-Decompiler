@@ -2317,6 +2317,129 @@ return Sched
         self.assertIs(mcp_mod._fit_budget({"x": [1, 2]}, 24000)["x"] and mcp_mod._fit_budget(before["c"], 10**9), before["c"])
         self.assertIn("_budget", mcp_mod._fit_budget(list(range(20000)), 24000))
 
+    def test_fit_budget_matches_reference_implementation(self):
+        import copy
+        import random
+        if str(ROOT / "scripts") not in sys.path:
+            sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_query_pkg import mcp as mcp_mod
+        from potassium_ref_query_pkg.index import GameRefIndex
+
+        def _old_fit_budget(data, max_bytes=mcp_mod.MAX_RESPONSE_BYTES):
+            original = mcp_mod._json_bytes(data)
+            if original <= max_bytes:
+                return data
+            note = {"truncated": True, "originalBytes": original, "maxBytes": max_bytes, "hint": mcp_mod._BUDGET_HINT}
+            target = max_bytes - mcp_mod._json_bytes({"result": None, "_budget": note}) - 8
+            holder = {"r": copy.deepcopy(data)}
+            size = original
+            while size > target:
+                hit = mcp_mod._longest_list(holder["r"])
+                if hit is None:
+                    break
+                parent, key, n = hit
+                container = holder if parent is None else parent
+                k = "r" if parent is None else key
+                container[k] = container[k][: (n + 1) // 2]
+                size = mcp_mod._json_bytes(holder["r"])
+            for cap in (400, 120):
+                if size <= target:
+                    break
+                mcp_mod._truncate_strings(holder, cap)
+                size = mcp_mod._json_bytes(holder["r"])
+            while size > target:
+                root = holder["r"]
+                if isinstance(root, dict):
+                    cands = [(k, v) for k, v in root.items() if isinstance(v, (list, dict))]
+                elif isinstance(root, list):
+                    cands = [(i, v) for i, v in enumerate(root) if isinstance(v, (list, dict))]
+                else:
+                    cands = []
+                if not cands:
+                    holder["r"] = "<omitted: %d bytes>" % size
+                    break
+                sized = [(mcp_mod._json_bytes(v), str(k), k) for k, v in cands]
+                nbytes, _, key = max(sized, key=lambda t: (t[0], t[1]))
+                root[key] = "<omitted: %d bytes>" % nbytes
+                size = mcp_mod._json_bytes(root)
+            out = holder["r"]
+            if isinstance(out, dict):
+                out["_budget"] = note
+                return out
+            return {"result": out, "_budget": note}
+
+        def check(data, max_bytes):
+            before = copy.deepcopy(data)
+            new = mcp_mod._fit_budget(data, max_bytes)
+            self.assertEqual(data, before, "input must not be mutated")
+            old = _old_fit_budget(data, max_bytes)
+            self.assertEqual(mcp_mod._json_bytes(new), mcp_mod._json_bytes(old))
+            self.assertEqual(json.dumps(new, ensure_ascii=False), json.dumps(old, ensure_ascii=False))
+
+        check({"a": [{"name": f"item{i}", "text": "y" * 200, "tags": [str(j) for j in range(10)]} for i in range(300)],
+               "b": ["z" * 1000, "w" * 1000], "c": {"k": list(range(5000))}, "d": 7}, 24000)
+        check({"m": {"x": [{"q": [{"s": "t" * 50} for _ in range(40)], "u": "v" * 900} for _ in range(60)]}, "z": ["a" * 5000]}, 3000)
+        check(list(range(20000)), 24000)
+        check("s" * 50000, 24000)
+        check({"only": "s" * 50000}, 24000)
+
+        rng = random.Random(7)
+
+        def gen(depth):
+            kind = rng.random()
+            if depth <= 0 or kind < 0.3:
+                return rng.choice([rng.randint(-5, 10 ** 6), "w" * rng.randint(0, 700), None, True, 1.5, "\u00e9\u4e2d" * rng.randint(0, 40)])
+            if kind < 0.65:
+                return [gen(depth - 1) for _ in range(rng.randint(0, 30))]
+            return {rng.choice(["a", "b", "c", "k1", "k10", "z", "m"]) + str(rng.randint(0, 20)): gen(depth - 1) for _ in range(rng.randint(0, 8))}
+
+        for _ in range(100):
+            check(gen(rng.randint(2, 5)), rng.choice([800, 2000, 6000, 24000]))
+
+        self.fixture.add("fit_a", "FitA", "specials", 'local R = game.ReplicatedStorage.Remotes.R1\nR:FireServer("Cmd", 1)\nreturn {}\n', "LocalScript")
+        self.fixture.write()
+        self.fixture.graph()
+        idx = GameRefIndex(self.fixture.root, fast=True)
+        try:
+            for name, args in (("get_mechanics", {"limit": 100}), ("get_protocol", {"kind": "remote", "limit": 100})):
+                res = mcp_mod._dispatch_tool(idx, name, args)
+                check(res, 24000)
+                check(res, 700)
+        finally:
+            if idx._db:
+                idx._db.close()
+
+    def test_search_scripts_sqlite_path_matches_full_graph(self):
+        if str(ROOT / "scripts") not in sys.path:
+            sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_query_pkg.index import GameRefIndex
+        self.fixture.add("srch_a", "SrchA", "specials", 'local R = game.ReplicatedStorage.Remotes.R1\nR:FireServer("Cmd", 1)\nreturn {}\n', "LocalScript")
+        self.fixture.add("srch_b", "SrchB", "specials", 'local x = 1\nprint("FireServer here")\nreturn x\n', "ModuleScript")
+        self.fixture.write()
+        self.fixture.graph()
+        fast = GameRefIndex(self.fixture.root, fast=True)
+        full = GameRefIndex(self.fixture.root, fast=False)
+        try:
+            self.assertIsNotNone(fast._db)
+            for pat in ("ZZZ_no_such_text_ZZZ", "NoSuchTextQQ", "FireServer", "return", r"Cmd\W", "print"):
+                for ic in (True, False):
+                    a = fast.search_scripts(pat, limit=25, ignore_case=ic)
+                    b = full.search_scripts(pat, limit=25, ignore_case=ic)
+                    self.assertEqual(json.dumps(a, sort_keys=True), json.dumps(b, sort_keys=True), pat)
+                    if pat.startswith(("ZZZ", "NoSuch")):
+                        self.assertEqual(a["count"], 0)
+                        self.assertFalse(fast._full_loaded, "a miss on the sqlite index must not load graph.json")
+            self.assertGreater(fast.search_scripts("FireServer")["count"], 0)
+            self.assertEqual(fast.search_scripts("FireServer", limit=1), full.search_scripts("FireServer", limit=1))
+            # Cached repeat reads give the same answer.
+            self.assertEqual(fast.search_scripts("FireServer"), full.search_scripts("FireServer"))
+            # Path safety is lexical but must still refuse anything outside _ref.
+            for bad in ("../graph.json", "readable/../graph.json", "..\\graph.json", "/graph.json", "C:/Windows/win.ini", "readable\\..\\..\\x", ""):
+                self.assertIsNone(fast._safe_readable_path(bad), bad)
+        finally:
+            if fast._db:
+                fast._db.close()
+
     def test_live_exporter_wire_format_gamecontext(self):
         # tests/fixtures/live_game_context.json is a trimmed slice of gameContext written by the real Luau exporter
         # on a live Roblox client; every key it carries must be consumed by the Python analyzer without error.

@@ -194,10 +194,44 @@ class GameRefIndex:
     def _safe_readable_path(self, rel: str | None) -> Path | None:
         if not rel:
             return None
-        path = (self.ref / rel).resolve()
-        if not path.is_relative_to(self.ref) or not path.is_file():
+        if not isinstance(rel, str) or "\x00" in rel or ":" in rel or rel.startswith(("/", "\\")):
+            return None
+        parts = [p for p in rel.replace("\\", "/").split("/") if p not in ("", ".")]
+        if not parts or any(p == ".." for p in parts):
+            return None
+        path = self.ref.joinpath(*parts)
+        try:
+            if not path.is_file():
+                return None
+        except OSError:
             return None
         return path
+
+    _TEXT_CACHE_MAX = 64 * 1024 * 1024
+
+    def _read_text_cached(self, path: Path, want_lower: bool = False):
+        """Return (text, lowered_or_None); lowered only for pure-ASCII text when requested. Bounded LRU by chars."""
+        cache = self.__dict__.setdefault("_text_cache", collections.OrderedDict())
+        key = str(path)
+        ent = cache.get(key)
+        if ent is None:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            ent = [text, None, text.isascii()]
+            if len(text) <= self._TEXT_CACHE_MAX:
+                cache[key] = ent
+                self._text_cache_bytes = self.__dict__.get("_text_cache_bytes", 0) + len(text)
+        else:
+            cache.move_to_end(key)
+        if want_lower and ent[2] and ent[1] is None:
+            ent[1] = ent[0].lower()
+            if key in cache:
+                self._text_cache_bytes += len(ent[1])
+        total = self.__dict__.get("_text_cache_bytes", 0)
+        while total > self._TEXT_CACHE_MAX and len(cache) > 1:
+            _, old = cache.popitem(last=False)
+            total -= len(old[0]) + (len(old[1]) if old[1] is not None else 0)
+        self._text_cache_bytes = total
+        return ent[0], ent[1]
 
     def _match_scripts(self, query: str, limit: int = 10) -> list[dict]:
         q = query.strip().lower()
@@ -609,21 +643,49 @@ class GameRefIndex:
         except re.error as err:
             raise QueryError(f"Invalid regex pattern: {err}") from err
         hits = []
-        for sid in sorted(self.scripts):
-            node = self.nodes.get(sid)
+        ok_paths = self.__dict__.setdefault("_ok_paths", {})
+        needle = pattern
+        literal = not any(ch in ".^$*+?{}[]\\|()" for ch in pattern)
+        lit_ci = literal and ignore_case and pattern.isascii()
+        lit_cs = literal and not ignore_case
+        needle_l = pattern.lower()
+        use_db =self._db is not None and not self._full_loaded
+        if use_db:
+            rows = self._db.execute("SELECT id, node_json FROM scripts").fetchall()
+            rows.sort(key=lambda r: r[0])
+            entries = ((sid, json.loads(nj)) for sid, nj in rows)
+        else:
+            entries = ((sid, self.nodes.get(sid)) for sid in sorted(self.scripts))
+        for sid, node in entries:
             if not node or node.get("sourceMissing"):
                 continue
-            path = self._safe_readable_path(node.get("readableFile"))
+            rel = node.get("readableFile")
+            path = ok_paths.get(rel)  # validated + existing earlier; the index is immutable per generation
             if path is None:
+                path = self._safe_readable_path(rel)
+                if path is None:
+                    continue
+                if isinstance(rel, str):
+                    ok_paths[rel] = path
+            text, lowered =self._read_text_cached(path, want_lower=lit_ci)
+            # Literal-pattern prefilters only ever skip files that cannot match (rx still confirms every hit).
+            if lit_ci and lowered is not None and needle_l not in lowered:
                 continue
-            text = path.read_text(encoding="utf-8", errors="replace")
+            if lit_cs and needle not in text:
+                continue
             if not rx.search(text):
                 continue
             lines = text.splitlines()
             body = lines[self.header_lines:]
+            an = None
             for idx, line in enumerate(body, 1):
                 if rx.search(line):
-                    an = self.scripts[sid]
+                    if an is None:
+                        if use_db:
+                            row = self._db.execute("SELECT script_json FROM scripts WHERE id = ?", (sid,)).fetchone()
+                            an = json.loads(row[0]) if row else {}
+                        else:
+                            an = self.scripts[sid]
                     hits.append({
                         "script": node["logicalPath"],
                         "readableFile": node["readableFile"],

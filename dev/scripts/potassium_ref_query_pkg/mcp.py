@@ -1,5 +1,6 @@
 """Zero-dependency Stdio MCP Server (JSON-RPC 2.0, newline & Content-Length framing)."""
 from __future__ import annotations
+import heapq
 import json
 import os
 from pathlib import Path
@@ -470,17 +471,85 @@ def _fit_budget(data, max_bytes: int = MAX_RESPONSE_BYTES):
     import copy
     note = {"truncated": True, "originalBytes": original, "maxBytes": max_bytes, "hint": _BUDGET_HINT}
     target = max_bytes - _json_bytes({"result": None, "_budget": note}) - 8
-    holder = {"r": copy.deepcopy(data)}
     size = original
-    while size > target:  # phase 1: halve the longest list
-        hit = _longest_list(holder["r"])
-        if hit is None:
-            break
-        parent, key, n = hit
-        container = holder if parent is None else parent
-        k = "r" if parent is None else key
-        container[k] = container[k][: (n + 1) // 2]
-        size = _json_bytes(holder["r"])
+    # Phase 1 (same decisions as repeatedly halving _longest_list, but one structure walk, a heap for the
+    # longest list, copy-on-write along cut paths and delta size tracking).
+    objs: list = []
+    parents: list = []
+    keys: list = []
+    is_list: list = []
+    lens: list = []
+    cur: list = []
+    owned: list = []
+    heap: list = []
+    stack = [(-1, None, data)] if isinstance(data, (list, dict)) else []
+    while stack:
+        par, key, node = stack.pop()
+        idx = len(objs)
+        objs.append(node)
+        parents.append(par)
+        keys.append(key)
+        cur.append(node)
+        owned.append(False)
+        if isinstance(node, list):
+            n = len(node)
+            is_list.append(True)
+            lens.append(n)
+            if n > 1:
+                heap.append((-n, idx))
+            children = [(idx, i, v) for i, v in enumerate(node) if isinstance(v, (list, dict))]
+        else:
+            is_list.append(False)
+            lens.append(0)
+            children = [(idx, k, node[k]) for k in sorted(node, key=str) if isinstance(node[k], (list, dict))]
+        stack.extend(reversed(children))
+    heapq.heapify(heap)
+
+    def own(i):
+        if owned[i]:
+            return
+        p = parents[i]
+        if p >= 0:
+            own(p)
+        c = cur[i]
+        c = list(c) if is_list[i] else dict(c)
+        cur[i] = c
+        owned[i] = True
+        if p >= 0:
+            cur[p][keys[i]] = c
+
+    while size > target and heap:
+        negn, idx = heapq.heappop(heap)
+        p, k = parents[idx], keys[idx]
+        alive = True
+        while p >= 0:  # a list cut earlier may have dropped an ancestor element
+            if is_list[p] and k >= lens[p]:
+                alive = False
+                break
+            k, p = keys[p], parents[p]
+        if not alive:
+            continue
+        n = -negn
+        m = (n + 1) // 2
+        before = _json_bytes(cur[idx])
+        new = cur[idx][:m]
+        p = parents[idx]
+        if p >= 0:
+            own(p)
+            cur[p][keys[idx]] = new
+        cur[idx] = new
+        owned[idx] = True
+        lens[idx] = m
+        size += _json_bytes(new) - before
+        if m > 1:
+            heapq.heappush(heap, (-m, idx))
+    if not objs or not any(owned):
+        holder = {"r": copy.deepcopy(data)}
+    else:
+        own(0)
+        holder = {"r": cur[0]}
+        if size > target:  # phases 2/3 mutate in place: give them a private deep copy
+            holder = {"r": copy.deepcopy(cur[0])}
     for cap in (400, 120):  # phase 2: shorten long strings
         if size <= target:
             break
