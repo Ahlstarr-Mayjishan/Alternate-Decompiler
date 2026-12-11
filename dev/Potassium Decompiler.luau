@@ -21,17 +21,28 @@ local function normalizeDecompileMode(value)
 	end
 	return "auto"
 end
+-- Numeric options are clamped; non-numbers and NaN fall back to the default.
+local function numberOption(value, default, low, high)
+	if type(value) ~= "number" or value ~= value then
+		return default
+	end
+	return math.clamp(value, low, high)
+end
 local CONFIG = {
 	OutputFormat = options.OutputFormat,
 	Headless = options.Headless == true,
 	OutputRoot = options.OutputRoot or ("potassium_export_" .. tostring(game.PlaceId)),
-	YieldEvery = options.YieldEvery or 8,
-	CooldownSeconds = type(options.CooldownSeconds) == "number" and math.max(options.CooldownSeconds, 0) or 0,
-	FrameBudgetMs = math.clamp(type(options.FrameBudgetMs) == "number" and options.FrameBudgetMs or 8, 2, 20),
+	YieldEvery = math.floor(numberOption(options.YieldEvery, 8, 1, 1000)),
+	CooldownSeconds = numberOption(options.CooldownSeconds, 0, 0, 60),
+	FrameBudgetMs = numberOption(options.FrameBudgetMs, 8, 2, 20),
 	VerifySeconds = options.VerifySeconds or 30,
 	Root = options.Root or game,
 	DecompileMode = normalizeDecompileMode(options.DecompileMode),
-	DegradeAfterFailures = type(options.DegradeAfterFailures) == "number" and options.DegradeAfterFailures or 12,
+	DegradeAfterFailures = math.floor(numberOption(options.DegradeAfterFailures, 12, 1, 1000)),
+	-- While degraded, one real native decompile (probe) runs every ProbeEvery eligible scripts.
+	ProbeEvery = math.floor(numberOption(options.ProbeEvery, 25, 1, 10000)),
+	-- Compile each new unique source with loadstring (never run) to measure parse success.
+	ParseCheck = options.ParseCheck ~= false,
 	DumpBytecodeOnFailure = options.DumpBytecodeOnFailure ~= false,
 	SnapshotModules = options.SnapshotModules ~= false,
 	SnapshotModuleLimit = type(options.SnapshotModuleLimit) == "number" and options.SnapshotModuleLimit or 40,
@@ -63,11 +74,55 @@ local api = {
 		else getupvalues,
 	islclosure = islclosure,
 	saveinstance = options.SaveInstance or saveinstance,
+	loadstring = loadstring,
 }
 local function available(value)
 	return type(value) == "function"
 end
 local HttpService = game:GetService("HttpService")
+-- Step timers: plain numbers only (ms and call counts), no per-call allocation.
+local stepMs, stepCalls = {}, {}
+local STEP_KEYS = {
+	"hash",
+	"sourceRead",
+	"bytecodeFetch",
+	"decompile",
+	"parseCheck",
+	"utf8Check",
+	"closureFallback",
+	"yieldWait",
+	"loopTotal",
+	"serialize",
+	"fileWrite",
+}
+local function resetTimers()
+	for _, key in ipairs(STEP_KEYS) do
+		stepMs[key] = 0
+		stepCalls[key] = 0
+	end
+end
+resetTimers()
+local function addStep(key, startedAt)
+	stepMs[key] += (os.clock() - startedAt) * 1000
+	stepCalls[key] += 1
+end
+local function timedWriter(name)
+	local inner = api[name]
+	if type(inner) ~= "function" then
+		return
+	end
+	api[name] = function(...)
+		local startedAt = os.clock()
+		local ok, first, second = pcall(inner, ...)
+		addStep("fileWrite", startedAt)
+		if not ok then
+			error(first, 0)
+		end
+		return first, second
+	end
+end
+timedWriter("writefile")
+timedWriter("makefolder")
 local executorName, executorVersion = "Unknown executor", "unknown"
 if available(api.identifyexecutor) then
 	local ok, n, v = pcall(api.identifyexecutor)
@@ -251,11 +306,13 @@ local function sanitizeForJson(value, depth, seenTables)
 	return out
 end
 local function encodeJsonSafe(value)
+	local startedAt = os.clock()
 	local ok, encoded = pcall(HttpService.JSONEncode, HttpService, value)
-	if ok and type(encoded) == "string" then
-		return encoded
+	if not (ok and type(encoded) == "string") then
+		encoded = HttpService:JSONEncode(sanitizeForJson(value, 0, {}))
 	end
-	return HttpService:JSONEncode(sanitizeForJson(value, 0, {}))
+	addStep("serialize", startedAt)
+	return encoded
 end
 local function arrayJson(items)
 	local encoded = {}
@@ -413,6 +470,7 @@ local function collect(outputDirectory)
 			{ nodeId = node.id, name = node.name, className = node.className, robloxPath = fullName(instance) }
 		)
 	end
+	resetTimers()
 	local stats = {
 		discovered = #scripts,
 		decompiled = 0,
@@ -424,6 +482,23 @@ local function collect(outputDirectory)
 		decompileFailed = 0,
 		invalidSource = 0,
 		uniqueSources = 0,
+		-- readable = real Script.Source only; closure-fallback stubs are counted separately.
+		closureFallback = 0,
+		cacheHits = 0,
+		-- Parse check (loadstring compile, never executed), counted per script that has source.
+		parseChecked = 0,
+		parseFailed = 0,
+		parseUnchecked = 0,
+		parseCheck = "disabled",
+		degradeEpisodes = 0,
+		degradedSkipped = 0,
+		probeAttempts = 0,
+		probeRecoveries = 0,
+		probeEvery = CONFIG.ProbeEvery,
+		missingGroups = {},
+		bytes = { bytecode = 0, source = 0 },
+		timing = stepMs,
+		timingCalls = stepCalls,
 		bytecodeDumped = 0,
 		bytecodeAttached = 0,
 		decompileMode = CONFIG.DecompileMode,
@@ -490,8 +565,73 @@ local function collect(outputDirectory)
 		end
 		return dumpedBytecodeByKey[safeKey]
 	end
-	local degradedToBytecode = CONFIG.DecompileMode == "bytecode"
+	local explicitBytecode = CONFIG.DecompileMode == "bytecode"
+	-- Auto-degrade: a sliding window of the last 40 native attempts (non-empty bytecode only).
+	-- Enter when consecutive failures >= DegradeAfterFailures and window failure rate >= 0.75;
+	-- while degraded, one probe per ProbeEvery eligible scripts; a successful probe exits.
+	local degradeEnabled = CONFIG.DecompileMode == "auto" and outputDirectory ~= nil
+	local degraded = false
 	local consecutiveBytecodeFailures = 0
+	local eligibleWhileDegraded = 0
+	local WINDOW_SIZE = 40
+	local windowFails, windowPos, windowCount, windowFailSum = {}, 0, 0, 0
+	local function windowReset()
+		table.clear(windowFails)
+		windowPos, windowCount, windowFailSum = 0, 0, 0
+	end
+	local function windowPush(failedAttempt)
+		local slot = windowPos % WINDOW_SIZE + 1
+		if windowCount == WINDOW_SIZE then
+			windowFailSum -= windowFails[slot]
+		else
+			windowCount += 1
+		end
+		local value = if failedAttempt then 1 else 0
+		windowFails[slot] = value
+		windowFailSum += value
+		windowPos = slot
+	end
+	local function recordNativeAttempt(success)
+		windowPush(not success)
+		if success then
+			consecutiveBytecodeFailures = 0
+			if degraded then
+				degraded = false
+				eligibleWhileDegraded = 0
+				windowReset()
+				windowPush(false)
+				stats.probeRecoveries += 1
+				warn("[AHL Exporter] Probe decompile succeeded; leaving bytecode-only degraded mode.")
+			end
+		else
+			consecutiveBytecodeFailures += 1
+			if
+				not degraded
+				and consecutiveBytecodeFailures >= CONFIG.DegradeAfterFailures
+				and windowFailSum / windowCount >= 0.75
+			then
+				degraded = true
+				eligibleWhileDegraded = 0
+				stats.degradedToBytecode = true
+				stats.degradeEpisodes += 1
+				warn(
+					("[AHL Exporter] Native decompile failed %d times in a row (%d/%d recent); degrading to fast bytecode dump for offline Tovek, probing every %d scripts."):format(
+						consecutiveBytecodeFailures,
+						windowFailSum,
+						windowCount,
+						CONFIG.ProbeEvery
+					)
+				)
+			end
+		end
+	end
+	local parseEnabled = CONFIG.ParseCheck and available(api.loadstring)
+	local parseThrows = 0
+	local parseState, parseErrors = {}, {}
+	stats.parseCheck = if not CONFIG.ParseCheck
+		then "disabled"
+		elseif available(api.loadstring) then "loadstring"
+		else "unavailable"
 	status(
 		("Found %d game scripts, %d remotes; excluded %d Roblox system scripts"):format(
 			#scripts,
@@ -501,7 +641,9 @@ local function collect(outputDirectory)
 		0
 	)
 	local sources, sourceByText, hashCache, records = {}, {}, {}, {}
-	local frameStart = os.clock()
+	local clock = os.clock
+	local loopStart = clock()
+	local frameStart = loopStart
 	for index, instance in ipairs(scripts) do
 		local node = hierarchyNode(instance)
 		local props = {}
@@ -521,14 +663,18 @@ local function collect(outputDirectory)
 		if next(props) then
 			node.properties = props
 		end
+		local serverish = node.className == "Script"
+			and (props.RunContext == nil or props.RunContext == "Legacy" or props.RunContext == "Server")
 		local hash
 		if available(api.getscripthash) then
+			local startedAt = clock()
 			local hashed, value = pcall(api.getscripthash, instance)
+			addStep("hash", startedAt)
 			if hashed and type(value) == "string" and #value > 0 then
 				hash = value
 			end
 		end
-		local source, reason, method, sourceStatus
+		local source, reason, method, sourceStatus, originalMethod, missingGroup
 		local rawBytecode, bytecodeFetched = nil, false
 		local function fetchBytecode()
 			if bytecodeFetched then
@@ -536,90 +682,130 @@ local function collect(outputDirectory)
 			end
 			bytecodeFetched = true
 			if available(api.getscriptbytecode) then
+				local startedAt = clock()
 				local fetched, bytecode = pcall(api.getscriptbytecode, instance)
+				addStep("bytecodeFetch", startedAt)
 				if fetched and type(bytecode) == "string" then
 					rawBytecode = bytecode
+					stats.bytes.bytecode += #bytecode
 				end
 			end
 			return rawBytecode
 		end
-		if hash and hashCache[hash] then
-			source = hashCache[hash]
+		local cached = if hash then hashCache[hash] else nil
+		if cached then
+			source = cached.source
 			method = "cached"
+			originalMethod = cached.method
+			stats.cacheHits += 1
 		else
+			local startedAt = clock()
 			local value = property(instance, "Source")
+			addStep("sourceRead", startedAt)
 			-- Replicated Script.Source can be readable but stripped to "".
 			-- A successful property read alone must not claim code recovery.
 			if type(value) == "string" and #value > 0 then
 				source = value
 				method = "readable"
-			elseif degradedToBytecode then
+			elseif explicitBytecode then
 				local bytecode = fetchBytecode()
 				if type(bytecode) == "string" and #bytecode == 0 then
 					reason = "Empty bytecode; no verifiable Source available"
 					sourceStatus = "unavailable"
-				elseif type(bytecode) == "string" and #bytecode > 0 then
-					reason = if CONFIG.DecompileMode == "bytecode"
-						then "Skipped in-game decompile (bytecode-only mode for offline Tovek)"
-						else "Skipped in-game decompile after repeated native failures (bytecode saved for offline Tovek)"
+					missingGroup = "empty_bytecode"
+				elseif type(bytecode) == "string" then
+					reason = "Skipped in-game decompile (bytecode-only mode for offline Tovek)"
 					sourceStatus = "decompile_failed"
+					missingGroup = "bytecode_only_skipped"
 				else
 					reason = "Source inaccessible and getscriptbytecode unavailable"
 					sourceStatus = "unavailable"
+					missingGroup = "no_getscriptbytecode"
 				end
 			elseif available(api.decompile) then
 				local bytecode = fetchBytecode()
-				local emptyBytecode = type(bytecode) == "string" and #bytecode == 0
-				if emptyBytecode then
+				local hasBytecode = type(bytecode) == "string" and #bytecode > 0
+				if type(bytecode) == "string" and #bytecode == 0 then
 					reason = "Empty bytecode; no verifiable Source available"
 					sourceStatus = "unavailable"
+					missingGroup = "empty_bytecode"
 				else
-					local decoded, result = pcall(api.decompile, instance)
-					if decoded and type(result) == "string" and #result > 0 and not failureText(result) then
-						source = result
-						method = "decompiled"
-						consecutiveBytecodeFailures = 0
-					else
-						reason = tostring(result)
-						sourceStatus = "decompile_failed"
-						if
-							CONFIG.DecompileMode == "auto"
-							and outputDirectory ~= nil
-							and type(bytecode) == "string"
-							and #bytecode > 0
-						then
-							consecutiveBytecodeFailures += 1
-							if consecutiveBytecodeFailures >= CONFIG.DegradeAfterFailures then
-								degradedToBytecode = true
-								stats.degradedToBytecode = true
-								warn(
-									("[AHL Exporter] Native decompile failed %d times in a row with valid bytecode; switching remaining scripts to fast bytecode dump for offline Tovek."):format(
-										consecutiveBytecodeFailures
-									)
-								)
+					local attempt = true
+					if degraded then
+						if hasBytecode then
+							eligibleWhileDegraded += 1
+							if eligibleWhileDegraded % CONFIG.ProbeEvery == 0 then
+								stats.probeAttempts += 1
+							else
+								attempt = false
 							end
+						else
+							attempt = false
 						end
 					end
-					if CONFIG.CooldownSeconds > 0 then
-						task.wait(CONFIG.CooldownSeconds)
+					if attempt then
+						local decompileStart = clock()
+						local decoded, result = pcall(api.decompile, instance)
+						addStep("decompile", decompileStart)
+						if decoded and type(result) == "string" and #result > 0 and not failureText(result) then
+							source = result
+							method = "decompiled"
+							if degradeEnabled and hasBytecode then
+								recordNativeAttempt(true)
+							end
+						else
+							reason = tostring(result)
+							sourceStatus = "decompile_failed"
+							missingGroup = "decompile_error"
+							if degradeEnabled and hasBytecode then
+								recordNativeAttempt(false)
+							end
+						end
+						if CONFIG.CooldownSeconds > 0 then
+							local waitStart = clock()
+							task.wait(CONFIG.CooldownSeconds)
+							addStep("yieldWait", waitStart)
+						end
+					else
+						stats.degradedSkipped += 1
+						if hasBytecode then
+							reason =
+								"Skipped in-game decompile after repeated native failures (bytecode saved for offline Tovek)"
+							sourceStatus = "decompile_failed"
+							missingGroup = "bytecode_only_skipped"
+						else
+							reason = "Source inaccessible and getscriptbytecode unavailable"
+							sourceStatus = "unavailable"
+							missingGroup = "no_getscriptbytecode"
+						end
 					end
 				end
 			else
 				sourceStatus = "unavailable"
+				missingGroup = "empty_source_no_decompiler"
 				reason =
 					"Source inaccessible or empty: provide executor decompile (not a UNC/sUNC standard) or nonempty Script.Source"
 			end
 			if source and hash then
-				hashCache[hash] = source
+				hashCache[hash] = { source = source, method = method }
 			end
 		end
-		if source and not validUtf8(source) then
-			source = nil
-			reason = "Returned source is not valid UTF-8"
-			sourceStatus = "invalid_source"
-			if hash then
-				hashCache[hash] = nil
+		if source and not cached then
+			local startedAt = clock()
+			local valid = validUtf8(source)
+			addStep("utf8Check", startedAt)
+			if not valid then
+				source = nil
+				reason = "Returned source is not valid UTF-8"
+				sourceStatus = "invalid_source"
+				missingGroup = "invalid_utf8"
+				if hash then
+					hashCache[hash] = nil
+				end
 			end
+		end
+		if not source and sourceStatus == "unavailable" and serverish then
+			missingGroup = "server_script_no_client_bytecode"
 		end
 		local attachedBytecodePath
 		if (not source and CONFIG.DumpBytecodeOnFailure) or CONFIG.DumpBytecodeAlways then
@@ -642,6 +828,7 @@ local function collect(outputDirectory)
 			and type(debug) == "table"
 			and type(debug.getconstants) == "function"
 		then
+			local startedAt = clock()
 			local okCl, cl = pcall(api.getscriptclosure, instance)
 			if okCl and type(cl) == "function" then
 				local okConsts, consts = pcall(debug.getconstants, cl)
@@ -672,10 +859,13 @@ local function collect(outputDirectory)
 							.. "\nreturn nil\n"
 						method = "closure-fallback"
 						reason = nil
+						missingGroup = nil
 					end
 				end
 			end
+			addStep("closureFallback", startedAt)
 		end
+		local parseOk, parseError
 		if source then
 			local sourceId = sourceByText[source]
 			if sourceId then
@@ -686,19 +876,61 @@ local function collect(outputDirectory)
 				table.insert(sources, { id = sourceId, source = source })
 				sourceByText[source] = sourceId
 				stats.uniqueSources += 1
-				if method == "decompiled" then
+				stats.bytes.source += #source
+				local counted = if method == "cached" then originalMethod else method
+				if counted == "decompiled" then
 					stats.decompiled += 1
+				elseif counted == "closure-fallback" then
+					stats.closureFallback += 1
 				else
 					stats.readable += 1
 				end
 				node.status = method
+				-- Parse check: compile only (never call the result); stubs are not real decompiler output.
+				if parseEnabled and counted ~= "closure-fallback" then
+					local startedAt = clock()
+					local okParse, compiled, compileError = pcall(api.loadstring, source, "=potassium_parsecheck")
+					addStep("parseCheck", startedAt)
+					if okParse then
+						parseThrows = 0
+						if type(compiled) == "function" then
+							parseState[sourceId] = true
+						elseif type(compileError) == "string" then
+							parseState[sourceId] = false
+							parseErrors[sourceId] = safeJsonString(compileError:match("^[^\r\n]*") or compileError, 240)
+						end
+					else
+						parseThrows += 1
+						if parseThrows >= 3 then
+							parseEnabled = false
+							stats.parseCheck = "disabled-after-errors"
+						end
+					end
+				end
 			end
 			node.sourceId = sourceId
+			parseOk = parseState[sourceId]
+			parseError = parseErrors[sourceId]
+			node.parseOk, node.parseError = parseOk, parseError
+			node.method = method
+			node.originalMethod = originalMethod
+			if parseOk == nil then
+				stats.parseUnchecked += 1
+			else
+				stats.parseChecked += 1
+				if not parseOk then
+					stats.parseFailed += 1
+				end
+			end
 		else
 			node.status = "failed"
 			node.sourceStatus = sourceStatus
 			node.error = reason
+			node.missingGroup = missingGroup
 			stats.failed += 1
+			if missingGroup then
+				stats.missingGroups[missingGroup] = (stats.missingGroups[missingGroup] or 0) + 1
+			end
 			if sourceStatus == "unavailable" then
 				stats.sourceUnavailable += 1
 			elseif sourceStatus == "decompile_failed" then
@@ -716,28 +948,55 @@ local function collect(outputDirectory)
 			error = reason,
 			robloxPath = if source then nil else fullName(instance),
 			runContext = props.RunContext,
+			missingGroup = if source then nil else missingGroup,
+			method = method,
+			originalMethod = originalMethod,
+			parseOk = parseOk,
+			parseError = parseError,
 		})
 		if index % CONFIG.YieldEvery == 0 or index == #scripts then
 			status(
-				("Scripts %d/%d · missing source %d · decompile failed %d · remotes %d"):format(
+				("Scripts %d/%d · no source %d (unavailable %d · decompile failed %d · invalid %d) · parse fail %d · remotes %d"):format(
 					index,
 					#scripts,
 					stats.failed,
+					stats.sourceUnavailable,
 					stats.decompileFailed,
+					stats.invalidSource,
+					stats.parseFailed,
 					#remotes
 				),
 				index / math.max(#scripts, 1)
 			)
 		end
 		if
-			(os.clock() - frameStart) * 1000 >= CONFIG.FrameBudgetMs
+			(clock() - frameStart) * 1000 >= CONFIG.FrameBudgetMs
 			or index == #scripts
 			or (type(source) == "string" and #source > 32768)
 		then
+			local waitStart = clock()
 			task.wait()
-			frameStart = os.clock()
+			addStep("yieldWait", waitStart)
+			frameStart = clock()
 		end
 		-- No failure counter can terminate this loop.
+	end
+	stepMs.loopTotal = (clock() - loopStart) * 1000
+	stepCalls.loopTotal = #scripts
+	do
+		local grouped = 0
+		for _, count in pairs(stats.missingGroups) do
+			grouped += count
+		end
+		if grouped ~= stats.failed then
+			stats.missingGroups.unclassified = stats.failed - grouped
+			warn(
+				("[AHL Exporter] %d of %d scripts without source had no missing-source group; reported as unclassified."):format(
+					stats.failed - grouped,
+					stats.failed
+				)
+			)
+		end
 	end
 	local function safeAttributePreview(value)
 		local kind = typeof(value)
@@ -1957,6 +2216,39 @@ local function savePlace(allowBinary)
 			.. "; check the installed saveinstance API and its options"
 	)
 end
+local function missingGroupSummary(stats)
+	local names = {}
+	for name in pairs(stats.missingGroups or {}) do
+		table.insert(names, name)
+	end
+	table.sort(names)
+	local parts = {}
+	for _, name in ipairs(names) do
+		table.insert(parts, name .. "=" .. tostring(stats.missingGroups[name]))
+	end
+	return table.concat(parts, ",")
+end
+local function timingSummary(stats)
+	local names = {}
+	for _, key in ipairs(STEP_KEYS) do
+		if key ~= "loopTotal" and (stats.timing[key] or 0) > 0 then
+			table.insert(names, key)
+		end
+	end
+	table.sort(names, function(a, b)
+		if stats.timing[a] ~= stats.timing[b] then
+			return stats.timing[a] > stats.timing[b]
+		end
+		return a < b
+	end)
+	local perScript = math.max(stats.discovered, 1)
+	local parts = {}
+	for i = 1, math.min(#names, 5) do
+		local ms = stats.timing[names[i]]
+		table.insert(parts, ("%s %.0fms (%.2f ms/script)"):format(names[i], ms, ms / perScript))
+	end
+	return ("Timing: loop %.0fms · %s"):format(stats.timing.loopTotal or 0, table.concat(parts, " · "))
+end
 local function runExport(format)
 	if not capability.ahl then
 		error("Missing required API: " .. table.concat(capability.missingCore, ", "))
@@ -2041,15 +2333,19 @@ local function runExport(format)
 	else
 		writeAhl(report)
 	end
+	print("[AHL Exporter] " .. timingSummary(report.stats))
+	local groups = missingGroupSummary(report.stats)
 	status(
-		("Saved %s · scripts %d · missing %d (unavailable %d, decompile failed %d, invalid %d) · remotes %d"):format(
+		("Saved %s · scripts %d · no source %d (unavailable %d · decompile failed %d · invalid %d) · parse fail %d · remotes %d%s"):format(
 			report.outputFile,
 			report.stats.discovered,
 			report.stats.failed,
 			report.stats.sourceUnavailable,
 			report.stats.decompileFailed,
 			report.stats.invalidSource,
-			report.remoteCount
+			report.stats.parseFailed,
+			report.remoteCount,
+			if groups ~= "" then " · groups " .. groups else ""
 		),
 		1
 	)
@@ -2057,10 +2353,13 @@ local function runExport(format)
 		local bcSuffix = if report.stats.bytecodeDumped > 0
 			then (" · bytecode " .. tostring(report.stats.bytecodeDumped))
 			else ""
-		uiStatus.Text = ("Scripts %d · missing source %d\nDecompile failed %d · remotes %d%s"):format(
+		uiStatus.Text = ("Scripts %d · no source %d\n(unavailable %d · decompile failed %d · invalid %d) · parse fail %d · remotes %d%s"):format(
 			report.stats.discovered,
 			report.stats.failed,
+			report.stats.sourceUnavailable,
 			report.stats.decompileFailed,
+			report.stats.invalidSource,
+			report.stats.parseFailed,
 			report.remoteCount,
 			bcSuffix
 		)
@@ -2211,6 +2510,10 @@ local function exportWithGuide(format)
 				report.stats.invalidSource
 			)
 		)
+		local groups = missingGroupSummary(report.stats)
+		if groups ~= "" then
+			table.insert(lines, "Missing-source groups: " .. groups .. ".")
+		end
 		table.insert(
 			lines,
 			"Unavailable source means empty bytecode or unreadable `Source` without a decompiler. Node hierarchy and ancestry are always preserved; `stats.failed` keeps the legacy total-missing-source meaning."

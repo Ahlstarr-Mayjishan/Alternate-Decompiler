@@ -65,3 +65,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Release.ps1 -SourceR
 ```
 
 Offline Tovek + fallback chain + auto-update: see `NATIVE-EXPORTER.md` and `START-HERE.txt`.
+
+## Live exporter instrumentation (`Potassium Decompiler.luau`)
+
+- Options (all clamped): `ParseCheck` (default true; compiles each new unique source with `loadstring`, never runs it), `ProbeEvery` (25), `DegradeAfterFailures` (12), `CooldownSeconds`, `FrameBudgetMs`.
+- Degrade: enters when consecutive native failures >= `DegradeAfterFailures` and the last-40 attempt window (non-empty bytecode only) has a failure rate >= 0.75; while degraded one real decompile (probe) runs every `ProbeEvery` eligible scripts and a success exits. `DecompileMode="bytecode"` never probes.
+- Stats: `failed` stays the legacy total of scripts without source (= unavailable + decompileFailed + invalidSource). `missingGroups` partitions it (`server_script_no_client_bytecode`, `empty_bytecode`, `empty_source_no_decompiler`, `no_getscriptbytecode`, `decompile_error`, `bytecode_only_skipped`, `invalid_utf8`, plus `unclassified` only if the sum ever disagrees). `readable` counts real `Script.Source` only; closure stubs are `closureFallback`. `parseChecked/parseFailed/parseUnchecked` are per script with source. `timing`/`timingCalls`/`bytes` hold step timers in ms; `serialize`/`fileWrite` of the final `.ahl` are only complete in the in-memory report (the file is encoded before its own write finishes).
+- Offline test (needs only `luau`): `python tests/exporter_instrumentation.py --luau luau`.

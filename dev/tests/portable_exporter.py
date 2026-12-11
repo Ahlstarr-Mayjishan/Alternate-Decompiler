@@ -62,7 +62,7 @@ status_cases={
  'empty_bytecode_skips_native_decode': 'assert(report.stats.sourceUnavailable==#scripts and report.stats.decompileFailed==0)',
  'invalid_source': 'assert(report.stats.invalidSource==#scripts and report.stats.decompileFailed==0 and report.stats.sourceUnavailable==0)',
  'bytecode_api_failure_falls_back': 'assert(report.stats.decompileFailed==9 and report.stats.sourceUnavailable==0)',
- 'basic_ui': 'local summary=false;for _,o in ipairs(controls) do if o.Text and o.Text:find("Scripts 16 · missing source 9",1,true) and o.Text:find("Decompile failed 9",1,true) then summary=true end end;assert(summary,"Completion summary did not separate missing sources from decompiler failures")',
+ 'basic_ui': 'local summary=false;for _,o in ipairs(controls) do if o.Text and o.Text:find("Scripts 16 · no source 9",1,true) and o.Text:find("decompile failed 9",1,true) then summary=true end end;assert(summary,"Completion summary did not separate missing sources from decompiler failures")',
 }
 cases['mixed_source_outcomes']=(
  '''for i,n in ipairs(scripts) do if i<=3 then n.Source="" end end
@@ -164,7 +164,7 @@ end'''
   r=subprocess.run([a.luau,str(path)],capture_output=True,text=True,encoding='utf-8',timeout=30)
   assert r.returncode==0,(name,r.stdout,r.stderr)
   if name=='reported_counts_synthetic':
-   assert 'scripts 1777 · missing 460 (unavailable 460, decompile failed 0, invalid 0)' in r.stdout
+   assert 'scripts 1777 · no source 460 (unavailable 460 · decompile failed 0 · invalid 0)' in r.stdout
   files=json.loads(next(line[8:] for line in r.stdout.splitlines() if line.startswith('CAPTURE:')))
   if name=='missing_source_classification':
    suspected=json.loads(next(v for k,v in files.items() if k.endswith('/suspected-server.json')))
