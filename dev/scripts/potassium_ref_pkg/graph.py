@@ -7,6 +7,7 @@ import re
 from .analyzer import _clean_inline, build_shared_global_map, _extract_module_dispatcher_behaviors, _extract_module_proxy_behaviors, _extract_module_static_exports, analyze_script
 from .packets import extract_packets
 from .anticheat import build_anti_cheat_map
+from .argtypes import PROVENANCE as ARG_TYPE_PROVENANCE, merge_slot_types
 from .arch_detect import build_unique_remote_name_map, detect_network_architecture, extract_module_oop_remote_wrappers, extract_service_rpc_map
 from .data_schemas import build_data_schemas
 from .model import FORMAT, HEADER_LINES, REMOTES, SCRIPTS, VERSION, RefError, is_roblox_core_segments, no_links, normalize_player_segments, read_bytes, read_json, regular
@@ -727,7 +728,8 @@ def build_graph(export, watch, previous, spy_events=None):
         if pevs or obs or shape:
             commands = sorted({ev["command"] for ev in pevs if ev.get("command")})
             sends = [{"script": ev["script"], "line": ev["line"], "api": ev["api"], "direction": ev["direction"],
-                      "argCount": ev.get("argCount", 0), "argShapes": ev.get("argShapes", []), "command": ev.get("command")}
+                      "argCount": ev.get("argCount", 0), "argShapes": ev.get("argShapes", []), "command": ev.get("command"),
+                      "staticArgTypes": ev.get("staticArgTypes", [])}
                      for ev in pevs if ev["mode"] == "send"]
             listeners = [{"script": ev["script"], "line": ev["line"], "api": ev["api"], "direction": ev["direction"],
                           "params": ev.get("params")}
@@ -736,6 +738,13 @@ def build_graph(export, watch, previous, spy_events=None):
                            "server": server, "commands": commands, "sends": sends, "listeners": listeners}
             if is_inferred:
                 entry_proto["inferred"] = True
+            cs_static = [s["staticArgTypes"] for s in sends if s["direction"] == "client->server" and s.get("staticArgTypes")]
+            if cs_static:
+                merged = merge_slot_types(cs_static)
+                if any(merged):
+                    # Provenance: static data flow only; observed liveSpy types are kept separately and win in rendering.
+                    entry_proto["inferredArgTypes"] = merged
+                    entry_proto["argTypeProvenance"] = ARG_TYPE_PROVENANCE
             if obs:
                 entry_proto["observedSamples"] = obs
                 cs_obs = [o for o in obs if o.get("direction") == "client->server"]
@@ -772,6 +781,22 @@ def build_graph(export, watch, previous, spy_events=None):
                                      "serverToClientCount": sc_shape["count"] if sc_shape else 0,
                                      "arities": {k: v["arities"] for k, v in sorted(shape.items())}}
             protocol.append(entry_proto)
+    c2s_slots = c2s_known = c2s_observed = c2s_static = 0
+    for p_entry in protocol:
+        cs_arity = [min(8, int(s.get("argCount") or 0)) for s in p_entry["sends"] if s.get("direction") == "client->server"]
+        if not cs_arity or not max(cs_arity):
+            continue
+        obs_types = (p_entry.get("liveSpy") or {}).get("observedArgTypes") or []
+        inf_types = p_entry.get("inferredArgTypes") or []
+        for pos in range(max(cs_arity)):
+            c2s_slots += 1
+            if pos < len(obs_types) and obs_types[pos]:
+                c2s_observed += 1
+                c2s_known += 1
+            elif pos < len(inf_types) and inf_types[pos]:
+                c2s_static += 1
+                c2s_known += 1
+    c_to_s_arg_types = {"slots": c2s_slots, "known": c2s_known, "observed": c2s_observed, "inferredStatic": c2s_static}
     protocol.sort(key=lambda p: (-(len(p["sends"]) + len(p["listeners"]) + len(p.get("observedSamples", []))), p["logicalPath"], p["id"]))
 
     # Synthesize deduplicated per-script execution flows (Triggers/Inputs/Loops -> Remotes & Cross-Module Calls)
@@ -872,7 +897,8 @@ def build_graph(export, watch, previous, spy_events=None):
              "fullyParsedFiles": sum(item["parseStatus"] == "ok" for item in scripts.values()),
              "partialOrUnsupportedFiles": sum(item["parseStatus"] not in {"ok", "missing-source"} for item in scripts.values()),
              "runtimeClonesDeduped": len(clone_to_canonical),
-             "liveEvidence": len(live_shapes)}
+             "liveEvidence": len(live_shapes),
+             "cToSArgTypes": c_to_s_arg_types}
     for name, collection, field in (("require", "requires", "requireSites"), ("remote", "remotes", "remoteSites")):
         total = sum(item[field] for item in scripts.values())
         resolved = sum(len(item[collection]) for item in scripts.values())

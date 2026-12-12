@@ -302,6 +302,8 @@ class Parser:
         self.local_fn_bindings = []
         self.depth = 0
         self.function_depth = 0
+        # Operator info for non-structural expressions: expr -> (op, left, right). Used only by static type inference.
+        self.expr_ops = {}
 
     def take(self):
         token = self.current
@@ -671,6 +673,7 @@ class Parser:
         if value in {"not", "#", "-"}:
             operand = self.expression(7)
             expr = Expr("computed", None, token, operand.end)
+            self.expr_ops[expr] = ("unary" + value, operand, None)
         elif value == "@":
             self.consume_attributes(first_at_taken=True)
             self.expect("function")
@@ -730,6 +733,7 @@ class Parser:
                 else:
                     raise SyntaxIssue("Expected closing '}' in interpolated string", self.current)
             expr = Expr("computed", None, token, end_pos)
+            self.expr_ops[expr] = ("interp", None, None)
         elif token.kind == "number" or value in {"true", "false", "nil"}:
             expr = Expr("literal", token.value, token, token.end)
         elif token.kind == "opaque":
@@ -776,12 +780,14 @@ class Parser:
                 break
         while self.current.syntax in self.PRECEDENCE and self.PRECEDENCE[self.current.syntax] >= minimum:
             op = self.take().value
+            left_operand = expr
             precedence = self.PRECEDENCE[op]
             right = self.expression(precedence if op in {"^", ".."} else precedence + 1)
             if op in {"and", "or", "=="}:
                 expr = Expr("binop", (op, expr, right), expr.token, right.end)
             else:
                 expr = Expr("computed", None, expr.token, right.end)
+                self.expr_ops[expr] = (op, left_operand, right)
         self.depth -= 1
         return expr
 

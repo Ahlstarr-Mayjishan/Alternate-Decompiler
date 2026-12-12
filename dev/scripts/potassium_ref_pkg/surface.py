@@ -173,6 +173,19 @@ def build_interaction_surface(
         else:
             arg_sig = "..."
         call_expr = f"{_luau_path_expr(item['logicalPath'])}:{method}({arg_sig})"
+        # Per-slot types: observed (live/spy) wins, else inferred-static; provenance kept distinct per slot.
+        static_types = item.get("inferredArgTypes") or []
+        arg_types, arg_type_sources = [], []
+        for pos in range(max(len(spy_types), len(static_types))):
+            if pos < len(spy_types) and spy_types[pos]:
+                arg_types.append(spy_types[pos])
+                arg_type_sources.append("observed")
+            elif pos < len(static_types) and static_types[pos]:
+                arg_types.append(static_types[pos])
+                arg_type_sources.append("inferred-static")
+            else:
+                arg_types.append(None)
+                arg_type_sources.append(None)
         domain = _classify_domain(rname, item["logicalPath"])
         entry = {
             "id": item["id"],
@@ -185,6 +198,8 @@ def build_interaction_surface(
             "serverToClient": len(listeners),
             "commands": (item.get("commands") or [])[:6],
             "inferredArgTuple": inferred_args,
+            "argTypes": arg_types,
+            "argTypeSources": arg_type_sources,
             "liveVerified": bool(cs_live or any(o.get("direction") == "client->server" for o in samples)),
             "gcVerified": any(
                 o.get("evidence") in {"observed-live-flow", "observed-upvalue"}

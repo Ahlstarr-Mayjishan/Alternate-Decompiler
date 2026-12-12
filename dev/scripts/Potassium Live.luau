@@ -951,8 +951,10 @@ function EVIDENCE.flush(records)
 	local lines = {}
 	for _, record in ipairs(records) do
 		local class = record.className
-		if record.path and (class == "RemoteEvent" or class == "UnreliableRemoteEvent") then
-			if record.ev and record.ev.count > 0 then
+		if
+			record.path and (class == "RemoteEvent" or class == "UnreliableRemoteEvent" or class == "RemoteFunction")
+		then
+			if class ~= "RemoteFunction" and record.ev and record.ev.count > 0 then
 				pcall(function()
 					table.insert(lines, EVIDENCE.line(record.path, class, "S->C", record.ev))
 				end)
@@ -1237,6 +1239,45 @@ PROBES.refresh = function(args, b)
 		bytes > REFRESH_MAX_BYTES
 end
 
+-- OUTGOING-HOOK-BEGIN
+-- Opt-in client->server watch. The hook is pass-through: it records TYPES ONLY for FireServer (RemoteEvent and
+-- UnreliableRemoteEvent; there is no separate FireUnreliable method) and InvokeServer (RemoteFunction), then calls
+-- the original with the exact original arguments. Only the recording runs inside pcall; it never yields.
+local OUTGOING = { maxRemotes = 400 }
+
+function OUTGOING.observe(ctx, self, method, ...)
+	if method ~= "FireServer" and method ~= "InvokeServer" then
+		return
+	end
+	local rec = ctx.byRemote[self]
+	if not rec then
+		return
+	end
+	if type(checkcaller) == "function" and checkcaller() then
+		return
+	end
+	rec.count += 1
+	EVIDENCE.note(rec.ev, table.pack(...))
+end
+
+function OUTGOING.makeHook(ctx)
+	return function(self, ...)
+		local method = getnamecallmethod()
+		if ctx.active then
+			pcall(OUTGOING.observe, ctx, self, method, ...)
+			if type(setnamecallmethod) == "function" then
+				pcall(setnamecallmethod, method)
+			end
+		end
+		return ctx.original(self, ...)
+	end
+end
+
+function OUTGOING.newRecord()
+	return { count = 0, ev = EVIDENCE.new() }
+end
+-- OUTGOING-HOOK-END
+
 PROBES.watch = function(args, b)
 	if watchActive then
 		error("another watch is running", 0)
@@ -1257,8 +1298,17 @@ PROBES.watch = function(args, b)
 	local discovered, sweepTruncated = 0, false
 	watchActive = true
 	local conns, records, outgoingByRemote = {}, {}, {}
-	local hookInstalled, hookActive, original = false, true, nil
+	local hookInstalled = false
+	local hookCtx = { active = true, byRemote = outgoingByRemote }
 	local outgoingNote
+	local outgoingCount = 0
+	local function trackOutgoing(record, instance)
+		if outgoing and not outgoingByRemote[instance] and outgoingCount < OUTGOING.maxRemotes then
+			record.outgoing = OUTGOING.newRecord()
+			outgoingByRemote[instance] = record.outgoing
+			outgoingCount += 1
+		end
+	end
 	local ok, failure = pcall(function()
 		if sweep then
 			-- Budgeted discovery of every client-visible remote event (engine containers skipped, Workspace last).
@@ -1269,7 +1319,12 @@ PROBES.watch = function(args, b)
 						sweepTruncated = true
 						return
 					end
-					if candidate.ClassName == "RemoteEvent" or candidate.ClassName == "UnreliableRemoteEvent" then
+					local class = candidate.ClassName
+					if
+						class == "RemoteEvent"
+						or class == "UnreliableRemoteEvent"
+						or (outgoing and class == "RemoteFunction")
+					then
 						discovered += 1
 						if #found >= sweepMax then
 							sweepTruncated = true
@@ -1304,17 +1359,16 @@ PROBES.watch = function(args, b)
 				record.path = maskedPath(instance)
 				record.className = instance.ClassName
 				table.insert(records, record)
-				table.insert(
-					conns,
-					instance.OnClientEvent:Connect(function(...)
-						record.count += 1
-						pcall(EVIDENCE.note, record.ev, table.pack(...))
-					end)
-				)
-				if outgoing and not outgoingByRemote[instance] then
-					record.outgoing = newRecord()
-					outgoingByRemote[instance] = record.outgoing
+				if instance.ClassName ~= "RemoteFunction" then
+					table.insert(
+						conns,
+						instance.OnClientEvent:Connect(function(...)
+							record.count += 1
+							pcall(EVIDENCE.note, record.ev, table.pack(...))
+						end)
+					)
 				end
+				trackOutgoing(record, instance)
 			end
 		end
 		for _, target in ipairs(targets) do
@@ -1341,15 +1395,18 @@ PROBES.watch = function(args, b)
 				local signal
 				if instance:IsA("RemoteEvent") or instance:IsA("UnreliableRemoteEvent") then
 					signal = instance.OnClientEvent
-					if outgoing and not outgoingByRemote[instance] then
-						record.outgoing = newRecord()
-						outgoingByRemote[instance] = record.outgoing
-					end
+					trackOutgoing(record, instance)
+				elseif outgoing and instance:IsA("RemoteFunction") then
+					trackOutgoing(record, instance)
 				elseif instance:IsA("BindableEvent") then
 					signal = instance.Event
 				end
 				if signal then
 					table.insert(conns, signal:Connect(onCall))
+				elseif not record.outgoing then
+					record.error = "not an event instance"
+				elseif instance:IsA("RemoteFunction") then
+					record.note = "RemoteFunction: only outgoing InvokeServer is observed"
 				else
 					record.error = "not an event instance"
 				end
@@ -1376,27 +1433,22 @@ PROBES.watch = function(args, b)
 			end
 		end
 		if next(outgoingByRemote) ~= nil then
-			if not probeCapabilities.hookmetamethod then
-				outgoingNote = "outgoing unavailable: hookmetamethod/getnamecallmethod missing"
+			if not probeCapabilities.hookmetamethod or type(newcclosure) ~= "function" then
+				outgoingNote = "outgoing: unsupported (hookmetamethod/getnamecallmethod/newcclosure missing)"
 			elseif hookBroken then
 				outgoingNote = "outgoing unavailable: a previous namecall hook could not be restored"
 			else
-				local function hook(self, ...)
-					local method = getnamecallmethod()
-					if hookActive and (method == "FireServer" or method == "InvokeServer") then
-						local rec = outgoingByRemote[self]
-						if rec then
-							pcall(recordCall, rec, table.pack(...))
-						end
-					end
-					return original(self, ...)
-				end
-				local wrapped = hook
+				local wrapped = OUTGOING.makeHook(hookCtx)
 				if type(newcclosure) == "function" then
-					wrapped = newcclosure(hook)
+					wrapped = newcclosure(wrapped)
 				end
-				original = hookmetamethod(game, "__namecall", wrapped)
-				hookInstalled = true
+				hookCtx.original = hookmetamethod(game, "__namecall", wrapped)
+				if type(hookCtx.original) == "function" then
+					hookInstalled = true
+				else
+					hookBroken = true
+					outgoingNote = "outgoing unsupported: hookmetamethod returned no original"
+				end
 			end
 		end
 		local untilClock = os.clock() + seconds
@@ -1404,17 +1456,22 @@ PROBES.watch = function(args, b)
 			task.wait(0.1)
 		end
 	end)
-	hookActive = false -- from here the hook only passes calls through
+	hookCtx.active = false -- from here the hook only passes calls through
+	local outgoingHook = "none"
 	for _, connection in ipairs(conns) do
 		pcall(function()
 			connection:Disconnect()
 		end)
 	end
 	if hookInstalled then
-		local restored = pcall(hookmetamethod, game, "__namecall", original)
-		if not restored then
+		local restored = pcall(hookmetamethod, game, "__namecall", hookCtx.original)
+		if restored then
+			outgoingHook = "restored"
+		else
 			hookBroken = true
+			outgoingHook = "flag-noop"
 		end
+		outgoingNote = outgoingNote or ("outgoing hook " .. outgoingHook)
 	end
 	watchActive = false
 	if not ok then
@@ -1453,6 +1510,7 @@ PROBES.watch = function(args, b)
 			connected = #records,
 			truncated = sweepTruncated,
 			evidenceLines = evidenceLines,
+			outgoingHook = outgoingHook,
 			outgoingNote = outgoingNote,
 			targets = rows,
 		},
@@ -1460,11 +1518,21 @@ PROBES.watch = function(args, b)
 	end
 	for _, record in ipairs(records) do
 		record.ev = nil
-		if record.outgoing then
-			record.outgoing.ev = nil
+		local out = record.outgoing
+		if out then
+			local arities = table.clone(out.ev.arities)
+			table.sort(arities)
+			record.outgoing = { count = out.count, arities = arities, types = EVIDENCE.types(out.ev) }
 		end
 	end
-	return { seconds = seconds, outgoingNote = outgoingNote, evidenceLines = evidenceLines, targets = records }, false
+	return {
+		seconds = seconds,
+		outgoingHook = outgoingHook,
+		outgoingNote = outgoingNote,
+		evidenceLines = evidenceLines,
+		targets = records,
+	},
+		false
 end
 
 local function runProbe(id, request)

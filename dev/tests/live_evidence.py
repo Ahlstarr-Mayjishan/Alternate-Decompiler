@@ -4,6 +4,7 @@ import importlib.util
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -217,13 +218,124 @@ class SweepAndAgentContractTests(probe_tests.Base):
         holder = self.holder()
         self.assertEqual(mcp_status(holder)["liveEvidence"], 7)
 
+    def test_outgoing_summary_and_cs_records_compact(self):
+        summary = {}
+        result = {"outgoingHook": "restored", "outgoingNote": "outgoing hook restored",
+                  "targets": [{"outgoing": {"count": 3}}, {"outgoing": {"count": 0}}, {"count": 1}]}
+        live_probe._outgoing_summary(summary, result, True)
+        self.assertEqual((summary["outgoingSupported"], summary["outgoingHook"], summary["outgoingRemotes"], summary["totalOutgoingCalls"]),
+                         (True, "restored", 1, 3))
+        bad = {}
+        live_probe._outgoing_summary(bad, {"outgoingNote": "outgoing: unsupported (hookmetamethod/getnamecallmethod/newcclosure missing)"}, True)
+        self.assertFalse(bad["outgoingSupported"])
+        off = {}
+        live_probe._outgoing_summary(off, result, False)
+        self.assertEqual(off, {})
+        fn = shape(ACTION + "Fn", "C->S", 2, [1, 2], ["string", "Instance:Part"], cls="RemoteFunction")
+        out = live.compact_evidence([fn, shape(ACTION, "C->S", 1, [1], ["Vector3"])])
+        self.assertEqual({r["direction"] for r in out}, {"C->S"})
+        self.assertEqual(next(r for r in out if r["path"].endswith("Fn"))["types"], ["string", "Instance:Part"])
+
+    def test_outgoing_hook_harness(self):
+        luau = shutil.which("luau")
+        if not luau:
+            self.skipTest("luau CLI not installed")
+        text = LUAU.read_text(encoding="utf-8")
+        block = text.split("-- OUTGOING-HOOK-BEGIN")[1].split("-- OUTGOING-HOOK-END")[0]
+        script = HARNESS_HEAD + block + HARNESS_BODY
+        with tempfile.TemporaryDirectory(prefix="outhook-") as d:
+            path = Path(d) / "t.luau"
+            path.write_text(script, encoding="utf-8")
+            r = subprocess.run([luau, str(path)], capture_output=True, text=True, encoding="utf-8", timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("OUTGOING_OK", r.stdout)
+
     def test_agent_contract(self):
         text = LUAU.read_text(encoding="utf-8")
         self.assertEqual(text, LUAU_COPY.read_text(encoding="utf-8"))
         self.assertNotIn("\r", text)
         for needle in ('targets == "all"', "evidence.partial.jsonl", '"S->C"', '"C->S"', "appendfile", "capBytes = 2 * 1024 * 1024",
-                       "maskText(safeJsonString(path, 400))", "CORE_ROOTS[service.Name]", "RobloxReplicatedStorage", "clampInt(args.seconds, 1, sweep and 30 or 15"):
+                       "maskText(safeJsonString(path, 400))", "OUTGOING-HOOK-BEGIN", "checkcaller()", "table.pack(...)", "ctx.original(self, ...)", "CORE_ROOTS[service.Name]", "RobloxReplicatedStorage", "clampInt(args.seconds, 1, sweep and 30 or 15"):
             self.assertIn(needle, text)
+
+
+HARNESS_HEAD = """
+local EVIDENCE = { }
+function EVIDENCE.new() return { count = 0, arities = {}, types = {} } end
+function EVIDENCE.note(ev, packed)
+	ev.count += 1
+	table.insert(ev.arities, packed.n)
+	for i = 1, packed.n do ev.types[i] = typeof(packed[i]) end
+end
+local currentMethod = "FireServer"
+local callerIsOurs = false
+function getnamecallmethod() return currentMethod end
+function checkcaller() return callerIsOurs end
+"""
+
+HARNESS_BODY = """
+local remote, other = {}, {}
+local rec = OUTGOING.newRecord()
+local seen
+local ctx = { active = true, byRemote = { [remote] = rec } }
+ctx.original = function(self, ...)
+	seen = table.pack(...)
+	return "r1", nil, "r3", nil
+end
+local hook = OUTGOING.makeHook(ctx)
+
+-- trailing nils pass through exactly; return values (with nil holes) are returned unchanged
+local a, b, c, d = hook(remote, 1, nil, "x", nil, nil)
+assert(seen.n == 5 and seen[1] == 1 and seen[2] == nil and seen[3] == "x", "args altered")
+assert(a == "r1" and b == nil and c == "r3" and d == nil, "returns altered")
+assert(rec.count == 1 and rec.ev.arities[1] == 5 and rec.ev.types[3] == "string", "not recorded")
+
+-- other remote / other method: no record
+hook(other, 1)
+currentMethod = "FireClient"
+hook(remote, 1)
+assert(rec.count == 1, "wrong method or remote recorded")
+currentMethod = "InvokeServer"
+hook(remote)
+assert(rec.count == 2, "InvokeServer not recorded")
+
+-- checkcaller: our own calls are passed through but not recorded
+callerIsOurs = true
+hook(remote, 9)
+callerIsOurs = false
+assert(rec.count == 2 and seen.n == 1 and seen[1] == 9, "checkcaller call recorded or dropped")
+
+-- recording failure never reaches the caller and the original still runs
+local realNote = EVIDENCE.note
+EVIDENCE.note = function() error("boom") end
+seen = nil
+hook(remote, 4, nil)
+assert(seen and seen.n == 2, "original skipped after recorder error")
+EVIDENCE.note = realNote
+
+-- inactive flag: pure pass-through
+ctx.active = false
+local before = rec.count
+hook(remote, 1)
+assert(rec.count == before and seen.n == 1, "inactive hook recorded")
+
+-- an error in the original propagates untouched
+ctx.original = function() error("orig", 0) end
+local ok, err = pcall(hook, remote, 1)
+assert(not ok and err == "orig", "original error altered")
+
+-- restore through a fake hookmetamethod
+local installed
+local function hookmetamethod(obj, name, fn)
+	local prev = installed
+	installed = fn
+	return prev or function() end
+end
+local orig = hookmetamethod(nil, "__namecall", hook)
+assert(installed == hook and type(orig) == "function")
+assert(pcall(hookmetamethod, nil, "__namecall", orig) and installed == orig, "restore failed")
+print("OUTGOING_OK")
+"""
 
 
 def mcp_status(holder):

@@ -440,6 +440,22 @@ def _agreement(item: dict, proto: dict | None, outgoing: bool) -> list[str]:
 SWEEP_TOP = 40
 
 
+def _outgoing_summary(out: dict, result: dict, requested: bool) -> None:
+    """Bounded client->server summary: support flag, hook disposition and C->S totals (types only, never values)."""
+    if not requested:
+        return
+    note = str(result.get("outgoingNote") or "")
+    hook = str(result.get("outgoingHook") or "none")
+    out["outgoingSupported"] = not note.startswith(("outgoing unavailable", "outgoing: unsupported", "outgoing unsupported"))
+    out["outgoingHook"] = hook[:20]
+    if note:
+        out["outgoingNote"] = note[:200]
+    rows = [t.get("outgoing") for t in result.get("targets") or [] if isinstance(t, dict)]
+    rows = [o for o in rows if isinstance(o, dict) and isinstance(o.get("count"), int)]
+    out["outgoingRemotes"] = sum(1 for o in rows if o["count"] > 0)
+    out["totalOutgoingCalls"] = sum(o["count"] for o in rows)
+
+
 def _live_watch_all(holder, args: dict) -> dict:
     """Sweep every non-engine RemoteEvent for up to 30 s. The agent also persists type-only evidence for the next generation."""
     seconds = _clamp(args.get("seconds", 10), 1, 30, 10)
@@ -475,8 +491,7 @@ def _live_watch_all(holder, args: dict) -> dict:
         "note": "type-only argShape evidence is persisted to evidence.partial.jsonl and fused into the next live generation (liveSpy.observedListenerArgTypes / observedArgTypes).",
         "elapsedMs": response.get("elapsedMs"),
     }
-    if result.get("outgoingNote"):
-        out["outgoingNote"] = result["outgoingNote"]
+    _outgoing_summary(out, result, outgoing)
     return mask_players(out)
 
 
@@ -530,8 +545,7 @@ def live_watch(holder, index, args: dict) -> dict:
     out = {"ok": True, "seconds": result.get("seconds", seconds), "targets": out_targets, "elapsedMs": response.get("elapsedMs")}
     if resolved_from:
         out["resolvedFrom"] = resolved_from
-    if result.get("outgoingNote"):
-        out["outgoingNote"] = result["outgoingNote"]
+    _outgoing_summary(out, result, outgoing)
     return mask_players(out)
 
 

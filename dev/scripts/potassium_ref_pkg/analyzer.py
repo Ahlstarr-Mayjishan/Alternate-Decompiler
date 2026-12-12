@@ -1,6 +1,7 @@
 """Per-script static analyzer: requires, remotes, protocol payloads, exports, and mechanics."""
 import json
 import re
+from .argtypes import make_arg_type_inferer, static_arg_types
 from .luau_parser import Expr, Parser, SyntaxIssue
 from .model import CALLBACK_APIS, EVENT_APIS, REMOTES, SEND_APIS, is_roblox_core_segments, shorten
 from .resolver import FAMILY_BINDABLE, FAMILY_DIRECT, FAMILY_DISPATCHER, FAMILY_UNATTRIBUTED, SHARED_EVIDENCE, SHARED_GLOBALS, Resolved, Resolver, _ensure_inferred_remote
@@ -454,6 +455,7 @@ def analyze_script(export, node, parse_cache=None):
                     issue("remote", token.line, "File syntax was not fully analyzed; remote is not asserted")
         return result, proto_events, mech
     resolver = Resolver(export, node, parser)
+    infer_arg_type = make_arg_type_inferer(parser, resolver, _enum_chain)
     for token in parser.opaque:
         issue("syntax", token.line, "Interpolated string expressions are not analyzed")
     if parser.opaque:
@@ -528,7 +530,7 @@ def analyze_script(export, node, parse_cache=None):
             proto_events.append({
                 "remote": rid, "script": node.id, "line": call.token.line,
                 "api": concrete_api, "mode": "send", "direction": "client->server",
-                "argCount": len(args), "argShapes": shapes, "command": cmd_lit,
+                "argCount": len(args), "argShapes": shapes, "staticArgTypes": static_arg_types(args, infer_arg_type), "command": cmd_lit,
             })
             continue
         if callee.kind == "member":
@@ -555,7 +557,7 @@ def analyze_script(export, node, parse_cache=None):
                     proto_events.append({
                         "remote": rid, "script": node.id, "line": call.token.line,
                         "api": "FireServer", "mode": "send", "direction": "client->server",
-                        "argCount": len(args), "argShapes": shapes, "command": cmd_lit,
+                        "argCount": len(args), "argShapes": shapes, "staticArgTypes": static_arg_types(args, infer_arg_type), "command": cmd_lit,
                     })
                     continue
             # Family #5B: OOP Remote Wrapper Handle (`ShootBridge:Fire(a, b)` / `ShootBridge:Connect(fn)`)
@@ -583,7 +585,7 @@ def analyze_script(export, node, parse_cache=None):
                             proto_events.append({
                                 "remote": rid, "script": node.id, "line": call.token.line,
                                 "api": concrete_api, "mode": "send", "direction": "client->server",
-                                "argCount": len(args), "argShapes": shapes, "command": cmd_lit,
+                                "argCount": len(args), "argShapes": shapes, "staticArgTypes": static_arg_types(args, infer_arg_type), "command": cmd_lit,
                             })
                         else:
                             concrete_api = "OnClientInvoke" if rem_cls == "RemoteFunction" else f"OnClientEvent:{_api_name}" if _api_name in {"Connect", "Once", "Wait"} else "OnClientEvent:Connect"
@@ -630,7 +632,7 @@ def analyze_script(export, node, parse_cache=None):
                             proto_events.append({
                                 "remote": matched_id, "script": node.id, "line": call.token.line,
                                 "api": concrete_api, "mode": "send", "direction": direction,
-                                "argCount": len(payload_args), "argShapes": shapes, "command": cmd_lit,
+                                "argCount": len(payload_args), "argShapes": shapes, "staticArgTypes": static_arg_types(payload_args, infer_arg_type), "command": cmd_lit,
                             })
                         else:
                             if direction == "server->client":
@@ -711,7 +713,7 @@ def analyze_script(export, node, parse_cache=None):
                 shapes = [_summarize_expr(a, resolver) for a in send_args[:8]]
                 cmd_lit = _extract_command_literal(send_args, api, resolver)
                 remote(owner, api, call.token.line, "send", accepted, direction,
-                       {"argCount": len(send_args), "argShapes": shapes, "command": cmd_lit})
+                       {"argCount": len(send_args), "argShapes": shapes, "staticArgTypes": static_arg_types(send_args, infer_arg_type), "command": cmd_lit})
             else:
                 # Dot-call form is accepted only with an explicit matching receiver.
                 lhs = resolver.resolve(owner)
@@ -721,7 +723,7 @@ def analyze_script(export, node, parse_cache=None):
                     shapes = [_summarize_expr(a, resolver) for a in send_args[:8]]
                     cmd_lit = _extract_command_literal(send_args, api, resolver)
                     remote(owner, api, call.token.line, "send", accepted, direction,
-                           {"argCount": len(send_args), "argShapes": shapes, "command": cmd_lit})
+                           {"argCount": len(send_args), "argShapes": shapes, "staticArgTypes": static_arg_types(send_args, infer_arg_type), "command": cmd_lit})
                 elif api in {"Fire", "Invoke"} and not (lhs.kind == "node" and export.nodes[lhs.value].cls in accepted):
                     # Generic dot-calls like `Weapon.Fire(true)` on non-Bindable owners are ordinary Lua functions.
                     pass

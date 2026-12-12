@@ -418,14 +418,14 @@ _LIVE_TOOLS = [
     },
     {
         "name": "live_watch",
-        "description": "Live probe: observe a remote (by name) or explicit targets for a few seconds: call counts, argument shapes, sample values, compared with the static protocol. outgoing=true also counts client FireServer/InvokeServer (pass-through hook).",
+        "description": "Live probe: observe a remote (by name) or explicit targets for a few seconds: call counts, argument shapes, sample values, compared with the static protocol. outgoing=true (opt-in) also records client FireServer/InvokeServer arg TYPES via a __namecall hook (anti-cheat risk).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "remote": {"type": "string", "description": "Remote name; resolved through the static index. \"*\" (or targets=\"all\") sweeps every non-engine RemoteEvent for up to 30 s and persists type-only evidence for the next live generation."},
                 "targets": {"type": "array", "maxItems": 10, "items": {"type": "object", "properties": {"path": {"type": "string"}, "kind": {"type": "string", "enum": ["event", "attribute", "value"]}, "name": {"type": "string"}}, "required": ["path", "kind"]}},
                 "seconds": {"type": "integer", "description": "Window 1..15 (default 5); sweep (remote \"*\") 1..30 (default 10).", "default": 5, "minimum": 1, "maximum": 30},
-                "outgoing": {"type": "boolean", "default": False},
+                "outgoing": {"type": "boolean", "default": False, "description": "Opt-in. Hooks __namecall (hookmetamethod) to record client->server FireServer/InvokeServer argument types (never values); persisted as C->S evidence. Anti-cheat risk on games that detect metamethod hooks. Reports outgoingSupported/outgoingHook."},
             },
         },
     },
