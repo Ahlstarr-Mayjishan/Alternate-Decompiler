@@ -40,6 +40,10 @@ MCP_VISIBLE_TOOLS = (
     "get_feature_brief",
     "get_runtime_snapshot",
     "get_live_status",
+    "live_inspect",
+    "live_watch",
+    "live_verify",
+    "live_refresh_script",
 )
 
 

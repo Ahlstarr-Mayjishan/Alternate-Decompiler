@@ -3,7 +3,8 @@
 -- `potassium_live.py` (the TUI-side receiver) tails and rebuilds incrementally.
 -- Channel: append-only file batches (always) + optional WebSocket "flush" notification.
 -- Options: getgenv().__AHL_LIVE_OPTIONS = {Root="AHL Live/mygame", WebSocketUrl="ws://127.0.0.1:47831",
---   PollSeconds=2, BudgetSeconds=1.5, DumpBytecodeOnFailure=true}
+--   PollSeconds=2, BudgetSeconds=1.5, DumpBytecodeOnFailure=true, Probes=true, ProbeBudgetSeconds=1.5}
+-- Probes  : read-only mailbox <Root>/probe (inspect/module/remotes/watch/refresh), see dev/LIVE-MODE.md
 -- Control : getgenv().__AHL_LIVE.Stop() / .Stats()
 local env = getfenv()
 if type(getgenv) == "function" then
@@ -419,9 +420,872 @@ task.spawn(function()
 	end
 end)
 
+-- ===== Live probes: read-only, whitelisted, budgeted. File mailbox under <root>/probe =====
+-- Request  : probe/req-<id>.json   {id, kind, args}        (written by the MCP, deleted here after reading)
+-- Response : probe/res-<id>.json   {id, ok, result|error, elapsedMs, truncated} (written once, deleted by the MCP)
+-- Heartbeat: probe/agent.json rewritten every 2 s. Probes never fire remotes, write properties or require unloaded modules.
+local PROBE_VERSION = 1
+local PROBE_DIR = root .. "/probe"
+local PROBE_BUDGET = type(options.ProbeBudgetSeconds) == "number" and options.ProbeBudgetSeconds or 1.5
+local PROBE_SLICE = 0.01
+local REFRESH_MAX_BYTES = 256 * 1024
+local MAX_RESPONSE_BYTES = 700 * 1024
+local Players = game:GetService("Players")
+local probeCapabilities = {
+	decompile = type(decompile) == "function",
+	getloadedmodules = type(getloadedmodules) == "function",
+	hookmetamethod = type(hookmetamethod) == "function" and type(getnamecallmethod) == "function",
+	listfiles = type(listfiles) == "function",
+	delfile = type(delfile) == "function",
+}
+local probesEnabled = options.Probes ~= false
+	and probeCapabilities.listfiles
+	and probeCapabilities.delfile
+	and type(readfile) == "function"
+local probeReason = "ok"
+if options.Probes == false then
+	probeReason = "disabled by options.Probes=false"
+elseif not probesEnabled then
+	probeReason = "listfiles/delfile/readfile missing"
+end
+-- ===== Teleport persistence: queue this agent so it resumes after a teleport =====
+-- queue_on_teleport runs the queued code once, after the next teleport. That code waits for the new place,
+-- restores the ORIGINAL options (JSON literal embedded below) and runs AgentFile again, which queues itself.
+local PERSIST_TELEPORT = options.PersistTeleport ~= false
+local AGENT_FILE = type(options.AgentFile) == "string" and options.AgentFile or "Potassium Live.luau"
+local teleportQueue = (type(queue_on_teleport) == "function" and queue_on_teleport)
+	or (type(queueonteleport) == "function" and queueonteleport)
+	or nil
+local teleportArmed, teleportReason = false, "off"
+if not PERSIST_TELEPORT then
+	teleportReason = "off (PersistTeleport=false)"
+elseif not teleportQueue then
+	teleportReason = "off (no queue_on_teleport)"
+elseif type(getgenv) ~= "function" then
+	teleportReason = "off (no getgenv)"
+else
+	local okFile, hasFile = pcall(isfile, AGENT_FILE)
+	if not (okFile and hasFile == true) then
+		teleportReason = "off (AgentFile not found)"
+		print(
+			'[AHL Live] teleport persistence is off: set AgentFile to the workspace path of this script (currently "'
+				.. AGENT_FILE
+				.. '")'
+		)
+	else
+		-- Only JSON-serializable options are carried (functions and Instances are skipped).
+		local carried = {}
+		for key, value in pairs(options) do
+			local kind = type(value)
+			if type(key) == "string" and (kind == "string" or kind == "number" or kind == "boolean") then
+				carried[key] = value
+			end
+		end
+		carried.Root = CONFIG.Root
+		carried.AgentFile = AGENT_FILE
+		-- Root of the first agent in the chain and its place: no "-<PlaceId>" suffix accumulates across hops.
+		carried.BaseRoot = type(options.BaseRoot) == "string" and options.BaseRoot or CONFIG.Root
+		carried.BasePlaceId = type(options.BasePlaceId) == "number" and options.BasePlaceId or game.PlaceId
+		local okJson, json = pcall(HttpService.JSONEncode, HttpService, carried)
+		if not okJson then
+			teleportReason = "off (options not JSON-encodable)"
+		else
+			local code = "if not game:IsLoaded() then game.Loaded:Wait() end\n"
+				.. 'local HttpService = game:GetService("HttpService")\n'
+				.. "local opts = HttpService:JSONDecode("
+				.. string.format("%q", json)
+				.. ")\n"
+				.. 'if type(opts.BaseRoot) == "string" and type(opts.BasePlaceId) == "number" then opts.Root = (game.PlaceId == opts.BasePlaceId) and opts.BaseRoot or (opts.BaseRoot .. "-" .. tostring(game.PlaceId)) end\n'
+				.. "getgenv().__AHL_LIVE_OPTIONS = opts\n"
+				.. "local okRun, runErr = pcall(function()\n"
+				.. "\tlocal chunk, compileErr = loadstring(readfile("
+				.. string.format("%q", AGENT_FILE)
+				.. "))\n"
+				.. "\tif not chunk then error(compileErr, 0) end\n"
+				.. "\tchunk()\n"
+				.. "end)\n"
+				.. 'if okRun then print("[AHL Live] resumed after teleport") else print("[AHL Live] resume failed: " .. tostring(runErr)) end\n'
+			local okQueue, queueErr = pcall(teleportQueue, code)
+			if okQueue then
+				teleportArmed = true
+			else
+				teleportReason = "off (queue failed: " .. safeJsonString(tostring(queueErr), 80) .. ")"
+			end
+		end
+	end
+end
+probeCapabilities.persistTeleport = teleportArmed
+
+local PROBES = {}
+local playerNames = {}
+local watchActive = false
+local hookBroken = false
+
+if not try(isfolder, PROBE_DIR) then
+	pcall(makefolder, PROBE_DIR)
+end
+
+local function refreshPlayerNames()
+	table.clear(playerNames)
+	for _, player in ipairs(try(Players.GetPlayers, Players) or {}) do
+		local name = try(function()
+			return player.Name
+		end)
+		local display = try(function()
+			return player.DisplayName
+		end)
+		if type(name) == "string" and name ~= "" then
+			playerNames[name] = true
+		end
+		if type(display) == "string" and #display >= 3 then
+			playerNames[display] = true
+		end
+	end
+end
+
+local function maskName(name)
+	if playerNames[name] then
+		return "<Account>"
+	end
+	return name
+end
+
+local function maskText(text)
+	for name in pairs(playerNames) do
+		if #name >= 3 then
+			local escaped = string.gsub(name, "%W", "%%%0")
+			text = string.gsub(text, escaped, "<Account>")
+		end
+	end
+	return text
+end
+
+local function maskedPath(instance)
+	local segments = {}
+	local current, depth = instance, 0
+	while current and current ~= game and depth < 64 do
+		table.insert(segments, 1, maskName(safeJsonString(current.Name, 120)))
+		current = current.Parent
+		depth += 1
+	end
+	if current ~= game then
+		table.insert(segments, 1, "Nil")
+	end
+	return table.concat(segments, "/")
+end
+
+-- Work is sliced: yield every PROBE_SLICE of compute; `limit` caps total compute seconds, 4x that caps wall time.
+local function newBudget(limit)
+	local now = os.clock()
+	return { work = 0, slice = now, started = now, limit = limit, spent = false }
+end
+
+local function over(b)
+	if b == nil then
+		return false
+	end
+	if b.spent then
+		return true
+	end
+	local now = os.clock()
+	if now - b.slice >= PROBE_SLICE then
+		b.work += now - b.slice
+		if b.work > b.limit or now - b.started > b.limit * 4 then
+			b.spent = true
+			return true
+		end
+		task.wait()
+		b.slice = os.clock()
+	end
+	return false
+end
+
+local function clampInt(value, lo, hi, default)
+	if type(value) ~= "number" or value ~= value then
+		return default
+	end
+	return math.max(lo, math.min(hi, math.floor(value)))
+end
+
+local function round2(value)
+	return math.floor(safeJsonNumber(value) * 100 + 0.5) / 100
+end
+
+local function resolvePath(path)
+	if type(path) ~= "string" or path == "" or #path > 500 then
+		return nil, "invalid path"
+	end
+	local parts = {}
+	local pattern = (string.find(path, "[/\\]") ~= nil) and "[^/\\]+" or "[^%.]+"
+	for part in string.gmatch(path, pattern) do
+		table.insert(parts, part)
+	end
+	if parts[1] == "game" then
+		table.remove(parts, 1)
+	end
+	local current = game
+	for i, part in ipairs(parts) do
+		local found
+		if part == "<LocalPlayer>" and i == 1 then
+			found = Players.LocalPlayer
+			if not found then
+				return nil, "LocalPlayer not available"
+			end
+		elseif current == Players and (part == "<Account>" or part == "<LocalPlayer>" or playerNames[part]) then
+			found = Players.LocalPlayer
+		else
+			found = current:FindFirstChild(part)
+		end
+		if not found then
+			return nil, "not found at segment " .. i .. " (" .. safeJsonString(maskText(part), 60) .. ")"
+		end
+		current = found
+	end
+	return current
+end
+
+local function countKeys(tbl, cap)
+	local count = 0
+	for _ in next, tbl do
+		count += 1
+		if count >= cap then
+			break
+		end
+	end
+	return count
+end
+
+local function sanitizeValue(value, depth, maxDepth, maxKeys, strMax, seen, b)
+	local t = typeof(value)
+	if t == "string" then
+		return maskText(safeJsonString(value, strMax))
+	elseif t == "number" then
+		return safeJsonNumber(value)
+	elseif t == "boolean" then
+		return value
+	elseif t == "nil" then
+		return nil
+	elseif t == "function" then
+		return "<function>"
+	elseif t == "Instance" then
+		return maskedPath(value)
+	elseif t == "table" then
+		if seen[value] then
+			return "<cycle>"
+		end
+		if depth >= maxDepth then
+			local n = countKeys(value, 200)
+			return "table{" .. n .. (n >= 200 and "+" or "") .. " keys}"
+		end
+		seen[value] = true
+		local keys, total = {}, 0
+		for k in next, value do
+			total += 1
+			if total <= maxKeys then
+				table.insert(keys, k)
+			elseif total >= 5000 or over(b) then
+				break
+			end
+		end
+		local more = total - #keys
+		local len = rawlen(value)
+		local out
+		if len > 0 and len == total then
+			out = {}
+			for i = 1, math.min(len, maxKeys) do
+				if over(b) then
+					break
+				end
+				local item = sanitizeValue(rawget(value, i), depth + 1, maxDepth, maxKeys, strMax, seen, b)
+				if item == nil then
+					item = "<nil>"
+				end
+				out[i] = item
+			end
+			if more > 0 then
+				table.insert(out, "<+" .. more .. " more>")
+			end
+		else
+			local names = {}
+			for _, k in ipairs(keys) do
+				local label = typeof(k) == "string" and safeJsonString(k, 80)
+					or ("[" .. safeJsonString(tostring(k), 60) .. "]")
+				table.insert(names, { label = maskText(label), key = k })
+			end
+			table.sort(names, function(x, y)
+				return x.label < y.label
+			end)
+			out = {}
+			for _, entry in ipairs(names) do
+				if over(b) then
+					break
+				end
+				local item = sanitizeValue(rawget(value, entry.key), depth + 1, maxDepth, maxKeys, strMax, seen, b)
+				if item ~= nil then
+					out[entry.label] = item
+				end
+			end
+			if more > 0 then
+				out["<more>"] = more
+			end
+		end
+		seen[value] = nil
+		return out
+	elseif
+		t == "Vector3"
+		or t == "Vector2"
+		or t == "Color3"
+		or t == "UDim2"
+		or t == "BrickColor"
+		or t == "EnumItem"
+	then
+		return safeJsonString(tostring(value), 80)
+	end
+	return "<" .. t .. ">"
+end
+
+local function shapeOf(packed)
+	local out = {}
+	for i = 1, math.min(packed.n, 12) do
+		local value = packed[i]
+		local t = typeof(value)
+		if t == "table" then
+			local n = countKeys(value, 200)
+			t = "table{" .. n .. (n >= 200 and "+" or "") .. " keys}"
+		end
+		out[i] = t
+	end
+	return out
+end
+
+local function sampleOf(packed)
+	local out = {}
+	for i = 1, math.min(packed.n, 8) do
+		local item = sanitizeValue(packed[i], 0, 1, 10, 120, {}, nil)
+		if item == nil then
+			item = "<nil>"
+		end
+		out[i] = item
+	end
+	return out
+end
+
+local function recordCall(record, packed)
+	record.count += 1
+	if record.count == 1 then
+		record.shape = shapeOf(packed)
+	end
+	if #record.arities < 5 and not table.find(record.arities, packed.n) then
+		table.insert(record.arities, packed.n)
+	end
+	if #record.samples < 3 then
+		table.insert(record.samples, sampleOf(packed))
+	end
+end
+
+local function newRecord()
+	return { count = 0, shape = {}, arities = {}, samples = {} }
+end
+
+local function sortedChildren(instance)
+	local kids = instance:GetChildren()
+	if #kids <= 1000 then
+		table.sort(kids, function(x, y)
+			if x.Name ~= y.Name then
+				return x.Name < y.Name
+			end
+			return x.ClassName < y.ClassName
+		end)
+	end
+	return kids
+end
+
+local function listChildren(instance, depth, maxChildren, b, counter)
+	local kids = sortedChildren(instance)
+	local list = {}
+	for i = 1, math.min(#kids, maxChildren) do
+		if over(b) or counter.nodes >= 300 then
+			counter.cut = true
+			break
+		end
+		counter.nodes += 1
+		local kid = kids[i]
+		local entry = {
+			name = maskName(safeJsonString(kid.Name, 120)),
+			className = kid.ClassName,
+			childCount = #kid:GetChildren(),
+		}
+		if depth > 1 and entry.childCount > 0 then
+			entry.children = listChildren(kid, depth - 1, maxChildren, b, counter)
+		end
+		table.insert(list, entry)
+	end
+	return list, #kids
+end
+
+local function keyProps(instance)
+	local props = {}
+	local function put(key, fn)
+		local ok, value = pcall(fn)
+		if ok and value ~= nil then
+			props[key] = value
+		end
+	end
+	if instance:IsA("ValueBase") then
+		put("Value", function()
+			return sanitizeValue(instance.Value, 0, 0, 20, 200, {}, nil)
+		end)
+	end
+	if instance:IsA("BaseScript") then
+		put("Enabled", function()
+			return instance.Enabled
+		end)
+		put("Disabled", function()
+			return instance.Disabled
+		end)
+		put("RunContext", function()
+			return instance.RunContext.Name
+		end)
+	end
+	if instance:IsA("LuaSourceContainer") then
+		put("hash", function()
+			local hash = getscripthash(instance)
+			return type(hash) == "string" and hash or nil
+		end)
+	end
+	if instance:IsA("GuiObject") then
+		put("Visible", function()
+			return instance.Visible
+		end)
+	end
+	if instance:IsA("Humanoid") then
+		for _, key in ipairs({ "WalkSpeed", "JumpPower", "Health", "MaxHealth" }) do
+			put(key, function()
+				return round2(instance[key])
+			end)
+		end
+	end
+	if instance:IsA("BasePart") then
+		put("Anchored", function()
+			return instance.Anchored
+		end)
+		put("CanCollide", function()
+			return instance.CanCollide
+		end)
+		put("Position", function()
+			local p = instance.Position
+			return { round2(p.X), round2(p.Y), round2(p.Z) }
+		end)
+	end
+	return props
+end
+
+PROBES.inspect = function(args, b)
+	local instance, err = resolvePath(args.path)
+	if not instance then
+		error(err, 0)
+	end
+	local depth = clampInt(args.depth, 0, 3, 1)
+	local maxChildren = clampInt(args.maxChildren, 1, 60, 40)
+	local node = {
+		name = instance == game and "game" or maskName(safeJsonString(instance.Name, 120)),
+		className = instance.ClassName,
+		path = instance == game and "game" or maskedPath(instance),
+		props = keyProps(instance),
+	}
+	local attributes, names = {}, {}
+	for key in pairs(try(instance.GetAttributes, instance) or {}) do
+		table.insert(names, key)
+	end
+	table.sort(names)
+	for i = 1, math.min(#names, 40) do
+		local value = sanitizeValue(instance:GetAttribute(names[i]), 0, 0, 10, 120, {}, nil)
+		if value ~= nil then
+			attributes[safeJsonString(names[i], 80)] = value
+		end
+	end
+	node.attributes = attributes
+	local tags = try(instance.GetTags, instance) or {}
+	table.sort(tags)
+	node.tags = {}
+	for i = 1, math.min(#tags, 20) do
+		table.insert(node.tags, safeJsonString(tags[i], 80))
+	end
+	local counter = { nodes = 0, cut = false }
+	local total
+	node.children, total = {}, #instance:GetChildren()
+	if depth > 0 then
+		node.children = listChildren(instance, depth, maxChildren, b, counter)
+	end
+	node.childCount = total
+	return node, counter.cut or b.spent or (depth > 0 and total > maxChildren)
+end
+
+PROBES.module = function(args, b)
+	local instance, err = resolvePath(args.path)
+	if not instance then
+		error(err, 0)
+	end
+	if instance.ClassName ~= "ModuleScript" then
+		error("not a ModuleScript", 0)
+	end
+	local found = false
+	for _, loaded in ipairs(try(getloadedmodules) or {}) do
+		if loaded == instance then
+			found = true
+			break
+		end
+		if over(b) then
+			break
+		end
+	end
+	if not found then
+		error("module not loaded; refusing to require", 0)
+	end
+	local ok, value = pcall(require, instance)
+	if not ok then
+		error("require failed: " .. safeJsonString(maskText(tostring(value)), 200), 0)
+	end
+	local snapshot =
+		sanitizeValue(value, 0, clampInt(args.maxDepth, 0, 3, 2), clampInt(args.maxKeys, 1, 200, 100), 200, {}, b)
+	return { path = maskedPath(instance), valueType = typeof(value), value = snapshot }, b.spent
+end
+
+PROBES.remotes = function(args, b)
+	local rootInstance = game
+	if type(args.path) == "string" and args.path ~= "" and args.path ~= "game" then
+		local err
+		rootInstance, err = resolvePath(args.path)
+		if not rootInstance then
+			error(err, 0)
+		end
+	end
+	local pattern = type(args.pattern) == "string" and string.lower(string.sub(args.pattern, 1, 100)) or ""
+	local max = clampInt(args.max, 1, 300, 300)
+	local found, truncated = {}, false
+	local function consider(candidate)
+		if REMOTE_CLASSES[candidate.ClassName] then
+			local path = maskedPath(candidate)
+			if pattern == "" or string.find(string.lower(path), pattern, 1, true) then
+				if #found >= max then
+					truncated = true
+					return false
+				end
+				table.insert(found, { path = path, className = candidate.ClassName })
+			end
+		end
+		return true
+	end
+	local function scan(container)
+		if not consider(container) then
+			return
+		end
+		for _, candidate in ipairs(try(container.GetDescendants, container) or {}) do
+			if over(b) then
+				truncated = true
+				return
+			end
+			if not consider(candidate) then
+				return
+			end
+		end
+	end
+	if rootInstance == game then
+		for _, service in ipairs(game:GetChildren()) do
+			if not CORE_ROOTS[service.Name] then
+				scan(service)
+				if truncated then
+					break
+				end
+			end
+		end
+	else
+		scan(rootInstance)
+	end
+	table.sort(found, function(x, y)
+		if x.path ~= y.path then
+			return x.path < y.path
+		end
+		return x.className < y.className
+	end)
+	return { count = #found, remotes = found }, truncated
+end
+
+PROBES.refresh = function(args, b)
+	local instance, err = resolvePath(args.path)
+	if not instance then
+		error(err, 0)
+	end
+	if not instance:IsA("LuaSourceContainer") then
+		error("not a script", 0)
+	end
+	if not probeCapabilities.decompile then
+		error("decompile unavailable", 0)
+	end
+	local hash = try(getscripthash, instance)
+	local ok, source = pcall(decompile, instance)
+	if not ok or type(source) ~= "string" then
+		error("decompile failed: " .. safeJsonString(maskText(tostring(source)), 200), 0)
+	end
+	local bytes = #source
+	return {
+		path = maskedPath(instance),
+		hash = type(hash) == "string" and hash or nil,
+		bytes = bytes,
+		source = safeJsonString(source, REFRESH_MAX_BYTES),
+		truncated = bytes > REFRESH_MAX_BYTES,
+	},
+		bytes > REFRESH_MAX_BYTES
+end
+
+PROBES.watch = function(args, b)
+	if watchActive then
+		error("another watch is running", 0)
+	end
+	local targets = args.targets
+	if type(targets) ~= "table" or #targets == 0 then
+		error("targets required", 0)
+	end
+	if #targets > 10 then
+		error("max 10 targets", 0)
+	end
+	local seconds = clampInt(args.seconds, 1, 15, 5)
+	local outgoing = args.outgoing == true
+	watchActive = true
+	local conns, records, outgoingByRemote = {}, {}, {}
+	local hookInstalled, hookActive, original = false, true, nil
+	local outgoingNote
+	local ok, failure = pcall(function()
+		for _, target in ipairs(targets) do
+			local record = newRecord()
+			record.kind = type(target) == "table" and tostring(target.kind) or "?"
+			table.insert(records, record)
+			local instance, err
+			if type(target) == "table" then
+				instance, err = resolvePath(target.path)
+			else
+				err = "target must be an object"
+			end
+			if not instance then
+				record.path = type(target) == "table" and safeJsonString(maskText(tostring(target.path)), 200) or "?"
+				record.error = err
+				continue
+			end
+			record.path = maskedPath(instance)
+			record.className = instance.ClassName
+			local function onCall(...)
+				pcall(recordCall, record, table.pack(...))
+			end
+			if target.kind == "event" then
+				local signal
+				if instance:IsA("RemoteEvent") or instance:IsA("UnreliableRemoteEvent") then
+					signal = instance.OnClientEvent
+					if outgoing and not outgoingByRemote[instance] then
+						record.outgoing = newRecord()
+						outgoingByRemote[instance] = record.outgoing
+					end
+				elseif instance:IsA("BindableEvent") then
+					signal = instance.Event
+				end
+				if signal then
+					table.insert(conns, signal:Connect(onCall))
+				else
+					record.error = "not an event instance"
+				end
+			elseif target.kind == "attribute" then
+				if type(target.name) ~= "string" or target.name == "" then
+					record.error = "attribute name required"
+				else
+					record.name = safeJsonString(target.name, 80)
+					table.insert(
+						conns,
+						instance:GetAttributeChangedSignal(target.name):Connect(function()
+							onCall(instance:GetAttribute(target.name))
+						end)
+					)
+				end
+			elseif target.kind == "value" then
+				if instance:IsA("ValueBase") then
+					table.insert(conns, instance.Changed:Connect(onCall))
+				else
+					record.error = "not a ValueBase"
+				end
+			else
+				record.error = "unknown target kind"
+			end
+		end
+		if next(outgoingByRemote) ~= nil then
+			if not probeCapabilities.hookmetamethod then
+				outgoingNote = "outgoing unavailable: hookmetamethod/getnamecallmethod missing"
+			elseif hookBroken then
+				outgoingNote = "outgoing unavailable: a previous namecall hook could not be restored"
+			else
+				local function hook(self, ...)
+					local method = getnamecallmethod()
+					if hookActive and (method == "FireServer" or method == "InvokeServer") then
+						local rec = outgoingByRemote[self]
+						if rec then
+							pcall(recordCall, rec, table.pack(...))
+						end
+					end
+					return original(self, ...)
+				end
+				local wrapped = hook
+				if type(newcclosure) == "function" then
+					wrapped = newcclosure(hook)
+				end
+				original = hookmetamethod(game, "__namecall", wrapped)
+				hookInstalled = true
+			end
+		end
+		local untilClock = os.clock() + seconds
+		while os.clock() < untilClock and not state.stopped do
+			task.wait(0.1)
+		end
+	end)
+	hookActive = false -- from here the hook only passes calls through
+	for _, connection in ipairs(conns) do
+		pcall(function()
+			connection:Disconnect()
+		end)
+	end
+	if hookInstalled then
+		local restored = pcall(hookmetamethod, game, "__namecall", original)
+		if not restored then
+			hookBroken = true
+		end
+	end
+	watchActive = false
+	if not ok then
+		error(safeJsonString(maskText(tostring(failure)), 300), 0)
+	end
+	return { seconds = seconds, outgoingNote = outgoingNote, targets = records }, false
+end
+
+local function runProbe(id, request)
+	local started = os.clock()
+	local response = { id = id, ok = false, elapsedMs = 0, truncated = false }
+	local kind = type(request) == "table" and request.kind or nil
+	local handler = type(kind) == "string" and PROBES[kind] or nil
+	if not handler then
+		response.error = "unknown probe kind: " .. safeJsonString(tostring(kind), 40)
+	else
+		local args = type(request.args) == "table" and request.args or {}
+		refreshPlayerNames()
+		local b = newBudget(PROBE_BUDGET)
+		local ok, result, truncated = pcall(handler, args, b)
+		if ok then
+			response.ok = true
+			response.result = result
+			response.truncated = truncated == true or b.spent
+		else
+			response.error = safeJsonString(maskText(tostring(result)), 300)
+		end
+	end
+	response.elapsedMs = math.floor((os.clock() - started) * 1000)
+	local encodedOk, encoded = pcall(HttpService.JSONEncode, HttpService, response)
+	if not encodedOk or #encoded > MAX_RESPONSE_BYTES then
+		encoded = HttpService:JSONEncode({
+			id = id,
+			ok = false,
+			error = "response not encodable or too large",
+			elapsedMs = response.elapsedMs,
+			truncated = false,
+		})
+	end
+	pcall(writefile, PROBE_DIR .. "/res-" .. id .. ".json", encoded)
+end
+
+local function writeHeartbeat(seq)
+	pcall(
+		writefile,
+		PROBE_DIR .. "/agent.json",
+		HttpService:JSONEncode({
+			placeId = safeJsonNumber(game.PlaceId),
+			gameId = safeJsonNumber(game.GameId),
+			seq = seq,
+			probeVersion = PROBE_VERSION,
+			enabled = probesEnabled,
+			reason = probeReason,
+			capabilities = probeCapabilities,
+		})
+	)
+end
+
+local function probeShutdown()
+	if probeCapabilities.delfile then
+		pcall(delfile, PROBE_DIR .. "/agent.json")
+	end
+end
+
+task.spawn(function()
+	local seq = 0
+	while not state.stopped do
+		seq += 1
+		writeHeartbeat(seq)
+		local waited = 0
+		while waited < 2 and not state.stopped do
+			task.wait(0.25)
+			waited += 0.25
+		end
+	end
+end)
+
+if probesEnabled then
+	task.spawn(function()
+		-- Leftovers from an earlier run would be answered with stale intent: clear them.
+		for _, file in ipairs(try(listfiles, PROBE_DIR) or {}) do
+			local name = string.match(tostring(file), "([^/\\]+)$") or ""
+			if string.match(name, "^req%-") or string.match(name, "^res%-") then
+				pcall(delfile, file)
+			end
+		end
+		local handled, failures = {}, {}
+		while not state.stopped do
+			local present = {}
+			for _, file in ipairs(try(listfiles, PROBE_DIR) or {}) do
+				local name = string.match(tostring(file), "([^/\\]+)$") or ""
+				local id = string.match(name, "^req%-([%w_%-]+)%.json$")
+				if id and #id <= 64 then
+					present[id] = true
+					if not handled[id] then
+						local readOk, text = pcall(readfile, file)
+						local decodeOk, request = false, nil
+						if readOk and type(text) == "string" then
+							decodeOk, request = pcall(HttpService.JSONDecode, HttpService, text)
+						end
+						failures[id] = (failures[id] or 0) + 1
+						if decodeOk or failures[id] > 5 then
+							handled[id] = true
+							if not pcall(delfile, file) then
+								handled[id] = true -- never answer the same file twice even if it cannot be removed
+							end
+							task.spawn(runProbe, id, decodeOk and request or nil)
+						end
+					end
+				end
+			end
+			for id in pairs(handled) do
+				if not present[id] then
+					handled[id] = nil
+					failures[id] = nil
+				end
+			end
+			task.wait(0.25)
+		end
+	end)
+end
+
 local api = {}
 function api.Stop()
 	state.stopped = true
+	probeShutdown()
+	if teleportQueue then
+		-- Best effort: an empty queue call asks the executor to drop the queued resume (support varies by executor).
+		pcall(teleportQueue, "")
+	end
+	teleportArmed = false
+	probeCapabilities.persistTeleport = false
 	for _, connection in ipairs(connections) do
 		pcall(function()
 			connection:Disconnect()
@@ -438,6 +1302,15 @@ function api.Stats()
 	return writeStatus()
 end
 api.Root = root
+api.Probes = { enabled = probesEnabled, reason = probeReason, dir = PROBE_DIR }
 env.__AHL_LIVE = api
-print("[AHL Live] streaming to workspace/" .. root)
+print(
+	"[AHL Live] streaming to workspace/"
+		.. root
+		.. " (probes: "
+		.. probeReason
+		.. ", teleport: "
+		.. (teleportArmed and "armed" or teleportReason)
+		.. ")"
+)
 return api

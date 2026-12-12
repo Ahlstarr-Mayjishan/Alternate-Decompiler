@@ -159,7 +159,8 @@ def build_generation(live, out, exe, keep, log):
         # convert-native already analysed this generation; a second full analysis (--reindex --previous)
         # roughly doubled build time, so only the cheap graph diff is computed here.
         run_exe(exe, ["--diff", previous, target, "--md"], log, capture=out / "live-diff.md")
-    status = {"generation": number, "workspace": name, "scripts": len(scripts), "remotes": len(remotes)}
+    # agentRoot lets the MCP server find the agent's probe/ mailbox (see dev/LIVE-MODE.md "Live probes").
+    status = {"generation": number, "workspace": name, "scripts": len(scripts), "remotes": len(remotes), "agentRoot": str(Path(live).resolve())}
     write_atomic(out / "live-status.json", dumps(status) + "\n")
     for old in sorted(out.glob("gen-[0-9][0-9][0-9][0-9][0-9][0-9]"))[:-keep]:
         shutil.rmtree(old, ignore_errors=True)  # best effort: a reader may still hold a file open

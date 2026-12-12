@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import sys
+from . import live_probe
 from .index import MCP_PROTOCOL_VERSION, VERSION, GameRefIndex, QueryError  # noqa: F401  (MCP_PROTOCOL_VERSION kept for compat)
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -13,7 +14,7 @@ SERVER_INSTRUCTIONS = (
     "Potassium game-reference brain for an exported Roblox game. Start with prompt `onboard-game` or tool `get_game_brain`. "
     "For any 'how does feature/action X work' question call `get_feature_brief` first (remotes, packets, flows, anti-cheat, "
     "runtime values and source slices in one call), then drill down with get_protocol / trace / get_script. "
-    "In Live Mode call `get_live_status` to see the current generation and what changed. All tools are read-only."
+    "In Live Mode call `get_live_status` for the current generation; `live_*` tools probe the running game. All tools are read-only."
 )
 
 _ALL_TOOLS = [
@@ -396,15 +397,61 @@ _BRAIN_TOOLS = [
     },
     {
         "name": "get_live_status",
-        "description": "Live Mode status of this MCP server: mode (live|static), current generation, active workspace folder, script/remote counts, number of hot reloads, and the latest live-diff.md text (what changed since the previous generation).",
+        "description": "Live Mode status of this MCP server: mode (live|static), current generation, active workspace folder, script/remote counts, number of hot reloads, the latest live-diff.md text (what changed since the previous generation), and `agent` (in-game probe agent connected, placeId, capabilities).",
         "inputSchema": {"type": "object", "properties": {}},
     },
 ]
 
+_LIVE_TOOLS = [
+    {
+        "name": "live_inspect",
+        "description": "Live probe (needs Live Mode agent): inspect an Instance in the running game by path (class, attributes, tags, key props, children); module=true also snapshots a loaded ModuleScript. Adds a `static` cross-reference (script role, remote senders/listeners, hash unchanged/changed since export).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "e.g. ReplicatedStorage/Remotes/Action or game.Players.<LocalPlayer>.PlayerGui."},
+                "depth": {"type": "integer", "description": "Child levels 0..3 (default 1).", "default": 1, "minimum": 0, "maximum": 3},
+                "module": {"type": "boolean", "description": "Also snapshot the ModuleScript's return value (loaded modules only).", "default": False},
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "live_watch",
+        "description": "Live probe: observe a remote (by name) or explicit targets for a few seconds: call counts, argument shapes, sample values, compared with the static protocol. outgoing=true also counts client FireServer/InvokeServer (pass-through hook).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "remote": {"type": "string", "description": "Remote name; resolved through the static index."},
+                "targets": {"type": "array", "maxItems": 10, "items": {"type": "object", "properties": {"path": {"type": "string"}, "kind": {"type": "string", "enum": ["event", "attribute", "value"]}, "name": {"type": "string"}}, "required": ["path", "kind"]}},
+                "seconds": {"type": "integer", "description": "Window 1..15 (default 5).", "default": 5, "minimum": 1, "maximum": 15},
+                "outgoing": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "live_verify",
+        "description": "Live probe: compare static remote inventory with the running game: missingAtRuntime, newAtRuntime, and unresolved static call sites whose string name now matches a runtime remote.",
+        "inputSchema": {"type": "object", "properties": {"query": {"type": "string", "description": "Optional path substring filter.", "default": ""}}},
+    },
+    {
+        "name": "live_refresh_script",
+        "description": "Live probe: decompile one script in the running game now and diff it against the exported source (changed, exported/live hash, unified diff <=120 lines).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Runtime path of the script."},
+                "name": {"type": "string", "description": "Static script name or logical path (used when path is omitted)."},
+                "forceDiff": {"type": "boolean", "description": "Include the text diff even when bytecode is unchanged.", "default": False},
+            },
+        },
+    },
+]
+
 # Visible tools: everything not folded into a composite, plus the composites. Folded names stay callable (deprecated aliases).
-MCP_TOOLS = [t for t in _ALL_TOOLS if t["name"] not in _CONSOLIDATED] + _COMPOSITE_TOOLS + _BRAIN_TOOLS
+MCP_TOOLS = [t for t in _ALL_TOOLS if t["name"] not in _CONSOLIDATED] + _COMPOSITE_TOOLS + _BRAIN_TOOLS + _LIVE_TOOLS
 for _tool in MCP_TOOLS:
-    _tool["annotations"] = {"readOnlyHint": True, "openWorldHint": False}
+    _tool["annotations"] = {"readOnlyHint": True, "openWorldHint": _tool["name"].startswith("live_")}
 
 # Integer bounds mirror the clamps the index methods apply (default clamp 80/4/10/60; overrides below).
 _LIMIT_MAX_OVERRIDES = {
@@ -847,8 +894,10 @@ def _live_status(holder: _IndexHolder) -> dict:
             pass
         out["liveDiff"] = diff
         out["liveDiffTruncated"] = truncated
+        out["agent"] = live_probe.agent_status(holder)
     else:
         out["liveDiff"] = None
+        out["agent"] = {"connected": False, "reason": live_probe.NOT_AVAILABLE}
         out["hint"] = 'Static workspace (no live-status.json). Use get_update_diff {"old_workspace": "<previous converted workspace>", "as_markdown": true} to compare updates.'
     return out
 
@@ -1083,7 +1132,14 @@ def serve_mcp(workspace: str | Path) -> int:
             elif method == "tools/call":
                 tname = params.get("name", "")
                 targs = params.get("arguments") or {}
-                data = _live_status(holder) if tname == "get_live_status" else _dispatch_tool(index, tname, targs)
+                if tname == "get_live_status":
+                    data = _live_status(holder)
+                elif tname in live_probe.LIVE_TOOL_NAMES:
+                    data = _fit_budget(live_probe.dispatch(tname, holder, index, targs), live_probe.LIVE_MAX_BYTES)
+                else:
+                    data = _dispatch_tool(index, tname, targs)
+                    if tname == "get_feature_brief" and holder.is_live and isinstance(data, dict):
+                        data["liveHint"] = "Verify against the running game: live_watch {remote}, live_inspect {path}, live_verify {query}."
                 data = _fit_budget(data, MAX_RESPONSE_BYTES)
                 # Use compact JSON encoding to minimize LLM token consumption per MCP tool call.
                 result = {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, separators=(",", ":"))}], "isError": False}

@@ -108,6 +108,10 @@ const QUERY_PKG_FILES: &[(&str, &[u8])] = &[
         include_bytes!("../../../scripts/potassium_ref_query_pkg/mcp.py"),
     ),
     (
+        "potassium_ref_query_pkg/live_probe.py",
+        include_bytes!("../../../scripts/potassium_ref_query_pkg/live_probe.py"),
+    ),
+    (
         "potassium_ref_query_pkg/cli.py",
         include_bytes!("../../../scripts/potassium_ref_query_pkg/cli.py"),
     ),
