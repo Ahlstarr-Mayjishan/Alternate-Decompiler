@@ -2861,6 +2861,150 @@ def benchmark(directory, count):
             "deterministic": True, "originalFilesUnchanged": True, "stats": report["stats"]}
 
 
+class RenderFixTests(unittest.TestCase):
+    def setUp(self):
+        if str(ROOT / "scripts") not in sys.path:
+            sys.path.insert(0, str(ROOT / "scripts"))
+
+    def test_interaction_surface_cs_row_ignores_listener_live_evidence(self):
+        from types import SimpleNamespace as NS
+        from potassium_ref_pkg.surface import build_interaction_surface, render_interaction_surface_md
+        nodes = {
+            "s1": NS(logical="StarterGui/Hud/Sender", readable="s1.luau", segments=("StarterGui", "Hud", "Sender")),
+            "s2": NS(logical="Players/Acct/PlayerGui/Hud/Sender", readable="s2.luau", segments=("Players", "Acct", "PlayerGui", "Hud", "Sender")),
+        }
+        export = NS(nodes=nodes)
+        protocol = [
+            {"id": "r1", "className": "RemoteEvent", "logicalPath": "ReplicatedStorage/NB/FragmentUpdate",
+             "sends": [{"direction": "client->server", "api": "FireServer", "script": "s1", "line": 7, "argCount": 0},
+                       {"direction": "client->server", "api": "FireServer", "script": "s2", "line": 7, "argCount": 0}],
+             "listeners": [{"script": "s1", "line": 9}],
+             "liveSpy": {"count": 1, "clientToServerCount": 0, "serverToClientCount": 1, "sampleArgs": "{x=1}"},
+             "observedSamples": [{"direction": "server->client", "evidence": "observed-live-flow"}]},
+            {"id": "r2", "className": "RemoteEvent", "logicalPath": "ReplicatedStorage/NB/ListenOnly",
+             "sends": [], "listeners": [{"script": "s1", "line": 3}],
+             "liveSpy": {"count": 1, "clientToServerCount": 0, "serverToClientCount": 2},
+             "observedSamples": [{"direction": "server->client"}]},
+        ]
+        surface = build_interaction_surface(export, protocol, {}, {}, [], [], {}, set())
+        self.assertEqual([e["name"] for e in surface["entrypoints"]], ["FragmentUpdate"])
+        entry = surface["entrypoints"][0]
+        self.assertTrue(entry["callExpr"].endswith(":FireServer()"), entry["callExpr"])
+        self.assertFalse(entry["liveVerified"])
+        self.assertFalse(entry["gcVerified"])
+        self.assertIsNone(entry["liveSpy"])
+        self.assertEqual(len(entry["callers"]), 1)
+        text = render_interaction_surface_md(surface)
+        self.assertNotIn("[LIVE]", text)
+        self.assertNotIn("spy:", text)
+
+    def test_canonical_site_key_and_dedupe_sites(self):
+        from potassium_ref_pkg.model import canonical_site_key, dedupe_sites
+        self.assertEqual(canonical_site_key("Players/Moonfox/PlayerGui/Hud/Bash"), "StarterGui/Hud/Bash")
+        self.assertEqual(canonical_site_key("Players/Moonfox/PlayerScripts/Cam"), "StarterPlayer/StarterPlayerScripts/Cam")
+        self.assertEqual(canonical_site_key("Players/Moonfox/Backpack/Sword/Swing"), "StarterPack/Sword/Swing")
+        self.assertEqual(canonical_site_key("Workspace/Models/A/Bash"), "Workspace/Models/A/Bash")
+        items = [
+            {"logicalPath": "Players/Moonfox/PlayerGui/Hud/Bash", "line": 4},
+            {"logicalPath": "StarterGui/Hud/Bash", "line": 4},
+            {"logicalPath": "Workspace/M/Bash", "line": 4},
+            {"logicalPath": "Workspace/M/Bash", "line": 4},
+            {"logicalPath": "Workspace/M/Bash", "line": 5},
+        ]
+        out = dedupe_sites(items, lambda x: x["logicalPath"], lambda x: x["line"])
+        self.assertEqual([(x["logicalPath"], x["line"]) for x in out],
+                         [("StarterGui/Hud/Bash", 4), ("Workspace/M/Bash", 4), ("Workspace/M/Bash", 5)])
+
+    def test_anti_cheat_dedupes_clones_and_hides_account_names(self):
+        from types import SimpleNamespace as NS
+        from potassium_ref_pkg.anticheat import build_anti_cheat_map, render_anti_cheat_markdown
+        src = "local p = game.Players.LocalPlayer\np:Kick('x')\n"
+
+        def node(i, logical):
+            return NS(id=i, logical=logical, segments=tuple(logical.split("/")), missing=False, text=src, cls="LocalScript")
+
+        export = NS(scripts=[
+            node("a", "Players/Moonfox/PlayerGui/Guard"),
+            node("b", "StarterGui/Guard"),
+            node("c", "Workspace/Models/Guard"),
+            node("d", "Workspace/Models/Guard"),
+            node("e", "Workspace/Chars/Zephyr/Guard"),
+            node("f", "ZephyrModel/Guard"),
+        ])
+        table = build_anti_cheat_map(export)
+        kicks = [f for f in table["findings"] if f["category"] == "kick"]
+        self.assertEqual([f["script"] for f in kicks], ["b"])
+        self.assertEqual(table["summary"]["kick"]["count"], 1)
+        text = render_anti_cheat_markdown({"findings": [kicks[0]], "summary": table["summary"], "serverValidators": []},
+                                          lambda i: "Players/Moonfox/PlayerGui/Guard")
+        self.assertNotIn("Moonfox", text)
+        self.assertIn("Players/&lt;LocalPlayer&gt;/PlayerGui/Guard", text)
+
+    def test_state_bus_rows_dedupe_cloned_sites(self):
+        from potassium_ref_pkg.render import _dedupe_bus
+        sites = [{"logicalPath": "Players/Moonfox/PlayerGui/Hud/Bash", "line": 3},
+                 {"logicalPath": "StarterGui/Hud/Bash", "line": 3},
+                 {"logicalPath": "Workspace/A/Bash", "line": 3},
+                 {"logicalPath": "Workspace/A/Bash", "line": 3}]
+        self.assertEqual([x["logicalPath"] for x in _dedupe_bus(sites)], ["StarterGui/Hud/Bash", "Workspace/A/Bash"])
+        from types import SimpleNamespace as NS
+        from potassium_ref_pkg.model import source_key_fn
+        nodes = {i: NS(text="print(1)") for i in ("a", "b", "c")}
+        nodes["d"] = NS(text="print(2)")
+        skey = source_key_fn(NS(nodes=nodes))
+        sites = [{"logicalPath": "ZephyrModel/Bash", "line": 5, "script": "a"},
+                 {"logicalPath": "Workspace/Chars/Zephyr/Bash", "line": 5, "script": "b"},
+                 {"logicalPath": "StarterPlayer/StarterCharacterScripts/Bash", "line": 5, "script": "c"},
+                 {"logicalPath": "Workspace/Other/Bash", "line": 5, "script": "d"}]
+        self.assertEqual([x["script"] for x in _dedupe_bus(sites, skey)], ["c", "d"])
+
+    def test_physics_core_note_uses_raw_gameplay_count(self):
+        from types import SimpleNamespace as NS
+        from potassium_ref_pkg.surface import build_interaction_surface, render_interaction_surface_md
+        nodes = {i: NS(text="x.WalkSpeed = 1", logical="p", readable="p", segments=("p",)) for i in "abcde"}
+        export = NS(nodes=nodes)
+        writes = [{"script": i, "logicalPath": path, "line": 3, "readableFile": f"{i}.luau"} for i, path in
+                  zip("abc", ["Workspace/Chars/Zephyr/Bash", "ZephyrModel/Bash", "StarterPlayer/StarterCharacterScripts/Bash"])]
+        writes += [{"script": "d", "logicalPath": "Players/Acct/PlayerScripts/PlayerModule/Cam", "line": 9, "readableFile": "d.luau", "isRobloxCore": True}]
+        pm = {"property": "WalkSpeed", "writes": writes, "writeCount": 4, "gameplayWriteCount": 3, "readCount": 0}
+        surface = build_interaction_surface(export, [], {}, {}, [], [pm], {}, set())
+        self.assertEqual(surface["physicsMutators"][0]["rawGameplayWrites"], 3)
+        self.assertEqual(len(surface["physicsMutators"][0]["writes"]), 2)
+        text = render_interaction_surface_md(surface)
+        self.assertIn("(+1 core)", text)
+        self.assertEqual(text.count("Bash:3"), 1)
+
+    def test_fix_code_spans(self):
+        from potassium_ref_pkg.model import fix_code_spans
+        self.assertEqual(fix_code_spans("- `a&#124;b` ok"), "- `a|b` ok")
+        self.assertEqual(fix_code_spans("| `a&#124;b` | c |"), "| `a\\|b` | c |")
+        self.assertEqual(fix_code_spans("- `x &gt; 5` and `t&#91;1&#93;`"), "- `x > 5` and `t[1]`")
+        self.assertEqual(fix_code_spans("a &gt; b &#124; c `d`"), "a &gt; b &#124; c `d`")
+        fenced = "```\n`a&#124;b`\n```"
+        self.assertEqual(fix_code_spans(fenced), fenced)
+        self.assertEqual(fix_code_spans("- `a&#96;b`"), "- `` a`b ``")
+
+    def test_extract_table_schema_keeps_nested_calls_whole(self):
+        from potassium_ref_pkg.data_schemas import _top_level_value, extract_table_schema
+        self.assertEqual(_top_level_value("Color3.fromRGB(101, 200, 50), -- c"), "Color3.fromRGB(101, 200, 50)")
+        self.assertEqual(_top_level_value('"a, b", X = 1'), '"a, b"')
+        self.assertEqual(_top_level_value("{1, 2}; y"), "{1, 2}")
+        text = (
+            "return {\n"
+            "\tSword = {\n"
+            "\t\tColor = Color3.fromRGB(101, 200, 50),\n"
+            "\t\tTilt = CFrame.Angles(3.14, 0, 0),\n"
+            '\t\tLabel = "Hi, there", Cost = 5,\n'
+            "\t},\n"
+            "}\n"
+        )
+        schema = extract_table_schema(text)
+        fields = schema["samples"][0]["fields"]
+        self.assertEqual(fields["Color"], "Color3.fromRGB(101, 200, 50)")
+        self.assertEqual(fields["Tilt"], "CFrame.Angles(3.14, 0, 0)")
+        self.assertEqual(fields["Label"], '"Hi, there"')
+
+
 def main():
     global QA
     parser = argparse.ArgumentParser()
@@ -2869,7 +3013,7 @@ def main():
     args = parser.parse_args()
     QA = args.report.parent.resolve()
     QA.mkdir(parents=True, exist_ok=True)
-    suite = unittest.defaultTestLoader.loadTestsFromTestCase(ReferenceTests)
+    suite = unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(ReferenceTests), unittest.defaultTestLoader.loadTestsFromTestCase(RenderFixTests)])
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     report = {"toolSha256": hashlib.sha256((ROOT / "scripts/potassium_ref.py").read_bytes()).hexdigest(),
               "pythonVersion": sys.version.split()[0], "testsRun": result.testsRun, "failures": len(result.failures), "errors": len(result.errors), "success": result.wasSuccessful()}

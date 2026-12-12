@@ -5,7 +5,7 @@ frame/tick loops, and character/camera physics mutators into one actionable map.
 """
 from __future__ import annotations
 from collections import defaultdict
-from .model import is_roblox_core_segments
+from .model import dedupe_sites, is_roblox_core_segments, source_key_fn
 
 _DOMAIN_RULES = (
     ("Combat", ("shoot", "fire", "attack", "hit", "damage", "dmg", "weapon", "gun", "sword", "melee", "skill", "combat", "reload", "bullet", "slash", "punch", "cast", "ability", "strike", "parry", "block")),
@@ -59,6 +59,20 @@ def _infer_arg_tuple_from_sends(sends: list[dict]) -> list[str]:
     return out
 
 
+def _dedupe_physics(physics_mutators, skey):
+    out = []
+    for pm in (physics_mutators or [])[:20]:
+        writes = pm.get("writes", [])
+        cp = dict(pm)
+        cp["rawGameplayWrites"] = sum(1 for w in writes if not w.get("isRobloxCore") and not w.get("isLibrary"))
+        cp["writes"] = dedupe_sites(
+            writes, lambda w: w.get("logicalPath") or "", lambda w: w.get("line", 0),
+            source_key_of=lambda w: skey(w.get("script")),
+        )
+        out.append(cp)
+    return out
+
+
 def build_interaction_surface(
     export,
     protocol: list[dict],
@@ -70,6 +84,7 @@ def build_interaction_surface(
     clone_set: set[str],
 ) -> dict:
     """Synthesize the cross-referenced AI Action & Control Surface."""
+    skey = source_key_fn(export)
     pitfalls_by_script: dict[str, set[str]] = defaultdict(set)
     for pf in pitfalls or []:
         sid = pf.get("id")
@@ -111,10 +126,16 @@ def build_interaction_surface(
             continue
         sends = item.get("sends") or []
         listeners = item.get("listeners") or []
-        cs_sends = [s for s in sends if s.get("direction") == "client->server"]
+        cs_sends = [
+            s for s in sends
+            if s.get("direction") == "client->server"
+            and str(s.get("api") or "").split(":")[0] in {"FireServer", "InvokeServer"}
+        ]
         live_spy = item.get("liveSpy") or {}
-        if not cs_sends and not live_spy.get("clientToServerCount"):
+        cs_live = int(live_spy.get("clientToServerCount") or 0) > 0
+        if not cs_sends and not cs_live:
             continue
+        samples = item.get("observedSamples") or []
         rname = item["logicalPath"].split("/")[-1]
         callers = []
         caller_pitfalls = set()
@@ -137,11 +158,20 @@ def build_interaction_surface(
                         remotes_by_script[sid].append(rname)
             for pk in pitfalls_by_script.get(sid, ()):
                 caller_pitfalls.add(pk)
+        callers = dedupe_sites(callers, lambda c: c["logicalPath"], lambda c: c["line"],
+                               source_key_of=lambda c: skey(c["script"]))
 
         method = "InvokeServer" if cls == "RemoteFunction" else "FireServer"
         inferred_args = _infer_arg_tuple_from_sends(cs_sends)
-        spy_types = (live_spy.get("observedArgTypes") or []) if live_spy.get("clientToServerCount") else []
-        arg_sig = ", ".join(spy_types) if spy_types else (", ".join(inferred_args) if inferred_args else "...")
+        spy_types = (live_spy.get("observedArgTypes") or []) if cs_live else []
+        if spy_types:
+            arg_sig = ", ".join(spy_types)
+        elif inferred_args:
+            arg_sig = ", ".join(inferred_args)
+        elif cs_sends and all(int(s.get("argCount") or 0) == 0 for s in cs_sends):
+            arg_sig = ""
+        else:
+            arg_sig = "..."
         call_expr = f"{_luau_path_expr(item['logicalPath'])}:{method}({arg_sig})"
         domain = _classify_domain(rname, item["logicalPath"])
         entry = {
@@ -155,12 +185,13 @@ def build_interaction_surface(
             "serverToClient": len(listeners),
             "commands": (item.get("commands") or [])[:6],
             "inferredArgTuple": inferred_args,
-            "liveVerified": bool(live_spy.get("count") or item.get("observedSamples")),
+            "liveVerified": bool(cs_live or any(o.get("direction") == "client->server" for o in samples)),
             "gcVerified": any(
                 o.get("evidence") in {"observed-live-flow", "observed-upvalue"}
-                for o in (item.get("observedSamples") or [])
+                and o.get("direction") != "server->client"
+                for o in samples
             ),
-            "liveSpy": live_spy if live_spy else None,
+            "liveSpy": live_spy if cs_live else None,
             "pitfalls": sorted(caller_pitfalls),
             "callers": callers[:6],
         }
@@ -231,7 +262,7 @@ def build_interaction_surface(
         "entrypoints": entrypoints[:120],
         "keybinds": keybind_surface[:40],
         "loops": loop_surface[:50],
-        "physicsMutators": (physics_mutators or [])[:20],
+        "physicsMutators": _dedupe_physics(physics_mutators, skey),
     }
 
 
@@ -291,9 +322,10 @@ def render_interaction_surface_md(surface: dict, max_bytes: int = 9600) -> str:
     else:
         for pm in phys[:10]:
             gp_writes = [w for w in pm.get("writes", []) if not w.get("isRobloxCore") and not w.get("isLibrary")]
+            raw_gp = pm.get("rawGameplayWrites", len(gp_writes))
             shown = gp_writes[:4] if gp_writes else pm.get("writes", [])[:3]
             w_str = ", ".join(f"[{w['logicalPath'].split('/')[-1]}:{w['line']}]({w['readableFile']})" for w in shown) or "none"
-            core_note = f" (+{pm['writeCount'] - len(gp_writes)} core)" if len(gp_writes) < pm["writeCount"] else ""
+            core_note = f" (+{pm['writeCount'] - raw_gp} core)" if raw_gp < pm["writeCount"] else ""
             phys_lines.append(f"- **`{pm['property']}`** ({pm['gameplayWriteCount']}W{core_note}, {pm['readCount']}R) — {w_str}")
     sections.append(("## Character, Humanoid & Camera Physics Mutators", phys_lines))
 

@@ -13,7 +13,7 @@ from .fast_index import write_query_sqlite
 from .graph import _is_library_node, _subsystem_name
 from .packets import render_packets_markdown
 from .anticheat import render_anti_cheat_markdown
-from .model import FORMAT, HEADER_LINES, PAGE_BYTES, VERSION, RefError, digest, json_bytes, md, normalize_logical_path, safe_name, shorten, shorten_path, utf16_len
+from .model import dedupe_sites, fix_code_spans, source_key_fn, FORMAT, HEADER_LINES, PAGE_BYTES, VERSION, RefError, digest, json_bytes, md, normalize_logical_path, safe_name, shorten, shorten_path, utf16_len
 from .surface import render_interaction_surface_md
 from .ui_map import render_ui_map_markdown
 
@@ -103,11 +103,18 @@ def _disambiguate_remote_labels(paths, limit=28):
             labels.append(lbl)
     return labels
 
+def _dedupe_bus(sites, skey=None):
+    return dedupe_sites(sites, lambda x: x.get("logicalPath") or "", lambda x: x.get("line", 0),
+                        source_key_of=(lambda x: skey(x.get("script"))) if skey else None)
+
+
 def write_file(directory, relative, data):
     path = directory / relative
     if utf16_len(path.parent.parent / path.name) > 32000:
         raise RefError("Output path exceeds the filesystem budget")
     path.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(data, str) and str(relative).endswith(".md"):
+        data = fix_code_spans(data)
     with path.open("xb") as handle:
         handle.write(data.encode("utf-8") if isinstance(data, str) else data)
 
@@ -919,13 +926,14 @@ def render(directory, export, graph, hashes):
         base = f"{ow}.{_clean_inline(item['key'], 38)}"
         return f"{base}: {ty}" if ty else base
 
+    _skey = source_key_fn(export)
     bus_full_entries = []
     if attr_bus:
         lines_a = ["## All Attributes (Owner.Name: Type — Writers -> Readers / Listeners)\n"]
         for item in attr_bus:
             badge = " `[BUS]`" if item.get("crossScriptBus") else ""
-            w_s = ", ".join(shorten_path(x["logicalPath"], 34) + f":{x['line']}" for x in item["writers"][:5]) or "none"
-            r_s = ", ".join(shorten_path(x["logicalPath"], 34) + f":{x['line']}" for x in (item["listeners"] + item["readers"])[:5]) or "none"
+            w_s = ", ".join(shorten_path(x["logicalPath"], 34) + f":{x['line']}" for x in _dedupe_bus(item["writers"], _skey)[:5]) or "none"
+            r_s = ", ".join(shorten_path(x["logicalPath"], 34) + f":{x['line']}" for x in _dedupe_bus(item["listeners"] + item["readers"], _skey)[:5]) or "none"
             lines_a.append(
                 f"- `{md(_fmt_attr_head(item))}`{badge} ({item['writerCount']}W/{item['readerCount']}R/{item['listenerCount']}L) "
                 f"— writes: `{md(w_s)}` -> reads/listens: `{md(r_s)}`"
@@ -935,8 +943,8 @@ def render(directory, export, graph, hashes):
         lines_t = ["## All CollectionService Tags\n"]
         for item in tag_bus:
             badge = " `[BUS]`" if item.get("crossScriptBus") else ""
-            w_s = ", ".join(shorten_path(x["logicalPath"], 34) + f":{x['line']}" for x in item["writers"][:5]) or "none"
-            r_s = ", ".join(shorten_path(x["logicalPath"], 34) + f":{x['line']}" for x in (item["listeners"] + item["readers"])[:5]) or "none"
+            w_s = ", ".join(shorten_path(x["logicalPath"], 34) + f":{x['line']}" for x in _dedupe_bus(item["writers"], _skey)[:5]) or "none"
+            r_s = ", ".join(shorten_path(x["logicalPath"], 34) + f":{x['line']}" for x in _dedupe_bus(item["listeners"] + item["readers"], _skey)[:5]) or "none"
             lines_t.append(
                 f"- `{md(_clean_inline(item['key'], 42))}`{badge} ({item['writerCount']}W/{item['readerCount']}R/{item['listenerCount']}L) "
                 f"— writes: `{md(w_s)}` -> reads/listens: `{md(r_s)}`"
@@ -955,8 +963,8 @@ def render(directory, export, graph, hashes):
         bus_preview.append("## Attribute State Bus (Owner.Name: Type — Writers -> Readers / Listeners)\n")
         for item in attr_bus[:26]:
             badge = " `[BUS]`" if item.get("crossScriptBus") else ""
-            w_s = ", ".join(shorten(x["logicalPath"].split("/")[-1], 24) + f":{x['line']}" for x in item["writers"][:3]) or "none"
-            r_s = ", ".join(shorten(x["logicalPath"].split("/")[-1], 24) + f":{x['line']}" for x in (item["listeners"] + item["readers"])[:3]) or "none"
+            w_s = ", ".join(shorten(x["logicalPath"].split("/")[-1], 24) + f":{x['line']}" for x in _dedupe_bus(item["writers"], _skey)[:3]) or "none"
+            r_s = ", ".join(shorten(x["logicalPath"].split("/")[-1], 24) + f":{x['line']}" for x in _dedupe_bus(item["listeners"] + item["readers"], _skey)[:3]) or "none"
             bus_preview.append(
                 f"- `{md(_fmt_attr_head(item))}`{badge} ({item['writerCount']}W / {item['readerCount']}R / {item['listenerCount']}L) "
                 f"— writes: `{md(w_s)}` -> reads/listens: `{md(r_s)}`"
@@ -966,8 +974,8 @@ def render(directory, export, graph, hashes):
         bus_preview.append("## CollectionService Tag Bus (Add/Remove -> HasTag / AddedSignal)\n")
         for item in tag_bus[:18]:
             badge = " `[BUS]`" if item.get("crossScriptBus") else ""
-            w_s = ", ".join(shorten(x["logicalPath"].split("/")[-1], 24) + f":{x['line']}" for x in item["writers"][:3]) or "none"
-            r_s = ", ".join(shorten(x["logicalPath"].split("/")[-1], 24) + f":{x['line']}" for x in (item["listeners"] + item["readers"])[:3]) or "none"
+            w_s = ", ".join(shorten(x["logicalPath"].split("/")[-1], 24) + f":{x['line']}" for x in _dedupe_bus(item["writers"], _skey)[:3]) or "none"
+            r_s = ", ".join(shorten(x["logicalPath"].split("/")[-1], 24) + f":{x['line']}" for x in _dedupe_bus(item["listeners"] + item["readers"], _skey)[:3]) or "none"
             bus_preview.append(
                 f"- `{md(_clean_inline(item['key'], 42))}`{badge} ({item['writerCount']}W / {item['readerCount']}R / {item['listenerCount']}L) "
                 f"— writes: `{md(w_s)}` -> reads/listens: `{md(r_s)}`"
