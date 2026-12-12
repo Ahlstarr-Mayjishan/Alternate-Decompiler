@@ -13,7 +13,7 @@ from .arch_detect import build_unique_remote_name_map, detect_network_architectu
 from .data_schemas import build_data_schemas
 from .model import FORMAT, HEADER_LINES, REMOTES, SCRIPTS, VERSION, RefError, is_roblox_core_segments, no_links, normalize_player_segments, read_bytes, read_json, regular
 from .semantics import aggregate_semantics
-from .surface import build_interaction_surface, fuse_live_shape, live_remote_lookup, live_shape_map
+from .surface import build_interaction_surface, fuse_live_listener, fuse_live_shape, live_listener_map, live_remote_lookup, live_shape_map
 from .ui_map import build_ui_map
 
 def logical_key(node):
@@ -676,6 +676,11 @@ def build_graph(export, watch, previous, spy_events=None):
     live_shapes = {}
     if isinstance(live_ctx_raw, dict) and isinstance(live_ctx_raw.get("liveArgShapes"), list):
         live_shapes, _ = live_shape_map(live_ctx_raw["liveArgShapes"], remote_by_path, remote_by_name)
+    # Runtime listener state (S->C): metadata only. The observation time is dropped so graph.json stays deterministic.
+    live_listeners = {}
+    if isinstance(live_ctx_raw, dict) and isinstance(live_ctx_raw.get("liveListenerState"), list):
+        live_listeners = {k: {f: v for f, v in rec.items() if f != "at"}
+                          for k, rec in live_listener_map(live_ctx_raw["liveListenerState"], remote_by_path, remote_by_name).items()}
 
     remotes = []
     protocol = []
@@ -778,6 +783,8 @@ def build_graph(export, watch, previous, spy_events=None):
                 }
             if shape:
                 fuse_live_shape(entry_proto, shape)
+            if live_listeners.get(ident):
+                fuse_live_listener(entry_proto, live_listeners[ident])
             protocol.append(entry_proto)
     c2s_slots = c2s_known = c2s_observed = c2s_static = c2s_wrapper = c2s_pusage = 0
     for p_entry in protocol:
@@ -922,6 +929,7 @@ def build_graph(export, watch, previous, spy_events=None):
              "partialOrUnsupportedFiles": sum(item["parseStatus"] not in {"ok", "missing-source"} for item in scripts.values()),
              "runtimeClonesDeduped": len(clone_to_canonical),
              "liveEvidence": len(live_shapes),
+             "liveListeners": len(live_listeners),
              "cToSArgTypes": c_to_s_arg_types,
              "sToCArgTypes": s_to_c_arg_types}
     for name, collection, field in (("require", "requires", "requireSites"), ("remote", "remotes", "remoteSites")):

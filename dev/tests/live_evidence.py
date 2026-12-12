@@ -187,8 +187,8 @@ class AnalyzerFusionTests(unittest.TestCase):
             self.assertEqual(self.graph(root)["stats"]["liveEvidence"], 0)
 
 
-class OverlayTests(unittest.TestCase):
-    """Wave 16: evidence recorded after a generation was built reaches get_protocol without a rebuild."""
+class OverlayBase:
+    """Shared helpers for the overlay test classes (no tests here, so subclasses do not inherit each other's tests)."""
     mcp = probe_tests.mcp
 
     def make(self, tmp, **status):
@@ -216,6 +216,10 @@ class OverlayTests(unittest.TestCase):
         index = holder.get()
         found = index.get_remote_protocol("Action", 5, untyped)
         return index, found
+
+
+class OverlayTests(OverlayBase, unittest.TestCase):
+    """Wave 16: evidence recorded after a generation was built reaches get_protocol without a rebuild."""
 
     def test_overlay_types_slots_filters_untyped_and_keeps_generation(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -306,7 +310,8 @@ class OverlayTests(unittest.TestCase):
     def test_shared_helper_is_identical_and_matches_build_time_fusion(self):
         from potassium_ref_pkg import surface
         from potassium_ref_query_pkg import index as index_mod
-        for name in ("_live_clean_type", "live_remote_lookup", "live_shape_map", "fuse_live_shape"):
+        for name in ("_live_clean_type", "live_remote_lookup", "live_shape_map", "fuse_live_shape", "live_listener_map", "fuse_live_listener",
+                     "live_absent_bound", "_sig_direction", "merge_remote_signature"):
             self.assertEqual(inspect.getsource(getattr(surface, name)), inspect.getsource(getattr(index_mod, name)), name)
         with tempfile.TemporaryDirectory() as tmp:
             plain = build_fixture(Path(tmp) / "plain")
@@ -329,6 +334,239 @@ class OverlayTests(unittest.TestCase):
                 close_index(base)
             got = dict(got, liveSpy={k: v for k, v in got["liveSpy"].items() if k != "overlay"})
             self.assertEqual(got, expected)  # overlay == what a full rebuild would have fused
+
+
+def listener(path, state, at=1000, checks=2, direction="S->C"):
+    return {"kind": "listener", "path": path, "className": "RemoteEvent", "direction": direction, "state": state, "checks": checks, "at": at}
+
+
+def synth(listeners=None, sends=None, spy=None, cls="RemoteEvent", live=None, **extra):
+    """A protocol entry as graph.json holds it, for the pure signature / reason functions."""
+    item = {"id": "r", "logicalPath": "ReplicatedStorage/R", "className": cls, "sends": sends or [], "listeners": listeners or []}
+    if spy is not None:
+        item["liveSpy"] = spy
+    if live is not None:
+        item["liveListener"] = live
+    item.update(extra)
+    return item
+
+
+def sc_listener(*params):
+    return {"script": "x", "line": 1, "api": "OnClientEvent:Connect", "direction": "server->client", "params": list(params)}
+
+
+def spy_s2c(count, arities, types):
+    return {"count": count, "clientToServerCount": 0, "serverToClientCount": count, "observedArgTypes": [], "observedListenerArgTypes": types,
+            "liveShape": {"evidence": "observed-live-shape", "clientToServerCount": 0, "serverToClientCount": count, "arities": {"S->C": arities}}}
+
+
+class ArityBoundTests(unittest.TestCase):
+    """Wave 17 D1: >= 20 events and a max arity below the handler's param count make the trailing slots absent, not unknown."""
+    sig = staticmethod(__import__("potassium_ref_query_pkg.index", fromlist=["x"]).merge_remote_signature)
+
+    def test_threshold_at_20_events(self):
+        for count, absent in ((19, False), (20, True), (89, True)):
+            m = self.sig(synth([sc_listener("a", "b")], spy=spy_s2c(count, [1], ["Instance:Part"])))
+            self.assertEqual(m["signature"]["s2c"], "OnClientEvent(Instance:Part, nil)" if absent else "OnClientEvent(Instance:Part, ??)", count)
+            self.assertEqual(m["signatureSources"]["s2c"], "OO" if absent else "O?", count)
+            self.assertEqual((m["typedSlots"], m["totalSlots"]), (2, 2) if absent else (1, 2), count)
+            self.assertEqual(m.get("absent"), {"s2c": [2]} if absent else None, count)
+
+    def test_variable_arity_uses_the_max_and_bigger_params_stay_unknown(self):
+        m = self.sig(synth([sc_listener("a", "b", "c")], spy=spy_s2c(40, [1, 2], ["string", "number"])))
+        self.assertEqual((m["signature"]["s2c"], m["signatureSources"]["s2c"], m["absent"]), ("OnClientEvent(string, number?, nil)", "OOO", {"s2c": [3]}))
+        full = self.sig(synth([sc_listener("a", "b")], spy=spy_s2c(40, [1, 2], ["string", "number"])))  # arity reaches the params: nothing absent
+        self.assertNotIn("absent", full)
+        self.assertEqual(full["typedSlots"], full["totalSlots"])
+        short = self.sig(synth([sc_listener("a")], spy=spy_s2c(40, [1, 2], ["string", "number"])))  # more args than params: unchanged
+        self.assertNotIn("absent", short)
+
+    def test_only_unknown_slots_and_never_variadic_handlers(self):
+        typed = self.sig(synth([sc_listener("a", "b")], spy=spy_s2c(30, [1], ["string"]), inferredListenerArgTypes=["string", "number"]))
+        self.assertEqual((typed["signatureSources"]["s2c"], typed["signature"]["s2c"]), ("OU", "OnClientEvent(string, number?)"))  # a typed slot is never overridden
+        self.assertNotIn("absent", typed)
+        variadic = self.sig(synth([sc_listener("a", "...")], spy=spy_s2c(30, [1], ["string"])))
+        self.assertNotIn("absent", variadic)
+        self.assertEqual(variadic["signatureSources"]["s2c"][0], "O")
+        no_listener = self.sig(synth([], spy=spy_s2c(30, [1], ["string"])))
+        self.assertNotIn("absent", no_listener)
+
+    def test_static_senders_bound_the_absent_slots(self):
+        def send(count, shapes, api="FireClient"):
+            return {"script": "s", "line": 2, "api": api, "direction": "server->client", "argCount": count, "argShapes": shapes}
+        three = synth([sc_listener("a", "b", "c")], sends=[send(4, ["p", "f(x)", "g(y)", "h(z)"])], spy=spy_s2c(50, [1, 2], ["string", "number"]))
+        m = self.sig(three)  # a static call site passes 3 args: slot 3 stays unknown
+        self.assertEqual((m["signatureSources"]["s2c"], m.get("absent")), ("OO?", None))
+        two = synth([sc_listener("a", "b", "c")], sends=[send(3, ["p", "f(x)", "v"])], spy=spy_s2c(50, [1, 2], ["string", "number"]))
+        m = self.sig(two)  # static max arity 2 equals the live max: slot 3 is absent
+        self.assertEqual((m["signatureSources"]["s2c"], m["absent"]), ("OOO", {"s2c": [3]}))
+        all_clients = synth([sc_listener("a", "b", "c")], sends=[send(3, ["f(x)", "g(y)", "h"], "FireAllClients")], spy=spy_s2c(50, [1, 2], ["string", "number"]))
+        self.assertNotIn("absent", self.sig(all_clients))  # FireAllClients has no player argument
+        for vararg in (["p", "f(x)", "..."], ["p", "table.unpack(t)"], ["p", "f()"], ["p", "self:Get()"], ["p", "a.b(x)"], ["p", "g(y)", "call"]):
+            m = self.sig(synth([sc_listener("a", "b", "c")], sends=[send(len(vararg), vararg)], spy=spy_s2c(50, [1, 2], ["string", "number"])))
+            self.assertNotIn("absent", m, vararg)
+        # a call in a non-last position is one value: FireServer(f(), 1) has arity 2, so slot 3 is still absent
+        mid = synth([{"script": "x", "line": 1, "api": "OnServerEvent:Connect", "direction": "client->server", "params": ["plr", "a", "b", "c"]}],
+                    sends=[{"script": "s", "line": 2, "api": "FireServer", "direction": "client->server", "argCount": 2, "argShapes": ["f()", "1"]}],
+                    spy={"count": 50, "clientToServerCount": 50, "serverToClientCount": 0, "observedArgTypes": [],
+                         "liveShape": {"evidence": "observed-live-shape", "clientToServerCount": 50, "serverToClientCount": 0, "arities": {"C->S": [2]}}})
+        m = self.sig(mid)
+        self.assertEqual(m["absent"], {"c2s": [3]})
+        # a quoted string that merely looks like a call is not a call
+        lit = json.loads(json.dumps(mid))
+        lit["sends"][0]["argShapes"] = ["1", '"x(y)"']
+        self.assertEqual(self.sig(lit)["absent"], {"c2s": [3]})
+        from potassium_ref_pkg import surface
+        for it in (three, two, all_clients, mid, lit):
+            self.assertEqual(surface.merge_remote_signature(it), self.sig(it))  # rebuild-time and query-time paths agree
+
+    def test_c2s_needs_outgoing_evidence_and_a_handler(self):
+        handler = {"script": "s", "line": 1, "api": "OnServerEvent:Connect", "direction": "client->server", "params": ["player", "a", "b"]}
+        spy = {"count": 30, "clientToServerCount": 30, "serverToClientCount": 0, "observedArgTypes": ["string"],
+               "liveShape": {"evidence": "observed-live-shape", "clientToServerCount": 30, "serverToClientCount": 0, "arities": {"C->S": [1]}}}
+        m = self.sig(synth([handler], spy=spy))
+        self.assertEqual((m["signature"]["c2s"], m["signatureSources"]["c2s"], m["absent"]), ("FireServer(string, nil)", "OO", {"c2s": [2]}))
+        spy["liveShape"]["clientToServerCount"] = 19
+        spy["clientToServerCount"] = 19
+        self.assertNotIn("absent", self.sig(synth([handler], spy=spy)))
+        spy["liveShape"]["clientToServerCount"] = 30
+        self.assertNotIn("absent", self.sig(synth([], spy=spy)))  # no handler: no declared params to bound
+
+
+class UnknownReasonTests(unittest.TestCase):
+    idx = __import__("potassium_ref_query_pkg.index", fromlist=["x"])
+
+    def reasons(self, item, live_any=True):
+        return self.idx.unknown_reasons(item, self.idx.merge_remote_signature(item), live_any)
+
+    def test_vocabulary(self):
+        send = {"script": "x", "line": 1, "api": "FireServer", "direction": "client->server", "argCount": 1, "argShapes": ["x"]}
+        silent = [sc_listener("a")]
+        self.assertEqual(self.reasons(synth(silent, live={"state": "none"})), {"s2c": "no-runtime-listener"})
+        self.assertEqual(self.reasons(synth(silent, live={"state": "released"})), {"s2c": "no-runtime-listener"})
+        self.assertEqual(self.reasons(synth(silent, live={"state": "present"})), {"s2c": "listened-not-fired"})
+        self.assertEqual(self.reasons(synth([sc_listener("a")], live={"state": "present"}, spy=spy_s2c(3, [1], ["string"]))), {})  # typed by evidence
+        self.assertEqual(self.reasons(synth([], sends=[dict(send, direction="server->client", api="FireClient", argCount=2, argShapes=["p", "x"])],
+                                            spy=spy_s2c(0, [], []))), {"s2c": "no-static-listener"})
+        self.assertEqual(self.reasons(synth([sc_listener("a")])), {"s2c": "not-fired"})  # static listener, no runtime state, zero events
+        self.assertEqual(self.reasons(synth([sc_listener("a", "b")], spy=spy_s2c(17, [1], ["string"]))), {"s2c": "few-events"})  # 17 < 20 events
+        local = synth([], sends=[{"script": "x", "line": 1, "api": "Fire", "direction": "local", "argCount": 1, "argShapes": ["f(x)"]}], cls="BindableEvent")
+        self.assertEqual(self.reasons(local), {"local": "unresolved"})  # what is left
+        self.assertEqual(self.reasons(synth(silent, live={"state": "none"}), live_any=False), {"s2c": "no-live-session"})
+        c2s = synth([], sends=[dict(send, argShapes=["f(x)"])])
+        self.assertEqual(self.reasons(c2s), {"c2s": "c2s-not-captured"})
+        self.assertEqual(self.reasons(c2s, live_any=False), {"c2s": "no-live-session"})
+        seen = dict(c2s, liveSpy={"count": 3, "clientToServerCount": 3, "serverToClientCount": 0, "observedArgTypes": []})
+        self.assertEqual(self.reasons(seen), {"c2s": "few-events"})
+        many = dict(c2s, liveSpy={"count": 50, "clientToServerCount": 50, "serverToClientCount": 0, "observedArgTypes": []})
+        self.assertEqual(self.reasons(many), {"c2s": "observed-untyped"})
+        self.assertEqual(self.reasons(synth([sc_listener("a", "b")], spy=spy_s2c(20, [2], ["string", "?"]))), {"s2c": "observed-untyped"})
+        self.assertEqual(self.reasons(synth([sc_listener("a", "b")], spy=spy_s2c(19, [2], ["string", "?"]))), {"s2c": "few-events"})
+        self.assertEqual(self.idx.UNKNOWN_REASONS, ("no-runtime-listener", "listened-not-fired", "no-static-listener", "c2s-not-captured", "no-live-session", "not-fired", "few-events", "observed-untyped", "unresolved"))
+        for reason in self.idx.UNKNOWN_REASONS:
+            if reason != "unresolved":
+                self.assertIn(reason, self.idx.UNKNOWN_HINTS)
+
+    def test_listener_summary(self):
+        idx = self.idx
+        self.assertEqual(idx.remote_listener(synth([sc_listener("a"), sc_listener("b")])), {"static": 2, "runtime": "unknown"})
+        self.assertEqual(idx.remote_listener(synth([], live={"state": "none", "at": 77})), {"static": 0, "runtime": "none", "at": 77})
+        self.assertEqual(idx.remote_listener(synth([], live={"state": "bogus"}))["runtime"], "unknown")
+
+
+class ListenerOverlayTests(OverlayBase, unittest.TestCase):
+    """Wave 17: listener state through the overlay and a rebuild, with unknownReason / listener fields in the MCP answers."""
+
+    @staticmethod
+    def write_listener_overlay(out, rev, shapes, listeners, place=1):
+        (out / "live-evidence.json").write_text(json.dumps({"rev": rev, "at": 1000.5, "placeId": place, "argShapes": shapes, "listenerState": listeners}), encoding="utf-8")
+        status = json.loads((out / "live-status.json").read_text(encoding="utf-8"))
+        status.update(evidenceRev=rev, evidenceAt=1000.5, liveEvidence=len(shapes), liveListeners=len(listeners))
+        (out / "live-status.json").write_text(json.dumps(status), encoding="utf-8")
+
+    def test_reasons_follow_the_listener_state_without_a_rebuild(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = self.make(tmp)
+            holder = self.mcp._IndexHolder(out)
+            try:
+                index, found = self.action(holder)
+                item = found["remotes"][0]
+                self.assertEqual((item["listener"], item["unknownReason"]), ({"static": 1, "runtime": "unknown"}, {"s2c": "no-live-session"}))
+                self.assertEqual(index.get_remote_protocol("", 10, True)["unknownReasons"], {"no-live-session": 2})
+                for state, runtime, reason in (("no-listener", "none", "no-runtime-listener"), ("connected", "present", "listened-not-fired"), ("released", "released", "no-runtime-listener")):
+                    self.write_listener_overlay(out, {"no-listener": 1, "connected": 2, "released": 3}[state], [], [listener(ACTION, state, at=2000)])
+                    index, found = self.action(holder)
+                    item = found["remotes"][0]
+                    self.assertEqual(item["listener"], {"static": 1, "runtime": runtime, "at": 2000}, state)
+                    self.assertEqual(item["unknownReason"], {"s2c": reason}, state)
+                    self.assertEqual(item["liveListener"]["state"], runtime)
+                    self.assertEqual(found["evidenceOverlay"]["listeners"], 1)
+                    untyped = index.get_remote_protocol("", 10, True)
+                    self.assertEqual(untyped["unknownReasons"], {reason: 2})
+                    self.assertEqual(untyped["remotes"][0]["listener"]["runtime"], runtime)
+                    self.assertEqual(untyped["remotes"][0]["unknownReason"], {"s2c": reason})
+                    self.assertIn(reason, untyped["unknownHints"])
+                self.assertEqual(holder.reloads, 0)
+                status = self.mcp._live_status(holder)
+                self.assertEqual(status["listeners"], {"present": 0, "none": 0, "released": 1, "unknown": 0})
+                gaps = holder.index.get_game_brain()["argTypeGaps"]
+                self.assertIn("2 unknown arg slots: no-runtime-listener 2", gaps)
+                self.assertIn("released 1", gaps)
+                # shapes arrive: the slots type and the reason disappears; listener info stays
+                self.write_listener_overlay(out, 4, [shape(ACTION, "S->C", 3, [2], ["string", "number"])], [listener(ACTION, "connected", at=2100)])
+                index, found = self.action(holder)
+                item = found["remotes"][0]
+                self.assertNotIn("unknownReason", item)
+                self.assertEqual(item["listener"]["runtime"], "present")
+                self.assertEqual(index.get_remote_protocol("", 10, True)["untypedTotal"], 0)
+                self.assertNotIn("unknownReasons", index.get_remote_protocol("", 10, True))
+            finally:
+                close_index(holder.index)
+
+    def test_c2s_hint_and_budget_protection(self):
+        idx = self.idx = __import__("potassium_ref_query_pkg.index", fromlist=["x"])
+        item = synth([], sends=[{"script": "x", "line": 1, "api": "FireServer", "direction": "client->server", "argCount": 1, "argShapes": ["f(x)"]}])
+        extras = idx.GameRefIndex._signature_extras(item, True)
+        self.assertEqual(extras["unknownReason"], {"c2s": "c2s-not-captured"})
+        self.assertIn("outgoing=true", extras["unknownHint"])
+        self.assertNotIn("unknownHint", idx.GameRefIndex._signature_extras(item, True, hint=False))
+        self.assertEqual(extras["listener"], {"static": 0, "runtime": "unknown"})
+        for key in ("unknownReasons", "unknownHints", "argTypeGaps"):
+            self.assertIn(key, idx._BUDGET_PROTECTED)
+
+    def test_rebuild_fuses_listener_state_like_the_overlay(self):
+        from potassium_ref_pkg import surface
+        from potassium_ref_query_pkg import index as index_mod
+        with tempfile.TemporaryDirectory() as tmp:
+            plain = build_fixture(Path(tmp) / "plain")
+            gen = Path(tmp) / "out" / "gen-000001"
+            gen.parent.mkdir()
+            shutil.copytree(plain, gen)
+            shutil.rmtree(gen / "_ref")
+            (gen.parent / "_stage").mkdir()
+            shapes = [shape(ACTION, "S->C", 30, [1], ["string"])]
+            listeners = [listener(ACTION, "connected", at=1234), listener("ReplicatedStorage/Nowhere", "no-listener")]
+            (gen.parent / "_stage" / "live-evidence.json").write_text(json.dumps({"argShapes": shapes, "listenerState": listeners}), encoding="utf-8")
+            ref.run(gen)
+            built = json.loads((gen / "_ref" / "graph.json").read_text(encoding="utf-8"))
+            expected = next(p for p in built["protocol"] if p["logicalPath"].endswith("Remotes/Action"))
+            self.assertEqual(built["stats"]["liveListeners"], 1)
+            self.assertNotIn("1234", json.dumps(built))  # observation times never reach graph.json (determinism)
+            base = GameRefIndex(plain, fast=True)
+            try:
+                base.set_overlay({"rev": 1, "at": 1.0, "shapes": shapes, "listeners": listeners})
+                got = next(p for p in base.protocol if p["logicalPath"].endswith("Remotes/Action"))
+            finally:
+                close_index(base)
+            got = dict(got, liveSpy={k: v for k, v in got["liveSpy"].items() if k != "overlay"}, liveListener={k: v for k, v in got["liveListener"].items() if k != "at"})
+            self.assertEqual(got, expected)
+            self.assertEqual(expected["liveListener"], {"state": "present", "checks": 2})
+            # D1 agrees between the rebuild path (surface) and the query path (index): both see 30 events of arity 1 vs 2 params
+            a, b = surface.merge_remote_signature(expected), index_mod.merge_remote_signature(got)
+            self.assertEqual(a, b)
+            self.assertEqual((a["signature"]["s2c"], a["signatureSources"]["s2c"], a["absent"]), ("OnClientEvent(string, nil)", "OO", {"s2c": [2]}))
+            md = (gen / "_ref" / "PROTOCOL.md").read_text(encoding="utf-8")
+            self.assertIn("OnClientEvent(string, nil)", md)
 
 
 class SweepAndAgentContractTests(probe_tests.Base):
@@ -417,7 +655,12 @@ class SweepAndAgentContractTests(probe_tests.Base):
 
     def test_observer_harness_guard_flush_and_delta_compaction(self):
         out = self.run_observer_harness()
-        lines = [json.loads(l[5:]) for l in out.splitlines() if l.startswith("LINE ")]
+        every = [json.loads(l[5:]) for l in out.splitlines() if l.startswith("LINE ")]
+        lines = [l for l in every if l["kind"] == "argShape"]
+        listeners = [l for l in every if l["kind"] == "listener"]
+        self.assertEqual([l["state"] for l in listeners[-4:]], ["no-listener", "connected", "released", "released"])
+        self.assertTrue(all(l["direction"] == "S->C" and isinstance(l["at"], int) and l["checks"] >= 1 for l in listeners))
+        self.assertEqual(live.compact_listeners(every)[-1]["state"], "released")  # the receiver reads what the agent wrote
         fired = int(next(l for l in out.splitlines() if l.startswith("FIRED "))[6:])
         self.assertEqual(len(lines), 4)  # new tag, new tag, 300 s re-line, forced final line; nothing else
         self.assertTrue(all(l["direction"] == "S->C" and l["path"] == "ReplicatedStorage/Remotes/Action" for l in lines))
@@ -521,6 +764,7 @@ local root = "AHL Live/test"
 local session = "s1"
 local function try(fn, ...) local ok, a = pcall(fn, ...) if ok then return a end return nil end
 local function safeJsonString(v) return tostring(v or "") end
+local function safeJsonNumber(v) return v end
 local function maskText(t) return t end
 local fs = {}
 function isfile(p) return fs[p] ~= nil end
@@ -581,7 +825,16 @@ knownRemotes[remote] = true
 local fired = 0
 local function send(...) fire(remote.OnClientEvent, ...) end
 local function status() return OBSERVE.status() end
-local function lineCount() return select(2, string.gsub(fs[EVIDENCE.file] or "", "\\n", "")) end
+local function lineCount() return select(2, string.gsub(fs[EVIDENCE.file] or "", '"kind":"argShape"', "")) end
+local function lstates()
+	local out = {}
+	for l in string.gmatch(fs[EVIDENCE.file] or "", "[^\\n]+") do
+		if string.find(l, '"kind":"listener"', 1, true) then
+			table.insert(out, (string.match(l, '"state":"([%w%-]+)"')))
+		end
+	end
+	return out
+end
 
 -- 1. no connection while nobody listens (connecting would drain the engine queue)
 local st = OBSERVE.setOn(true)
@@ -635,7 +888,11 @@ send("c", 4); fired += 1
 local capBefore = EVIDENCE.capBytes
 EVIDENCE.capBytes = EVIDENCE.bytes + 5
 now = 500; OBSERVE.flush(true)
-assert(status().droppedByCap == 1 and lineCount() == 3, "cap not respected")
+assert(status().droppedByCap == 2 and lineCount() == 3, "cap not respected") -- the shape line and the listener line
+assert(status().listenerCapped == true, "cap flag not set")
+local droppedBefore = status().droppedByCap
+now = 501; OBSERVE.flush(true)
+assert(status().droppedByCap == droppedBefore and status().listenerCapped == true, "capped listener batch rebuilt")
 EVIDENCE.capBytes = capBefore
 fired -= 1  -- that event was dropped by the cap, so it is not part of any line
 
@@ -666,6 +923,32 @@ remote.Parent = nil
 OBSERVE.tick(); OBSERVE.flush(true)
 assert(status().skippedNoListener == 0, "dead remote still waiting")
 OBSERVE.setOn(false)
+
+-- 9. listener-state lines: no-listener -> connected -> released, a line per change (not per check), counted in status
+knownRemotes[remote] = nil
+local quiet = newRemote("ReplicatedStorage/Remotes/Quiet")
+knownRemotes[quiet] = true
+local base = #lstates()
+now = 1000; OBSERVE.setOn(true); OBSERVE.tick()
+assert(status().listenerState.noListener == 1 and status().listenerState.connected == 0, "no-listener state")
+now = 1031; OBSERVE.tick()
+assert(#lstates() == base + 1 and lstates()[base + 1] == "no-listener", "no-listener line")
+now = 1062; OBSERVE.tick()
+assert(#lstates() == base + 1, "unchanged state rewritten")
+local game2 = quiet.OnClientEvent:Connect(function() end)
+now = 1093; OBSERVE.tick()
+assert(status().listenerState.connected == 1 and lstates()[base + 2] == "connected", "connected line")
+game2:Disconnect()
+now = 1124; OBSERVE.tick()
+assert(status().listenerState.released == 1 and lstates()[base + 3] == "released", "released line")
+now = 1155; OBSERVE.tick()
+assert(#lstates() == base + 3 and status().listenerState.released == 1, "released state not sticky")
+assert(status().listenerLines == 3, "listener line count")
+OBSERVE.setOn(false)
+assert(#lstates() == base + 4 and lstates()[base + 4] == "released", "final flush rewrites states")
+for l in string.gmatch(fs[EVIDENCE.file], "[^\\n]+") do
+	if string.find(l, "listener", 1, true) then assert(string.find(l, '"direction":"S->C"', 1, true) and string.find(l, '"at":', 1, true) and string.find(l, '"checks":', 1, true), l) end
+end
 
 print("FIRED " .. fired)
 for line in string.gmatch(fs[EVIDENCE.file], "[^\\n]+") do print("LINE " .. line) end

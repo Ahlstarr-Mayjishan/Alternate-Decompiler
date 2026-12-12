@@ -362,11 +362,20 @@ class Export:
                 continue
             clean = [item for item in shapes[:400] if isinstance(item, dict) and isinstance(item.get("path"), str)
                      and item.get("direction") in ("S->C", "C->S") and isinstance(item.get("types"), list)]
-            if not clean:
+            listeners = data.get("listenerState")
+            # observation times are dropped: graph.json embeds this context and must stay deterministic
+            listeners = [{k: v for k, v in item.items() if k != "at"} for item in listeners[:1200] if isinstance(item, dict)
+                         and isinstance(item.get("path"), str) and item.get("direction") == "S->C"
+                         and item.get("state") in ("connected", "no-listener", "released")] \
+                if isinstance(listeners, list) else []
+            if not clean and not listeners:
                 return
             if not isinstance(self.manifest.get("gameContext"), dict):
                 self.manifest["gameContext"] = {}
-            self.manifest["gameContext"]["liveArgShapes"] = clean
+            if clean:
+                self.manifest["gameContext"]["liveArgShapes"] = clean
+            if listeners:
+                self.manifest["gameContext"]["liveListenerState"] = listeners
             return
 
     def __init__(self, directory):

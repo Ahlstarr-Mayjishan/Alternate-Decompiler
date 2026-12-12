@@ -46,16 +46,42 @@ def _sig_union(per_send, i):
     return "|".join(sorted(seen)) if seen else None
 
 
-def _sig_direction(method, observed, static, static_src, sends, offset_of, live_arities, declared=0):
+def live_absent_bound(spy, direction):
+    """Observed max arity n of a direction ("s2c" | "c2s") when the live evidence is solid (>= 20 events), else None.
+    Unresolved slots at positions > n are then absent (the sender never passes them), not unknown."""
+    shape = (spy or {}).get("liveShape") or {}
+    key, count_key = ("S->C", "serverToClientCount") if direction == "s2c" else ("C->S", "clientToServerCount")
+    arities = [a for a in ((shape.get("arities") or {}).get(key) or []) if isinstance(a, int) and not isinstance(a, bool) and a >= 0]
+    count = shape.get(count_key)
+    if not arities or not isinstance(count, int) or isinstance(count, bool) or count < 20:
+        return None
+    return max(arities)
+
+
+def _sig_direction(method, observed, static, static_src, sends, offset_of, live_arities, declared=0, absent_from=None):
     arities = [max(0, int(s.get("argCount") or 0) - offset_of(s)) for s in sends] + [a for a in live_arities if isinstance(a, int)]
     shapes = [list(s.get("argShapes") or [])[offset_of(s):] for s in sends]
+    if absent_from is not None:
+        # A slot is absent only past BOTH the live max arity and every static sender's arity; a vararg sender makes it unknowable.
+        def multi(sh):
+            # `...`/unpack, or a call in LAST position (it can return several values; a call elsewhere counts as one)
+            if any("..." in str(x) or "unpack(" in str(x) for x in sh):
+                return True
+            last = str(sh[-1]).strip() if sh else ""
+            return last == "call" or (last.endswith(")") and "(" in last and not last.startswith(("(", '"', "'", "{")))
+
+        if any(multi(sh) for sh in shapes):
+            absent_from = None
+        else:
+            absent_from = max([absent_from] + [max(0, int(s.get("argCount") or 0) - offset_of(s)) for s in sends])
     lits = [[_sig_literal_type(x) for x in sh] for sh in shapes]
     stat_sends = [list(s.get("staticArgTypes") or [])[offset_of(s):] for s in sends if s.get("staticArgTypes") is not None]
     n = max([len(observed), len(static)] + [len(x) for x in lits] + arities + [declared])
     n = min(n, 32)
     low = min(arities) if arities else n
-    parts, srcs, typed = [], [], 0
+    parts, srcs, typed, absent = [], [], 0, []
     for i in range(n):
+        optional = i >= low
         if i < len(observed) and _sig_known(observed[i]):
             t, src = observed[i].strip(), "O"
         elif i < len(static) and _sig_known(static[i]):
@@ -64,15 +90,19 @@ def _sig_direction(method, observed, static, static_src, sends, offset_of, live_
             t, src = _sig_union(stat_sends, i), static_src
         elif _sig_union(lits, i):
             t, src = _sig_union(lits, i), "L"
+        elif absent_from is not None and i >= absent_from:
+            t, src = "nil", "O"
+            absent.append(i + 1)
+            optional = False  # an absent slot is not "optional": no trailing `?`
         else:
             t, src = "?", "?"
         typed += src != "?"
         if len(t) > 40:
             t = t[:39] + "…"
-        parts.append(t + ("?" if i >= low else ""))
+        parts.append(t + ("?" if optional else ""))
         srcs.append(src)
     shown = parts[:_SIG_MAX_SLOTS] + (["…"] if len(parts) > _SIG_MAX_SLOTS else [])
-    return f"{method}({', '.join(shown)})", "".join(srcs), typed, n
+    return f"{method}({', '.join(shown)})", "".join(srcs), typed, n, absent
 
 
 def merge_remote_signature(item):
@@ -90,31 +120,48 @@ def merge_remote_signature(item):
     loc = [s for s in sends if s.get("direction") == "local"]
     zero = lambda s: 0
     skip_player = lambda s: 1 if s.get("api") in _SIG_PLAYER_ARG_APIS else 0
-    out_sig, out_src, typed, total = {}, {}, 0, 0
+    out_sig, out_src, typed, total, out_absent = {}, {}, 0, 0, {}
 
     def put(key, res):
         nonlocal typed, total
         out_sig[key], out_src[key] = res[0], res[1]
         typed += res[2]
         total += res[3]
+        if res[4]:
+            out_absent[key] = res[4]
+
+    def handler_params(lis):
+        """Max positional param count of the listeners, or None when one is variadic (no bound can be derived)."""
+        lists = [list(l.get("params") or []) for l in lis]
+        return None if any("..." in q for q in lists) else max([len(q) for q in lists] + [0])
 
     obs_c = list(spy.get("observedArgTypes") or [])
     st_c = list(item.get("inferredArgTypes") or [])
     if cs or st_c or obs_c or int(spy.get("clientToServerCount") or 0):
         invoke = any(s.get("api") == "InvokeServer" for s in cs) or (not cs and cls == "RemoteFunction")
-        put("c2s", _sig_direction("InvokeServer" if invoke else "FireServer", obs_c, st_c, "S", cs, zero, arities.get("C->S") or []))
+        bound_c = live_absent_bound(spy, "c2s")
+        lis_c = [l for l in listeners if l.get("direction") == "client->server"]
+        hp_c = handler_params(lis_c) if bound_c is not None and lis_c else None
+        declared_c = max(hp_c - 1, 0) if hp_c else 0  # the first handler param is the player
+        put("c2s", _sig_direction("InvokeServer" if invoke else "FireServer", obs_c, st_c, "S", cs, zero, arities.get("C->S") or [], declared_c,
+                                  bound_c if hp_c is not None else None))
     obs_s = list(spy.get("observedListenerArgTypes") or [])
     st_s = list(item.get("inferredListenerArgTypes") or [])
     lis_s = [l for l in listeners if l.get("direction") == "server->client"]
     if lis_s or sc or st_s or obs_s or int(spy.get("serverToClientCount") or 0):
         apis = sorted({str(l.get("api", "")).split(":")[0] for l in lis_s if l.get("api")})
         method = apis[0] if apis else ("OnClientInvoke" if any(s.get("api") == "InvokeClient" for s in sc) or cls == "RemoteFunction" else "OnClientEvent")
-        put("s2c", _sig_direction(method, obs_s, st_s, "U", sc, skip_player, arities.get("S->C") or [], max([len(l.get("params") or []) for l in lis_s] + [0])))
+        bound_s = live_absent_bound(spy, "s2c")
+        put("s2c", _sig_direction(method, obs_s, st_s, "U", sc, skip_player, arities.get("S->C") or [], max([len(l.get("params") or []) for l in lis_s] + [0]),
+                                  bound_s if lis_s and handler_params(lis_s) is not None else None))
     lis_l = [l for l in listeners if l.get("direction") == "local"]
     if loc or lis_l:
         meth = "Invoke" if any(s.get("api") == "Invoke" for s in loc) else "Fire"
         put("local", _sig_direction(meth, [], [], "S", loc, zero, [], max([len(l.get("params") or []) for l in lis_l] + [0])))
-    return {"signature": out_sig, "signatureSources": out_src, "typedSlots": typed, "totalSlots": total}
+    result = {"signature": out_sig, "signatureSources": out_src, "typedSlots": typed, "totalSlots": total}
+    if out_absent:
+        result["absent"] = out_absent
+    return result
 
 
 _DOMAIN_RULES = (
@@ -199,6 +246,35 @@ def fuse_live_shape(entry, shape):
                          "serverToClientCount": sc_shape["count"] if sc_shape else 0,
                          "arities": {k: v["arities"] for k, v in sorted(shape.items())}}
     entry["liveSpy"] = lspy
+    return entry
+
+
+def live_listener_map(raw, by_path, by_name):
+    """Match persisted listener-state records (S->C) to remote ids. Returns {id: {"state": "present"|"none"|"released", "checks", "at"}}."""
+    names = {"connected": "present", "no-listener": "none", "released": "released"}
+    out = {}
+    for rec in (raw if isinstance(raw, list) else [])[:1200]:
+        if not isinstance(rec, dict) or rec.get("direction") != "S->C" or rec.get("state") not in names:
+            continue
+        spath = str(rec.get("path") or "").replace(".", "/").strip("/")
+        matched = by_path.get(spath.lower())
+        if matched is None and spath:
+            cands = by_name.get(spath.split("/")[-1].lower(), [])
+            if len(cands) == 1:
+                matched = cands[0]
+        if matched is None:
+            continue
+        at = rec.get("at") if isinstance(rec.get("at"), (int, float)) and not isinstance(rec.get("at"), bool) else 0
+        checks = rec.get("checks") if isinstance(rec.get("checks"), int) and not isinstance(rec.get("checks"), bool) else 0
+        prior = out.get(matched)
+        if prior is None or at >= prior["at"]:
+            out[matched] = {"state": names[rec["state"]], "checks": checks, "at": at}
+    return out
+
+
+def fuse_live_listener(entry, listener):
+    """Attach the runtime listener state to a protocol entry (in place; the caller passes a private copy)."""
+    entry["liveListener"] = dict(listener)
     return entry
 
 

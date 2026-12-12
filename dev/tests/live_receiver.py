@@ -413,6 +413,82 @@ class ReceiverStateTests(unittest.TestCase):
         self.assertEqual((overlay["placeId"], [(r["count"], r["types"]) for r in overlay["argShapes"]]), (6, [(2, ["boolean"])]))
         self.assertGreater(overlay["rev"], status["evidenceFolded"])
 
+    # ---- listener state (Wave 17): same stream, same overlay path, never a rebuild ----
+    def add_listener(self, agent, state, at, path="ReplicatedStorage/Remotes/Action", checks=1):
+        line = {"kind": "listener", "path": path, "className": "RemoteEvent", "direction": "S->C", "state": state,
+                "checks": checks, "at": at, "session": agent.session}
+        with open(self.base / "evidence.partial.jsonl", "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(line) + "\n")
+
+    def test_listener_only_change_goes_through_overlay_not_rebuild(self):
+        agent = FakeAgent(self.base)
+        rx = self.receiver()
+        self.first_build(agent, rx)
+        self.add_listener(agent, "no-listener", 1000)
+        self.assertEqual(self.run_for(rx, 4), [])
+        self.assertEqual(len(self.builds), 1)
+        overlay = self.overlay_file()
+        self.assertEqual(overlay["argShapes"], [])
+        self.assertEqual([(r["path"], r["state"], r["checks"], r["at"]) for r in overlay["listenerState"]],
+                         [("ReplicatedStorage/Remotes/Action", "no-listener", 1, 1000)])
+        status = self.status_file()
+        self.assertEqual((status["evidenceRev"], status["liveListeners"], status["generation"]), (1, 1, 1))
+        self.add_listener(agent, "connected", 1010, checks=3)  # a state change later: still the overlay only
+        self.run_for(rx, 7)
+        self.assertEqual(len(self.builds), 1)
+        self.assertEqual([r["state"] for r in self.overlay_file()["listenerState"]], ["connected"])  # latest wins
+        self.assertEqual(self.overlay_file()["rev"], 2)
+
+    def test_listener_carry_survives_rebuild_and_new_session(self):
+        agent = FakeAgent(self.base, place=5)
+        rx = self.receiver()
+        self.first_build(agent, rx)
+        self.add_listener(agent, "connected", 1000)
+        self.add_listener(agent, "released", 1005, path="ReplicatedStorage/Remotes/Other")
+        self.add_evidence(agent, 2)
+        self.run_for(rx, 2)
+        agent.stream(1)  # manifest change: a rebuild folds the listener state into the snapshot, once
+        self.run_for(rx, 3)
+        self.assertEqual(len(self.builds), 2)
+        snap = json.loads((self.builds[-1] / "live-evidence.json").read_text(encoding="utf-8"))
+        self.assertEqual([(r["path"].rsplit("/", 1)[-1], r["state"]) for r in snap["listenerState"]], [("Action", "connected"), ("Other", "released")])
+        self.assertEqual(self.status_file()["liveListeners"], 2)
+        # new agent session, same place, empty stream: the carried states still show and a newer line replaces its own entry
+        agent.start("bbbbbbbb-2222")
+        (self.base / "evidence.partial.jsonl").write_text("", encoding="utf-8")
+        self.add_listener(agent, "no-listener", 2000)
+        agent.stream(2)
+        agent.status("steady")
+        self.run_for(rx, 3)
+        self.assertEqual(len(self.builds), 3)
+        snap = json.loads((self.builds[-1] / "live-evidence.json").read_text(encoding="utf-8"))
+        self.assertEqual([(r["path"].rsplit("/", 1)[-1], r["state"], r["at"]) for r in snap["listenerState"]], [("Action", "no-listener", 2000), ("Other", "released", 1005)])
+        # another place: nothing is carried
+        agent.place = 6
+        agent.start("cccccccc-3333")
+        (self.base / "evidence.partial.jsonl").write_text("", encoding="utf-8")
+        agent.stream(2)
+        agent.status("steady")
+        self.run_for(rx, 3)
+        self.assertEqual(json.loads((self.builds[-1] / "live-evidence.json").read_text(encoding="utf-8")), {"argShapes": []})
+
+    def test_compact_listeners_rules(self):
+        base = {"kind": "listener", "direction": "S->C", "className": "RemoteEvent"}
+        rows = live.compact_listeners([
+            dict(base, path="A/B", state="no-listener", at=10, checks=2),
+            dict(base, path="A/B", state="connected", at=20, checks=5),
+            dict(base, path="A/B", state="released", at=15, checks=9),  # older than the latest: ignored
+            dict(base, path="A/C", state="connected", at=5, checks=1),
+            dict(base, path="A/C", state="released", at=5, checks=2),  # same second: the later line wins
+            dict(base, path="A/D", state="weird", at=1), dict(base, path="", state="connected", at=1),
+            dict(base, path="A/E", state="connected", at=1, direction="C->S"),
+            {"kind": "argShape", "path": "A/F", "direction": "S->C", "count": 3, "types": ["string"]},
+        ])
+        self.assertEqual([(r["path"], r["state"], r["checks"]) for r in rows], [("A/B", "connected", 5), ("A/C", "released", 2)])
+        self.assertEqual(rows, live.compact_listeners(rows))  # idempotent
+        # listener lines never leak into the shape compaction
+        self.assertEqual(live.compact_evidence([dict(base, path="A/B", state="connected", count=9)]), [])
+
 
 if __name__ == "__main__":
     unittest.main()

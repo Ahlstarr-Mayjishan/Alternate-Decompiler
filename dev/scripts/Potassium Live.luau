@@ -922,6 +922,20 @@ function EVIDENCE.line(path, className, direction, ev)
 	})
 end
 
+-- Listener-state line (TYPES-free metadata): why a remote has no runtime events. state is connected | no-listener | released.
+function EVIDENCE.listenerLine(path, className, state, checks)
+	return HttpService:JSONEncode({
+		kind = "listener",
+		path = maskText(safeJsonString(path, 400)),
+		className = className,
+		direction = "S->C",
+		state = state,
+		checks = safeJsonNumber(checks),
+		at = os.time(),
+		session = session,
+	})
+end
+
 -- Appends as many whole lines as fit under the cap; returns how many were written.
 function EVIDENCE.append(lines)
 	local fit, size = {}, 0
@@ -976,7 +990,21 @@ function EVIDENCE.flush(records)
 		end
 	end
 	local ok, written = pcall(EVIDENCE.append, lines)
-	return ok and written or 0
+	written = ok and written or 0
+	-- Watch targets that were skipped (or connected) by the queue guard also report their listener state.
+	local listenerLines = {}
+	for _, record in ipairs(records) do
+		if record.path and record.listener and record.className ~= "RemoteFunction" then
+			pcall(function()
+				table.insert(listenerLines, EVIDENCE.listenerLine(record.path, record.className, record.listener, 1))
+			end)
+		end
+	end
+	if #listenerLines > 0 then
+		local okListener, writtenListener = pcall(EVIDENCE.append, listenerLines)
+		written += okListener and writtenListener or 0
+	end
+	return written
 end
 -- EVIDENCE-END
 
@@ -1349,6 +1377,7 @@ local OBSERVE = {
 	tickBudget = 0.5, -- compute seconds per tick (yields every 25 remotes)
 	rediscoverEvery = 600,
 	maxKnown = 200, -- cumulative tags/arities remembered per remote
+	maxListenerLines = 400, -- listener-state lines per flush pass (the rest follow on the next tick)
 	interval = 1,
 	clock = os.clock,
 	active = false,
@@ -1359,7 +1388,7 @@ local OBSERVE = {
 	flushAt = 0,
 	list = {},
 	byInstance = {}, -- [Instance] = record | false (not an event remote)
-	stats = { observed = 0, events = 0, linesWritten = 0, droppedByCap = 0 },
+	stats = { observed = 0, events = 0, linesWritten = 0, listenerLines = 0, droppedByCap = 0 },
 }
 
 function OBSERVE.supported()
@@ -1445,6 +1474,10 @@ function OBSERVE.register(instance)
 		listed = false,
 		lastLine = nil,
 		dead = false,
+		state = nil, -- listener state: "connected" | "no-listener" | "released" (nil = not checked yet)
+		stateSent = nil, -- the state last written to the evidence stream
+		stateAt = nil, -- clock of that line
+		checks = 0, -- listener checks made for this remote
 	}
 	-- Signal handler: a counter plus the type tags, nothing else (no I/O, no yield, no decompile).
 	rec.handler = function(...)
@@ -1480,7 +1513,13 @@ function OBSERVE.tryConnect(rec)
 	end
 	local signal = OBSERVE.signalOf(rec.instance)
 	local before = signal ~= nil and OBSERVE.total(signal) or nil
+	if before ~= nil then
+		rec.checks += 1
+	end
 	if before == nil or before < 1 then
+		if before ~= nil and rec.state ~= "released" then
+			rec.state = "no-listener" -- checked: the game has no OnClientEvent listener
+		end
 		return false
 	end
 	local ok, conn = pcall(function()
@@ -1490,6 +1529,7 @@ function OBSERVE.tryConnect(rec)
 		return false
 	end
 	rec.conn = conn
+	rec.state = "connected"
 	OBSERVE.stats.observed += 1
 	-- Some executors do not list their own connections: learn it once, so recheck counts foreign ones correctly.
 	local after = OBSERVE.total(signal)
@@ -1506,8 +1546,14 @@ function OBSERVE.recheck(rec)
 	end
 	local signal = OBSERVE.signalOf(rec.instance)
 	local total = signal ~= nil and OBSERVE.total(signal) or nil
+	if total ~= nil then
+		rec.checks += 1
+	end
 	if total == nil or total - (rec.listed and 1 or 0) < 1 then
 		OBSERVE.disconnect(rec)
+		if total ~= nil then
+			rec.state = "released" -- ours became the last listener, so we let go (queue guard)
+		end
 	end
 end
 
@@ -1606,18 +1652,90 @@ function OBSERVE.flush(force)
 		end
 		OBSERVE.list = keep
 	end
+	OBSERVE.flushListeners(force, now)
 	return written
+end
+
+-- One listener-state line per remote whose state changed since its last line (all of them on the first flush, and again every
+-- reflushAfter seconds). Same evidence stream and cap as the shape lines; bounded per pass so a big game never stalls a tick.
+function OBSERVE.flushListeners(force, now)
+	if OBSERVE.listenerCapped then
+		-- the evidence file is full: do not rebuild and drop a batch every pass; resume once there is room again
+		if EVIDENCE.bytes + 512 > EVIDENCE.capBytes then
+			return 0
+		end
+		OBSERVE.listenerCapped = false
+	end
+	local picked, lines, masked = {}, {}, false
+	local started = OBSERVE.clock()
+	for _, rec in ipairs(OBSERVE.list) do
+		if rec.state ~= nil and not rec.dead then
+			local due = force
+				or rec.stateSent ~= rec.state
+				or rec.stateAt == nil
+				or now - rec.stateAt >= OBSERVE.reflushAfter
+			if due then
+				if #lines >= OBSERVE.maxListenerLines or OBSERVE.clock() - started >= OBSERVE.tickBudget then
+					-- continue on the next tick instead of waiting a whole flushEvery
+					OBSERVE.flushAt = now - OBSERVE.flushEvery
+					break
+				end
+				if not masked then
+					refreshPlayerNames()
+					masked = true
+				end
+				local ok, line = pcall(EVIDENCE.listenerLine, rec.path, rec.class, rec.state, rec.checks)
+				if ok then
+					table.insert(lines, line)
+					table.insert(picked, rec)
+				end
+			end
+		end
+	end
+	if #lines == 0 then
+		return 0
+	end
+	local ok, count = pcall(EVIDENCE.append, lines)
+	count = ok and count or 0
+	if count < #lines then
+		OBSERVE.listenerCapped = true
+	end
+	for index, rec in ipairs(picked) do
+		if index <= count then
+			rec.stateSent = rec.state
+			rec.stateAt = now
+			OBSERVE.stats.listenerLines += 1
+		else
+			OBSERVE.stats.droppedByCap += 1
+		end
+	end
+	return count
 end
 
 function OBSERVE.status()
 	local stats = OBSERVE.stats
 	local pending = 0
+	local states = { connected = 0, noListener = 0, released = 0, unchecked = 0 }
 	for _, rec in ipairs(OBSERVE.list) do
 		if not rec.conn and not rec.dead then
 			pending += 1
 		end
+		if not rec.dead then
+			if rec.state == "connected" then
+				states.connected += 1
+			elseif rec.state == "no-listener" then
+				states.noListener += 1
+			elseif rec.state == "released" then
+				states.released += 1
+			else
+				states.unchecked += 1
+			end
+		end
 	end
 	local out = {
+		listenerState = states,
+		listenerCapped = OBSERVE.listenerCapped == true,
+		listenerLines = stats.listenerLines,
 		active = OBSERVE.active,
 		supported = OBSERVE.supported(),
 		observed = stats.observed,
@@ -1725,6 +1843,8 @@ function OBSERVE.setOn(on)
 		end
 		local stats = OBSERVE.stats
 		stats.observed, stats.events, stats.linesWritten, stats.droppedByCap, stats.lastFlush = 0, 0, 0, 0, nil
+		stats.listenerLines = 0
+		OBSERVE.listenerCapped = false
 		OBSERVE.list, OBSERVE.byInstance = {}, {}
 		OBSERVE.cursor, OBSERVE.nextDiscover = 0, 0
 		OBSERVE.flushAt = OBSERVE.clock()
@@ -1823,11 +1943,14 @@ PROBES.watch = function(args, b)
 				elseif verdict == "unavailable" then
 					guardUnavailable = true
 				end
-				if verdict ~= "none" or outgoing then
+				if verdict ~= "none" or outgoing or isEvent then
 					local record = newRecord()
 					record.kind = "event"
 					record.path = maskedPath(instance)
 					record.className = instance.ClassName
+					if isEvent and verdict ~= "unavailable" then
+						record.listener = verdict == "none" and "no-listener" or "connected"
+					end
 					table.insert(records, record)
 					if isEvent and verdict ~= "none" then
 						connectedSignals += 1
@@ -1869,9 +1992,13 @@ PROBES.watch = function(args, b)
 					signal = instance.OnClientEvent
 					trackOutgoing(record, instance)
 					local verdict = OBSERVE.check(instance)
+					if verdict == "listening" then
+						record.listener = "connected"
+					end
 					if verdict == "none" then
 						signal = nil
 						skippedNoListener += 1
+						record.listener = "no-listener"
 						record.skipped = true
 						record.note = "skipped: no existing listener on OnClientEvent (queue guard)"
 					elseif verdict == "unavailable" then

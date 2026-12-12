@@ -476,7 +476,8 @@ def live_observe(holder, index, args: dict) -> dict:
     if not response.get("ok"):
         return {"ok": False, "error": response.get("error", "probe failed")}
     result = response.get("result") if isinstance(response.get("result"), dict) else {}
-    keep = ("active", "supported", "observed", "skippedNoListener", "events", "linesWritten", "droppedByCap", "lastFlush", "atCap", "reason")
+    keep = ("active", "supported", "observed", "skippedNoListener", "events", "linesWritten", "droppedByCap", "lastFlush", "atCap", "reason",
+            "listenerState", "listenerLines")
     out = {"ok": True, **{k: result[k] for k in keep if k in result}}
     if result.get("supported") is False:
         out["note"] = "getconnections is unavailable, so nothing is connected (queue guard); use live_watch for bounded windows"

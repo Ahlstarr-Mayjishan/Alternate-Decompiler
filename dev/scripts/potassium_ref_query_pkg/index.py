@@ -29,6 +29,7 @@ BUDGET_MAX_BYTES = 60000
 _BUDGET_PROTECTED = frozenset({
     "stats", "summary", "workspace", "query", "count", "category", "domain", "hint",
     "mechanicsSummary", "gameContextSummary", "networkArchitecture", "verifiedLiveFlows", "evidenceOverlay",
+    "unknownReasons", "unknownHints", "argTypeGaps",
 })
 NETWORK_REMOTE_CLASSES = frozenset({"RemoteEvent", "RemoteFunction", "UnreliableRemoteEvent"})
 PROTOCOL_LIST_CAP = 8
@@ -73,16 +74,42 @@ def _sig_union(per_send, i):
     return "|".join(sorted(seen)) if seen else None
 
 
-def _sig_direction(method, observed, static, static_src, sends, offset_of, live_arities, declared=0):
+def live_absent_bound(spy, direction):
+    """Observed max arity n of a direction ("s2c" | "c2s") when the live evidence is solid (>= 20 events), else None.
+    Unresolved slots at positions > n are then absent (the sender never passes them), not unknown."""
+    shape = (spy or {}).get("liveShape") or {}
+    key, count_key = ("S->C", "serverToClientCount") if direction == "s2c" else ("C->S", "clientToServerCount")
+    arities = [a for a in ((shape.get("arities") or {}).get(key) or []) if isinstance(a, int) and not isinstance(a, bool) and a >= 0]
+    count = shape.get(count_key)
+    if not arities or not isinstance(count, int) or isinstance(count, bool) or count < 20:
+        return None
+    return max(arities)
+
+
+def _sig_direction(method, observed, static, static_src, sends, offset_of, live_arities, declared=0, absent_from=None):
     arities = [max(0, int(s.get("argCount") or 0) - offset_of(s)) for s in sends] + [a for a in live_arities if isinstance(a, int)]
     shapes = [list(s.get("argShapes") or [])[offset_of(s):] for s in sends]
+    if absent_from is not None:
+        # A slot is absent only past BOTH the live max arity and every static sender's arity; a vararg sender makes it unknowable.
+        def multi(sh):
+            # `...`/unpack, or a call in LAST position (it can return several values; a call elsewhere counts as one)
+            if any("..." in str(x) or "unpack(" in str(x) for x in sh):
+                return True
+            last = str(sh[-1]).strip() if sh else ""
+            return last == "call" or (last.endswith(")") and "(" in last and not last.startswith(("(", '"', "'", "{")))
+
+        if any(multi(sh) for sh in shapes):
+            absent_from = None
+        else:
+            absent_from = max([absent_from] + [max(0, int(s.get("argCount") or 0) - offset_of(s)) for s in sends])
     lits = [[_sig_literal_type(x) for x in sh] for sh in shapes]
     stat_sends = [list(s.get("staticArgTypes") or [])[offset_of(s):] for s in sends if s.get("staticArgTypes") is not None]
     n = max([len(observed), len(static)] + [len(x) for x in lits] + arities + [declared])
     n = min(n, 32)
     low = min(arities) if arities else n
-    parts, srcs, typed = [], [], 0
+    parts, srcs, typed, absent = [], [], 0, []
     for i in range(n):
+        optional = i >= low
         if i < len(observed) and _sig_known(observed[i]):
             t, src = observed[i].strip(), "O"
         elif i < len(static) and _sig_known(static[i]):
@@ -91,15 +118,19 @@ def _sig_direction(method, observed, static, static_src, sends, offset_of, live_
             t, src = _sig_union(stat_sends, i), static_src
         elif _sig_union(lits, i):
             t, src = _sig_union(lits, i), "L"
+        elif absent_from is not None and i >= absent_from:
+            t, src = "nil", "O"
+            absent.append(i + 1)
+            optional = False  # an absent slot is not "optional": no trailing `?`
         else:
             t, src = "?", "?"
         typed += src != "?"
         if len(t) > 40:
             t = t[:39] + "…"
-        parts.append(t + ("?" if i >= low else ""))
+        parts.append(t + ("?" if optional else ""))
         srcs.append(src)
     shown = parts[:_SIG_MAX_SLOTS] + (["…"] if len(parts) > _SIG_MAX_SLOTS else [])
-    return f"{method}({', '.join(shown)})", "".join(srcs), typed, n
+    return f"{method}({', '.join(shown)})", "".join(srcs), typed, n, absent
 
 
 def merge_remote_signature(item):
@@ -117,31 +148,48 @@ def merge_remote_signature(item):
     loc = [s for s in sends if s.get("direction") == "local"]
     zero = lambda s: 0
     skip_player = lambda s: 1 if s.get("api") in _SIG_PLAYER_ARG_APIS else 0
-    out_sig, out_src, typed, total = {}, {}, 0, 0
+    out_sig, out_src, typed, total, out_absent = {}, {}, 0, 0, {}
 
     def put(key, res):
         nonlocal typed, total
         out_sig[key], out_src[key] = res[0], res[1]
         typed += res[2]
         total += res[3]
+        if res[4]:
+            out_absent[key] = res[4]
+
+    def handler_params(lis):
+        """Max positional param count of the listeners, or None when one is variadic (no bound can be derived)."""
+        lists = [list(l.get("params") or []) for l in lis]
+        return None if any("..." in q for q in lists) else max([len(q) for q in lists] + [0])
 
     obs_c = list(spy.get("observedArgTypes") or [])
     st_c = list(item.get("inferredArgTypes") or [])
     if cs or st_c or obs_c or int(spy.get("clientToServerCount") or 0):
         invoke = any(s.get("api") == "InvokeServer" for s in cs) or (not cs and cls == "RemoteFunction")
-        put("c2s", _sig_direction("InvokeServer" if invoke else "FireServer", obs_c, st_c, "S", cs, zero, arities.get("C->S") or []))
+        bound_c = live_absent_bound(spy, "c2s")
+        lis_c = [l for l in listeners if l.get("direction") == "client->server"]
+        hp_c = handler_params(lis_c) if bound_c is not None and lis_c else None
+        declared_c = max(hp_c - 1, 0) if hp_c else 0  # the first handler param is the player
+        put("c2s", _sig_direction("InvokeServer" if invoke else "FireServer", obs_c, st_c, "S", cs, zero, arities.get("C->S") or [], declared_c,
+                                  bound_c if hp_c is not None else None))
     obs_s = list(spy.get("observedListenerArgTypes") or [])
     st_s = list(item.get("inferredListenerArgTypes") or [])
     lis_s = [l for l in listeners if l.get("direction") == "server->client"]
     if lis_s or sc or st_s or obs_s or int(spy.get("serverToClientCount") or 0):
         apis = sorted({str(l.get("api", "")).split(":")[0] for l in lis_s if l.get("api")})
         method = apis[0] if apis else ("OnClientInvoke" if any(s.get("api") == "InvokeClient" for s in sc) or cls == "RemoteFunction" else "OnClientEvent")
-        put("s2c", _sig_direction(method, obs_s, st_s, "U", sc, skip_player, arities.get("S->C") or [], max([len(l.get("params") or []) for l in lis_s] + [0])))
+        bound_s = live_absent_bound(spy, "s2c")
+        put("s2c", _sig_direction(method, obs_s, st_s, "U", sc, skip_player, arities.get("S->C") or [], max([len(l.get("params") or []) for l in lis_s] + [0]),
+                                  bound_s if lis_s and handler_params(lis_s) is not None else None))
     lis_l = [l for l in listeners if l.get("direction") == "local"]
     if loc or lis_l:
         meth = "Invoke" if any(s.get("api") == "Invoke" for s in loc) else "Fire"
         put("local", _sig_direction(meth, [], [], "S", loc, zero, [], max([len(l.get("params") or []) for l in lis_l] + [0])))
-    return {"signature": out_sig, "signatureSources": out_src, "typedSlots": typed, "totalSlots": total}
+    result = {"signature": out_sig, "signatureSources": out_src, "typedSlots": typed, "totalSlots": total}
+    if out_absent:
+        result["absent"] = out_absent
+    return result
 
 
 # --- Live evidence fusion (keep byte-identical in potassium_ref_pkg/surface.py and potassium_ref_query_pkg/index.py;
@@ -216,6 +264,113 @@ def fuse_live_shape(entry, shape):
                          "arities": {k: v["arities"] for k, v in sorted(shape.items())}}
     entry["liveSpy"] = lspy
     return entry
+
+
+def live_listener_map(raw, by_path, by_name):
+    """Match persisted listener-state records (S->C) to remote ids. Returns {id: {"state": "present"|"none"|"released", "checks", "at"}}."""
+    names = {"connected": "present", "no-listener": "none", "released": "released"}
+    out = {}
+    for rec in (raw if isinstance(raw, list) else [])[:1200]:
+        if not isinstance(rec, dict) or rec.get("direction") != "S->C" or rec.get("state") not in names:
+            continue
+        spath = str(rec.get("path") or "").replace(".", "/").strip("/")
+        matched = by_path.get(spath.lower())
+        if matched is None and spath:
+            cands = by_name.get(spath.split("/")[-1].lower(), [])
+            if len(cands) == 1:
+                matched = cands[0]
+        if matched is None:
+            continue
+        at = rec.get("at") if isinstance(rec.get("at"), (int, float)) and not isinstance(rec.get("at"), bool) else 0
+        checks = rec.get("checks") if isinstance(rec.get("checks"), int) and not isinstance(rec.get("checks"), bool) else 0
+        prior = out.get(matched)
+        if prior is None or at >= prior["at"]:
+            out[matched] = {"state": names[rec["state"]], "checks": checks, "at": at}
+    return out
+
+
+def fuse_live_listener(entry, listener):
+    """Attach the runtime listener state to a protocol entry (in place; the caller passes a private copy)."""
+    entry["liveListener"] = dict(listener)
+    return entry
+
+
+# --- Why an argument slot is unknown (query side only; vocabulary is fixed, see LIVE-MODE.md) ---
+UNKNOWN_REASONS = ("no-runtime-listener", "listened-not-fired", "no-static-listener", "c2s-not-captured", "no-live-session", "not-fired", "few-events", "observed-untyped", "unresolved")
+UNKNOWN_HINTS = {
+    "c2s-not-captured": "No outgoing evidence: live_watch with outgoing=true (hooks FireServer/InvokeServer) captures C->S arg types.",
+    "no-runtime-listener": "The game had no OnClientEvent listener when checked, so Observe never connected (queue guard): nothing to capture until a listener exists.",
+    "listened-not-fired": "A client listener exists but the server fired nothing while observed: trigger the feature in game, then live_watch/Observe again.",
+    "no-static-listener": "No client listener in the analysed source and no runtime information for this remote.",
+    "no-live-session": "No live evidence for this place yet: start Live Mode (and Observe) in the game.",
+    "not-fired": "A static client listener exists, no runtime listener state and zero events were recorded: run Observe (current agent) and trigger the feature in game.",
+    "few-events": "Fewer than 20 events were recorded for this direction (below the threshold for typing/absent slots): more play time may resolve it.",
+    "observed-untyped": "20 or more events were recorded but the slot's type could not be inferred (for example nil or an unsupported value on every call).",
+}
+
+
+def remote_listener(p) -> dict:
+    """S->C listener summary: {static: count of OnClientEvent/OnClientInvoke listeners, runtime: present|none|released|unknown, at?}."""
+    static = len([l for l in (p.get("listeners") or []) if l.get("direction") == "server->client"])
+    live = p.get("liveListener") if isinstance(p.get("liveListener"), dict) else {}
+    runtime = live.get("state") if live.get("state") in ("present", "none", "released") else "unknown"
+    out = {"static": static, "runtime": runtime}
+    if runtime != "unknown" and isinstance(live.get("at"), (int, float)) and not isinstance(live.get("at"), bool) and live["at"] > 0:
+        out["at"] = live["at"]
+    return out
+
+
+def has_live_evidence(protocol) -> bool:
+    for p in protocol or []:
+        spy = p.get("liveSpy") or {}
+        if p.get("liveListener") or spy.get("liveShape") or int(spy.get("count") or 0) > 0:
+            return True
+    return False
+
+
+def unknown_reasons(p, sig: dict, live_any: bool) -> dict:
+    """{direction: reason} for each direction of this remote that still has unknown ("?") slots."""
+    out = {}
+    spy = p.get("liveSpy") or {}
+    sources = sig.get("signatureSources") or {}
+    for direction in ("c2s", "s2c", "local"):
+        if "?" not in (sources.get(direction) or ""):
+            continue
+        if direction == "local":
+            out[direction] = "unresolved"
+        elif not live_any:
+            out[direction] = "no-live-session"
+        elif direction == "c2s":
+            seen = int(spy.get("clientToServerCount") or 0)
+            out[direction] = "c2s-not-captured" if seen <= 0 else ("few-events" if seen < 20 else "observed-untyped")
+        else:
+            listener = remote_listener(p)
+            seen = int(spy.get("serverToClientCount") or 0)
+            if seen > 0:
+                out[direction] = "few-events" if seen < 20 else "observed-untyped"
+            elif listener["runtime"] in ("none", "released"):
+                out[direction] = "no-runtime-listener"
+            elif listener["runtime"] == "present":
+                out[direction] = "listened-not-fired"
+            elif listener["static"] == 0:
+                out[direction] = "no-static-listener"
+            else:
+                out[direction] = "not-fired"
+    return out
+
+
+def unknown_slot_summary(protocol, live_any: bool) -> tuple:
+    """(total unknown slots, {reason: slots}) over the network remotes of `protocol`."""
+    counts, total = {}, 0
+    for p in protocol or []:
+        if p.get("className") not in NETWORK_REMOTE_CLASSES:
+            continue
+        sig = merge_remote_signature(p)
+        for direction, reason in unknown_reasons(p, sig, live_any).items():
+            n = (sig["signatureSources"].get(direction) or "").count("?")
+            counts[reason] = counts.get(reason, 0) + n
+            total += n
+    return total, dict(sorted(counts.items()))
 
 
 def clamp_budget_bytes(value) -> int:
@@ -465,18 +620,24 @@ class GameRefIndex:
             return cached[2]
         by_path, by_name = self._overlay_lookup(base)
         shapes, missed = live_shape_map(ov.get("shapes"), by_path, by_name)
+        listeners = live_listener_map(ov.get("listeners"), by_path, by_name)
         out, applied = [], set()
         for p in base:
-            shape = shapes.get(p.get("id"))
-            if shape:
-                item = fuse_live_shape(dict(p), shape)
-                item["liveSpy"]["overlay"] = True
-                applied.add(p.get("id"))
+            shape, listener = shapes.get(p.get("id")), listeners.get(p.get("id"))
+            if shape or listener:
+                item = dict(p)
+                if shape:
+                    fuse_live_shape(item, shape)
+                    item["liveSpy"]["overlay"] = True
+                    applied.add(p.get("id"))
+                if listener:
+                    fuse_live_listener(item, listener)
                 out.append(item)
             else:
                 out.append(p)
         ov["applied"], ov["unmatched"] = len(applied), missed + len([i for i in shapes if i not in applied])
         ov["matchedRemotes"] = len(shapes)
+        ov["matchedListeners"] = len(listeners)
         self._overlay_cache = (ov, base, out)
         return out
 
@@ -487,7 +648,24 @@ class GameRefIndex:
             return None
         if "applied" not in ov:
             self._overlay_apply(self._meta("protocol", []) or [])
-        return {"rev": ov.get("rev"), "at": ov.get("at"), "applied": ov.get("applied", 0), "unmatched": ov.get("unmatched", 0)}
+        info = {"rev": ov.get("rev"), "at": ov.get("at"), "applied": ov.get("applied", 0), "unmatched": ov.get("unmatched", 0)}
+        if ov.get("matchedListeners"):
+            info["listeners"] = ov["matchedListeners"]
+        return info
+
+    def listener_counts(self) -> dict:
+        """Runtime listener states of the S->C remotes (matched to protocol entries): present | none | released | unknown (a static
+        client listener exists but Observe has not reported a state)."""
+        counts = {"present": 0, "none": 0, "released": 0, "unknown": 0}
+        for p in self._overlay_apply(self._meta("protocol", []) or []):
+            if p.get("className") not in ("RemoteEvent", "UnreliableRemoteEvent"):
+                continue
+            listener = remote_listener(p)
+            if listener["runtime"] != "unknown":
+                counts[listener["runtime"]] += 1
+            elif listener["static"] > 0:
+                counts["unknown"] += 1
+        return counts
 
     @staticmethod
     def _protocol_rank(p: dict):
@@ -698,7 +876,20 @@ class GameRefIndex:
             "networkArchitecture": self._meta("networkArchitecture", None),
             "verifiedLiveFlows": self._meta("verifiedLiveFlows", None),
             "gameContextSummary": self._game_context_summary(),
+            "argTypeGaps": self._arg_type_gaps(),
         }
+
+    def _arg_type_gaps(self) -> str | None:
+        """One line: unknown argument slots by reason, plus runtime listener states (live data only)."""
+        proto = self.protocol
+        total, counts = unknown_slot_summary(proto, has_live_evidence(proto) or self._overlay is not None)
+        if not total:
+            return None
+        line = f"{total} unknown arg slots: " + ", ".join(f"{k} {v}" for k, v in counts.items())
+        listeners = self.listener_counts()
+        if any(listeners[k] for k in ("present", "none", "released")):
+            line += f"; S->C listeners runtime present {listeners['present']}, none {listeners['none']}, released {listeners['released']}"
+        return line
 
     def _overlay_stats(self) -> dict:
         stats = self.graph.get("stats", {})
@@ -739,6 +930,7 @@ class GameRefIndex:
             proto_list = self.protocol_ranked
         else:
             proto_list = sorted(self._overlay_apply(proto_list), key=self._protocol_rank)
+        live_any = has_live_evidence(proto_list) or (self._overlay is not None and bool(self._overlay.get("shapes") or self._overlay.get("listeners")))
         hits = []
         for p in proto_list:
             lp = p["logicalPath"].lower()
@@ -746,7 +938,7 @@ class GameRefIndex:
             if not q or q in lp or q in cmds:
                 hits.append(p)
         if untyped:
-            return self._with_overlay(self._untyped_protocol(query, hits, limit))
+            return self._with_overlay(self._untyped_protocol(query, hits, limit, live_any))
         exact = bool(q) and any(h["logicalPath"].lower() == q or h["logicalPath"].lower().endswith("/" + q) for h in hits)
         cap = PROTOCOL_DETAIL_CAP if (len(hits) == 1 or exact) else PROTOCOL_LIST_CAP
         if exact:
@@ -754,7 +946,7 @@ class GameRefIndex:
         matches = []
         for p in hits[:limit]:
             item = dict(p)
-            item.update(merge_remote_signature(p))
+            item.update(self._signature_extras(p, live_any))
             # Enrich sender/listener script IDs with readable logical paths & code lines.
             edge_lines = {(e["source"], e["line"], e.get("api")): e.get("code", "") for e in self._remote_edges_for(p["id"])}
             item["sendsTotal"] = len(p.get("sends", []))
@@ -820,15 +1012,32 @@ class GameRefIndex:
         return out
 
     @staticmethod
-    def _untyped_protocol(query: str, hits: list, limit: int) -> dict:
+    def _signature_extras(p: dict, live_any: bool, hint: bool = True) -> dict:
+        """merge_remote_signature plus, for network remotes, the S->C `listener` summary and `unknownReason` per direction."""
+        m = merge_remote_signature(p)
+        if p.get("className") in NETWORK_REMOTE_CLASSES:
+            m["listener"] = remote_listener(p)
+            reasons = unknown_reasons(p, m, live_any)
+            if reasons:
+                m["unknownReason"] = reasons
+                hints = {r: UNKNOWN_HINTS[r] for r in sorted(set(reasons.values())) if r in UNKNOWN_HINTS and r != "unresolved"}
+                if hint and "c2s-not-captured" in hints:
+                    m["unknownHint"] = hints["c2s-not-captured"]
+        return m
+
+    @staticmethod
+    def _untyped_protocol(query: str, hits: list, limit: int, live_any: bool = False) -> dict:
         """Network remotes with unresolved argument slots (typedSlots < totalSlots), busiest first: candidates for a live watch."""
-        rows = []
+        rows, reason_counts = [], {}
         for p in hits:
             if p.get("className") not in NETWORK_REMOTE_CLASSES:
                 continue
-            m = merge_remote_signature(p)
+            m = GameRefIndex._signature_extras(p, live_any, hint=False)
             if m["typedSlots"] >= m["totalSlots"]:
                 continue
+            for direction, reason in (m.get("unknownReason") or {}).items():
+                n = (m["signatureSources"].get(direction) or "").count("?")
+                reason_counts[reason] = reason_counts.get(reason, 0) + n
             spy = p.get("liveSpy") or {}
             rows.append((
                 (-int(spy.get("count") or 0), -(len(p.get("sends", [])) + len(p.get("listeners", []))), m["typedSlots"] - m["totalSlots"], str(p.get("logicalPath", "")), str(p.get("id", ""))),
@@ -843,7 +1052,12 @@ class GameRefIndex:
                 },
             ))
         rows.sort(key=lambda r: r[0])
-        return {"query": query, "untyped": True, "untypedTotal": len(rows), "count": min(len(rows), limit), "remotes": [r[1] for r in rows[:limit]]}
+        out = {"query": query, "untyped": True, "untypedTotal": len(rows), "count": min(len(rows), limit), "remotes": [r[1] for r in rows[:limit]]}
+        if reason_counts:
+            # slots by reason over every untyped remote of this query (not only the page shown)
+            out["unknownReasons"] = dict(sorted(reason_counts.items()))
+            out["unknownHints"] = {r: UNKNOWN_HINTS[r] for r in sorted(reason_counts) if r in UNKNOWN_HINTS}
+        return out
 
     def trace_dependencies(self, query: str, depth: int = 2) -> dict:
         depth = max(1, min(int(depth), 4))

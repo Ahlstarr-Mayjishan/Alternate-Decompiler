@@ -342,7 +342,8 @@ class ToolTests(Base):
 
     def test_live_observe_round_trip_status_and_guard_fields(self):
         status = {"active": True, "supported": True, "observed": 12, "skippedNoListener": 3, "events": 99, "linesWritten": 5,
-                  "droppedByCap": 0, "lastFlush": 4, "atCap": False}
+                  "droppedByCap": 0, "lastFlush": 4, "atCap": False, "listenerLines": 7,
+                  "listenerState": {"connected": 12, "noListener": 3, "released": 1, "unchecked": 0}}
         calls = []
 
         def observe(args):
@@ -357,6 +358,7 @@ class ToolTests(Base):
         self.assertTrue(on["ok"], on)
         self.assertEqual((on["active"], on["observed"], on["skippedNoListener"], on["events"], on["lastFlush"]), (True, 12, 3, 99, 4))
         self.assertEqual(calls[-1], {"on": True})
+        self.assertEqual((on["listenerLines"], on["listenerState"]["noListener"]), (7, 3))  # why remotes are silent: per-state counts
         off = live_probe.dispatch("live_observe", holder, holder.index, {"on": False})
         self.assertEqual((off["active"], calls[-1]), (False, {"on": False}))
         only = live_probe.dispatch("live_observe", holder, holder.index, {"on": False, "status_only": True})
