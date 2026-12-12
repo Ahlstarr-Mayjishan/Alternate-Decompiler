@@ -1,6 +1,7 @@
 """Persisted live evidence: agent contract, receiver compaction/rebuild, analyzer fusion, MCP sweep.
 No executor, game or network. Run: python -I -B dev/tests/live_evidence.py"""
 import importlib.util
+import inspect
 import json
 from pathlib import Path
 import shutil
@@ -26,6 +27,7 @@ def load(name, path):
 probe_tests = load("live_probe_tests", HERE / "live_probe.py")
 ref, live_probe, build_fixture = probe_tests.ref, probe_tests.live_probe, probe_tests.build_fixture
 live = probe_tests.potassium_live
+close_index, GameRefIndex = probe_tests.close_index, probe_tests.GameRefIndex
 LUAU, LUAU_COPY = probe_tests.LUAU, probe_tests.LUAU_COPY
 
 ACTION = "ReplicatedStorage/Remotes/Action"
@@ -82,7 +84,7 @@ class CompactionTests(unittest.TestCase):
 
 
 class ReceiverEvidenceTests(unittest.TestCase):
-    def test_evidence_growth_triggers_update_generation_and_carries_over(self):
+    def test_evidence_growth_overlays_without_rebuild_and_carries_over(self):
         with tempfile.TemporaryDirectory() as tmp:
             base, out = Path(tmp) / "AHL Live" / "g", Path(tmp) / "out"
             (base / "sources").mkdir(parents=True)
@@ -117,10 +119,11 @@ class ReceiverEvidenceTests(unittest.TestCase):
                 for _ in range(6):
                     now += 0.5
                     steps.append(rx.step(now))
-                self.assertEqual(len(builds), 2)
-                self.assertEqual(builds[1]["argShapes"][0]["count"], 4)
+                self.assertEqual(len(builds), 1)  # evidence alone no longer rebuilds: it is overlaid
+                overlay = json.loads((out / "live-evidence.json").read_text(encoding="utf-8"))
+                self.assertEqual((overlay["rev"], overlay["argShapes"][0]["count"]), (1, 4))
                 status = json.loads((out / "live-status.json").read_text(encoding="utf-8"))
-                self.assertEqual((status["reason"], status["liveEvidence"]), ("update", 1))
+                self.assertEqual((status["reason"], status["liveEvidence"], status["evidenceRev"], status["generation"]), ("update", 1, 1, 1))
                 # New session of the same place: the old evidence is carried, new evidence merges on top.
                 (base / "manifest.json").write_text(json.dumps({"live": True, "placeId": 7, "session": "bbbb2222"}), encoding="utf-8")
                 (base / "live-status.json").write_text(json.dumps({"seq": 1, "session": "bbbb2222", "placeId": 7, "phase": "steady"}), encoding="utf-8")
@@ -129,6 +132,7 @@ class ReceiverEvidenceTests(unittest.TestCase):
                 for _ in range(40):
                     now += 0.5
                     rx.step(now)
+                self.assertEqual(len(builds), 2)  # the new session is a real rebuild and folds the carried evidence once
                 merged = builds[-1]["argShapes"][0]
                 self.assertEqual((merged["count"], merged["arities"], merged["types"]), (5, [1, 2], ["number|string", "number"]))
             finally:
@@ -181,6 +185,150 @@ class AnalyzerFusionTests(unittest.TestCase):
             shutil.rmtree(root / "_ref")
             ref.run(root)
             self.assertEqual(self.graph(root)["stats"]["liveEvidence"], 0)
+
+
+class OverlayTests(unittest.TestCase):
+    """Wave 16: evidence recorded after a generation was built reaches get_protocol without a rebuild."""
+    mcp = probe_tests.mcp
+
+    def make(self, tmp, **status):
+        out = Path(tmp) / "out"
+        out.mkdir()
+        build_fixture(out / "gen-000001")
+        doc = {"generation": 1, "workspace": "gen-000001", "scripts": 3, "remotes": 2, "placeId": 1, "liveEvidence": 0,
+               "evidenceRev": 0, "evidenceFolded": 0}
+        doc.update(status)
+        self.write_status(out, doc)
+        return out
+
+    @staticmethod
+    def write_status(out, doc):
+        (out / "live-status.json").write_text(json.dumps(doc), encoding="utf-8")
+
+    @staticmethod
+    def write_overlay(out, rev, shapes, place=1):
+        (out / "live-evidence.json").write_text(json.dumps({"rev": rev, "at": 1000.5, "placeId": place, "argShapes": shapes}), encoding="utf-8")
+        status = json.loads((out / "live-status.json").read_text(encoding="utf-8"))
+        status.update(evidenceRev=rev, evidenceAt=1000.5, liveEvidence=len(shapes))
+        (out / "live-status.json").write_text(json.dumps(status), encoding="utf-8")
+
+    def action(self, holder, untyped=False):
+        index = holder.get()
+        found = index.get_remote_protocol("Action", 5, untyped)
+        return index, found
+
+    def test_overlay_types_slots_filters_untyped_and_keeps_generation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = self.make(tmp)
+            holder = self.mcp._IndexHolder(out)
+            try:
+                index, before = self.action(holder)
+                self.assertEqual(before["remotes"][0]["signatureSources"]["s2c"], "??")
+                self.assertNotIn("evidenceOverlay", before)
+                self.assertEqual(index.get_remote_protocol("", 10, True)["untypedTotal"], 1)
+                self.write_overlay(out, 1, [shape(ACTION, "S->C", 3, [2], ["string", "number"]), shape("ReplicatedStorage/Nowhere", "S->C", 1, [1], ["string"])])
+                index, after = self.action(holder)
+                item = after["remotes"][0]
+                self.assertEqual((item["signature"]["s2c"], item["signatureSources"]["s2c"]), ("OnClientEvent(string, number)", "OO"))
+                self.assertTrue(item["liveSpy"]["overlay"])
+                self.assertEqual(item["liveSpy"]["liveShape"]["evidence"], "observed-live-shape")
+                self.assertEqual(after["evidenceOverlay"], {"rev": 1, "at": 1000.5, "applied": 1, "unmatched": 1})
+                typed = index.get_remote_protocol("", 10, True)
+                self.assertEqual((typed["untypedTotal"], typed["remotes"]), (0, []))
+                self.assertEqual(typed["evidenceOverlay"]["rev"], 1)
+                self.assertEqual(holder.reloads, 0)  # no generation change: the index was not rebuilt
+                self.assertEqual(index.get_game_brain()["stats"]["liveEvidence"], 1)
+                status = self.mcp._live_status(holder)
+                self.assertEqual((status["evidenceRev"], status["evidenceOverlay"]["applied"], status["liveEvidence"]), (1, 1, 2))
+                # tool layer: protected from budget trimming, even on a tiny budget
+                data = self.mcp._dispatch_tool(index, "get_protocol", {"untyped": False, "query": "Action", "budget_bytes": 2000})
+                self.assertEqual(data["evidenceOverlay"]["rev"], 1)
+                # a newer revision replaces (superset), it does not add
+                self.write_overlay(out, 2, [shape(ACTION, "S->C", 9, [1], ["string"])])
+                index, again = self.action(holder)
+                self.assertEqual(again["remotes"][0]["signature"]["s2c"], "OnClientEvent(string, ??)")
+                self.assertEqual((again["evidenceOverlay"]["rev"], again["remotes"][0]["liveSpy"]["serverToClientCount"]), (2, 9))
+            finally:
+                close_index(holder.index)
+
+    def test_overlay_is_parsed_once_per_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = self.make(tmp)
+            holder = self.mcp._IndexHolder(out)
+            try:
+                self.write_overlay(out, 1, [shape(ACTION, "S->C", 3, [2], ["string", "number"])])
+                holder.get()
+                raw = holder._ov_raw
+                for _ in range(5):
+                    holder.get()
+                self.assertIs(holder._ov_raw, raw)
+                self.assertIs(holder.index._overlay, holder._ov_active)
+            finally:
+                close_index(holder.index)
+
+    def test_generation_that_already_holds_the_evidence_makes_overlay_a_noop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = self.make(tmp)
+            holder = self.mcp._IndexHolder(out)
+            try:
+                self.write_overlay(out, 3, [shape(ACTION, "S->C", 3, [2], ["string", "number"])])
+                self.assertIn("evidenceOverlay", self.action(holder)[1])
+                status = json.loads((out / "live-status.json").read_text(encoding="utf-8"))
+                status["evidenceFolded"] = 3  # a rebuild folded revision 3 into its snapshot
+                self.write_status(out, status)
+                index, found = self.action(holder)
+                self.assertNotIn("evidenceOverlay", found)
+                self.assertNotIn("overlay", found["remotes"][0].get("liveSpy") or {})
+                self.assertEqual(found["remotes"][0]["signatureSources"]["s2c"], "??")
+                # a later overlay (rev 4 > folded 3) applies again
+                self.write_overlay(out, 4, [shape(ACTION, "S->C", 3, [2], ["string", "number"])])
+                self.assertEqual(self.action(holder)[1]["evidenceOverlay"]["rev"], 4)
+                # evidence of another place is never shown
+                self.write_overlay(out, 5, [shape(ACTION, "S->C", 3, [2], ["string", "number"])], place=99)
+                self.assertNotIn("evidenceOverlay", self.action(holder)[1])
+            finally:
+                close_index(holder.index)
+
+    def test_static_workspace_is_unaffected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = build_fixture(Path(tmp) / "static")
+            (Path(tmp) / "static" / "live-evidence.json").write_text(json.dumps({"rev": 9, "argShapes": [shape(ACTION, "S->C", 1, [1], ["string"])]}), encoding="utf-8")
+            holder = self.mcp._IndexHolder(root)
+            try:
+                found = holder.get().get_remote_protocol("Action", 5)
+                self.assertNotIn("evidenceOverlay", found)
+                self.assertEqual(found["remotes"][0]["signatureSources"]["s2c"], "??")
+                self.assertIsNone(holder.index._overlay)
+                self.assertNotIn("evidenceOverlay", self.mcp._live_status(holder))
+            finally:
+                close_index(holder.index)
+
+    def test_shared_helper_is_identical_and_matches_build_time_fusion(self):
+        from potassium_ref_pkg import surface
+        from potassium_ref_query_pkg import index as index_mod
+        for name in ("_live_clean_type", "live_remote_lookup", "live_shape_map", "fuse_live_shape"):
+            self.assertEqual(inspect.getsource(getattr(surface, name)), inspect.getsource(getattr(index_mod, name)), name)
+        with tempfile.TemporaryDirectory() as tmp:
+            plain = build_fixture(Path(tmp) / "plain")
+            gen = Path(tmp) / "out" / "gen-000001"
+            gen.parent.mkdir()
+            shutil.copytree(plain, gen)
+            shutil.rmtree(gen / "_ref")
+            (gen.parent / "_stage").mkdir()
+            shapes = [shape(ACTION, "S->C", 3, [2], ["string", "number"]), shape(ACTION, "C->S", 2, [2], ["string|nil", "Vector3"]),
+                      shape("Remotes.Action", "S->C", 7, [3], ["a", "b", "c"])]
+            (gen.parent / "_stage" / "live-evidence.json").write_text(json.dumps({"argShapes": shapes}), encoding="utf-8")
+            ref.run(gen)
+            built = json.loads((gen / "_ref" / "graph.json").read_text(encoding="utf-8"))
+            expected = next(p for p in built["protocol"] if p["logicalPath"].endswith("Remotes/Action"))
+            base = GameRefIndex(plain, fast=True)
+            try:
+                base.set_overlay({"rev": 1, "at": 1.0, "shapes": shapes})
+                got = next(p for p in base.protocol if p["logicalPath"].endswith("Remotes/Action"))
+            finally:
+                close_index(base)
+            got = dict(got, liveSpy={k: v for k, v in got["liveSpy"].items() if k != "overlay"})
+            self.assertEqual(got, expected)  # overlay == what a full rebuild would have fused
 
 
 class SweepAndAgentContractTests(probe_tests.Base):

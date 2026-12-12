@@ -13,7 +13,7 @@ from .arch_detect import build_unique_remote_name_map, detect_network_architectu
 from .data_schemas import build_data_schemas
 from .model import FORMAT, HEADER_LINES, REMOTES, SCRIPTS, VERSION, RefError, is_roblox_core_segments, no_links, normalize_player_segments, read_bytes, read_json, regular
 from .semantics import aggregate_semantics
-from .surface import build_interaction_surface
+from .surface import build_interaction_surface, fuse_live_shape, live_remote_lookup, live_shape_map
 from .ui_map import build_ui_map
 
 def logical_key(node):
@@ -440,13 +440,8 @@ def build_graph(export, watch, previous, spy_events=None):
     have_server_scripts = any(node.cls == "Script" and not node.missing for node in export.scripts)
 
     # Index remotes by logical path & unique short name for optional [observed-runtime] spy / getconnections correlation.
-    remote_by_path = {}
-    remote_by_name = collections.defaultdict(list)
-    for ident in sorted(export.nodes):
-        node = export.nodes[ident]
-        if node.cls in REMOTES:
-            remote_by_path[node.logical.lower()] = ident
-            remote_by_name[node.name.lower()].append(ident)
+    remote_by_path, remote_by_name = live_remote_lookup(
+        (ident, node.logical, node.name) for ident, node in export.nodes.items() if node.cls in REMOTES)
     observed_by_remote = collections.defaultdict(list)
     seen_obs = collections.defaultdict(set)
     if spy_events:
@@ -678,28 +673,9 @@ def build_graph(export, watch, previous, spy_events=None):
 
     # Persisted live evidence (`gameContext.liveArgShapes`, types only): per remote and direction.
     # It never creates edges and never counts toward static resolution stats.
-    live_shapes = collections.defaultdict(dict)
+    live_shapes = {}
     if isinstance(live_ctx_raw, dict) and isinstance(live_ctx_raw.get("liveArgShapes"), list):
-        for shp in live_ctx_raw["liveArgShapes"][:400]:
-            if not isinstance(shp, dict) or shp.get("direction") not in ("S->C", "C->S"):
-                continue
-            spath = str(shp.get("path") or "").replace(".", "/").strip("/")
-            matched = remote_by_path.get(spath.lower())
-            if matched is None and spath:
-                cands = remote_by_name.get(spath.split("/")[-1].lower(), [])
-                if len(cands) == 1:
-                    matched = cands[0]
-            raw_types = shp.get("types")
-            if matched is None or not isinstance(raw_types, list):
-                continue
-            count = shp.get("count") if isinstance(shp.get("count"), int) and not isinstance(shp.get("count"), bool) else 0
-            prior = live_shapes[matched].get(shp["direction"])
-            if prior is None or count > prior["count"]:
-                live_shapes[matched][shp["direction"]] = {
-                    "count": count,
-                    "types": [_clean_inline(str(t), 48) for t in raw_types[:12]],
-                    "arities": sorted(a for a in (shp.get("arities") or []) if isinstance(a, int) and not isinstance(a, bool))[:8],
-                }
+        live_shapes, _ = live_shape_map(live_ctx_raw["liveArgShapes"], remote_by_path, remote_by_name)
 
     remotes = []
     protocol = []
@@ -801,25 +777,7 @@ def build_graph(export, watch, previous, spy_events=None):
                     "callers": spy_callers,
                 }
             if shape:
-                cs_shape, sc_shape = shape.get("C->S"), shape.get("S->C")
-                lspy = entry_proto.get("liveSpy")
-                if lspy is None:
-                    lspy = entry_proto["liveSpy"] = {
-                        "count": sum(v["count"] for v in shape.values()),
-                        "clientToServerCount": cs_shape["count"] if cs_shape else 0,
-                        "serverToClientCount": sc_shape["count"] if sc_shape else 0,
-                        "observedArgTypes": [],
-                        "sampleArgs": "",
-                        "callers": [],
-                    }
-                if cs_shape and not lspy.get("observedArgTypes"):
-                    lspy["observedArgTypes"] = cs_shape["types"]  # spy-log types stay preferred when present
-                if sc_shape:
-                    lspy["observedListenerArgTypes"] = sc_shape["types"]
-                lspy["liveShape"] = {"evidence": "observed-live-shape",
-                                     "clientToServerCount": cs_shape["count"] if cs_shape else 0,
-                                     "serverToClientCount": sc_shape["count"] if sc_shape else 0,
-                                     "arities": {k: v["arities"] for k, v in sorted(shape.items())}}
+                fuse_live_shape(entry_proto, shape)
             protocol.append(entry_proto)
     c2s_slots = c2s_known = c2s_observed = c2s_static = c2s_wrapper = c2s_pusage = 0
     for p_entry in protocol:

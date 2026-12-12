@@ -200,17 +200,56 @@ def run_exe(exe, args, log, capture=None):
 
 
 ABORTED = "aborted"
+OVERLAY_INTERVAL = 5.0  # seconds between evidence-overlay writes (evidence-only changes never rebuild)
+
+
+def evidence_base(out, place_id, session):
+    """Evidence from before the current agent session (same place only). The carry file keeps `argShapes` (everything up to its
+    last write) and `base` (the part that did not come from the session that wrote it), so re-reading the still-growing
+    evidence.partial.jsonl of the same session never counts a record twice."""
+    carried = read_json(out / "live-evidence-carry.json")
+    if place_id is None or carried.get("placeId") != place_id:
+        return []
+    same = session is not None and carried.get("session") == session and isinstance(carried.get("base"), list)
+    base = carried["base"] if same else carried.get("argShapes")
+    return base if isinstance(base, list) else []
+
+
+def write_carry(out, place_id, session, base, total):
+    write_atomic(out / "live-evidence-carry.json", dumps({"placeId": place_id, "session": session, "argShapes": total, "base": base}) + "\n")
+
+
+def write_evidence_overlay(live, out, place_id, session, log=None):
+    """Recompute carry + current evidence.partial.jsonl (same rules as build_generation) into `out/live-evidence.json` and bump
+    evidenceRev/evidenceAt/liveEvidence in live-status.json. Returns the new revision, or None when nothing was written."""
+    status = read_json(out / "live-status.json")
+    if not isinstance(status.get("workspace"), str):
+        return None  # no generation to overlay yet
+    base = evidence_base(out, place_id, session)
+    partial = compact_evidence(read_jsonl(live / "evidence.partial.jsonl"))
+    total = compact_evidence(base + partial) if base else partial
+    meta = read_json(live / "manifest.json")
+    now_session = meta.get("session") if isinstance(meta.get("session"), str) else read_json(live / "live-status.json").get("session")
+    if session is not None and now_session != session:
+        return None  # agent restarted while reading: the reset path will rebuild
+    last = read_json(out / "live-evidence.json").get("rev")
+    prev = max((v for v in (status.get("evidenceRev"), last) if isinstance(v, int) and not isinstance(v, bool)), default=0)
+    rev, at = prev + 1, round(time.time(), 3)
+    write_atomic(out / "live-evidence.json", dumps({"rev": rev, "at": at, "placeId": place_id, "session": session, "argShapes": total}) + "\n")
+    status.update({"liveEvidence": len(total), "evidenceRev": rev, "evidenceAt": at})
+    write_atomic(out / "live-status.json", dumps(status) + "\n")
+    if place_id is not None:
+        write_carry(out, place_id, session, base, total)  # a reset before the next build must not lose this
+    return rev
 
 
 def build_generation(live, out, exe, keep, log, suppress_diff=False, session=None, place_id=None, resets=0, reason="update", expected_session=None, expected_size=None):
     stage = out / "_stage"
-    carry_path = out / "live-evidence-carry.json"
-    carried = read_json(carry_path)
-    carry = carried.get("argShapes") if place_id is not None and carried.get("placeId") == place_id else None
+    base = evidence_base(out, place_id, session)
     scripts, remotes = stage_input(live, stage)
-    if isinstance(carry, list) and carry:
+    if base:
         staged_now = read_json(stage / "live-evidence.json").get("argShapes")
-        merged = compact_evidence(carry + (staged_now if isinstance(staged_now, list) else []))
+        merged = compact_evidence(base + (staged_now if isinstance(staged_now, list) else []))
         write_atomic(stage / "live-evidence.json", dumps({"argShapes": merged}) + "\n")
     # The agent may have restarted between the caller's identity read and staging: never publish such a mixed generation.
     meta = read_json(live / "manifest.json")
@@ -255,11 +294,14 @@ def build_generation(live, out, exe, keep, log, suppress_diff=False, session=Non
     staged = read_json(stage / "live-evidence.json").get("argShapes")
     if isinstance(staged, list):
         status["liveEvidence"] = len(staged)
+    # This generation's snapshot already holds every overlay up to this revision; the MCP ignores an overlay that is not newer.
+    rev = read_json(out / "live-status.json").get("evidenceRev")
+    rev = rev if isinstance(rev, int) and not isinstance(rev, bool) and rev >= 0 else 0
+    status["evidenceRev"] = status["evidenceFolded"] = rev
     write_atomic(out / "live-status.json", dumps(status) + "\n")
-    if place_id is not None:
+    if place_id is not None and isinstance(staged, list):
         # Evidence survives agent resets for the same place; analyzer matches it by path.
-        if isinstance(staged, list):
-            write_atomic(carry_path, dumps({"placeId": place_id, "argShapes": staged}) + "\n")
+        write_carry(out, place_id, session, base, staged)
     for old in sorted(out.glob("gen-[0-9][0-9][0-9][0-9][0-9][0-9]"))[:-keep]:
         shutil.rmtree(old, ignore_errors=True)  # best effort: a reader may still hold a file open
     return status
@@ -317,10 +359,13 @@ def resolve_follow(base):
 class LiveReceiver:
     """Polling state machine. `step(now)` does the bookkeeping and at most one build; tests drive it with a fake clock."""
 
-    def __init__(self, base, out, exe, keep, quiet, max_wait, log, once=False, build=None):
+    def __init__(self, base, out, exe, keep, quiet, max_wait, log, once=False, build=None, overlay_interval=OVERLAY_INTERVAL):
         self.base, self.live, self.out, self.exe, self.keep = Path(base), Path(base), out, exe, keep
         self.quiet, self.max_wait, self.log, self.once = quiet, max_wait, log, once
         self.build = build or build_generation
+        self.overlay_interval = overlay_interval
+        self.last_overlay = None
+        self.overlays = 0
         self.built = None
         self.seen = None
         self.last_change = None
@@ -377,9 +422,17 @@ class LiveReceiver:
             self.seen, self.last_change = current, now
         if self.wait_start is None:
             self.wait_start = now
-        dirty = current != self.built and current != (-1, -1, -1)
+        # Only manifest/remotes changes need a rebuild once a generation exists; evidence alone goes through the overlay.
+        key = slice(None) if self.built is None else slice(0, 2)
+        dirty = current[key] != (self.built or ())[key] and current != (-1, -1, -1)
         self.dirty_since = (self.dirty_since or now) if dirty else None
         if not dirty:
+            if (self.built is not None and not self.once and not self.waiting and not self.pending_reset
+                    and current[2] != self.built[2] and now - (self.last_overlay if self.last_overlay is not None else -1e9) >= self.overlay_interval):
+                self.last_overlay = now
+                if write_evidence_overlay(self.live, self.out, self.place_id, self.session, self.log) is not None:
+                    self.overlays += 1
+                    self.built = current[:2] + (current[2],)  # evidence size now reflected by the overlay
             return None
         quiet_for = now - self.last_change
         if self.once:

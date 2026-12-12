@@ -28,7 +28,7 @@ BUDGET_MIN_BYTES = 2000
 BUDGET_MAX_BYTES = 60000
 _BUDGET_PROTECTED = frozenset({
     "stats", "summary", "workspace", "query", "count", "category", "domain", "hint",
-    "mechanicsSummary", "gameContextSummary", "networkArchitecture", "verifiedLiveFlows",
+    "mechanicsSummary", "gameContextSummary", "networkArchitecture", "verifiedLiveFlows", "evidenceOverlay",
 })
 NETWORK_REMOTE_CLASSES = frozenset({"RemoteEvent", "RemoteFunction", "UnreliableRemoteEvent"})
 PROTOCOL_LIST_CAP = 8
@@ -142,6 +142,80 @@ def merge_remote_signature(item):
         meth = "Invoke" if any(s.get("api") == "Invoke" for s in loc) else "Fire"
         put("local", _sig_direction(meth, [], [], "S", loc, zero, [], max([len(l.get("params") or []) for l in lis_l] + [0])))
     return {"signature": out_sig, "signatureSources": out_src, "typedSlots": typed, "totalSlots": total}
+
+
+# --- Live evidence fusion (keep byte-identical in potassium_ref_pkg/surface.py and potassium_ref_query_pkg/index.py;
+# graph.py fuses evidence at build time, the MCP overlay re-applies it at query time; tests/live_evidence.py pins them equal). ---
+def _live_clean_type(text, limit=48):
+    s = str(text).replace("\r", " ").replace("\n", " ").replace("`", "'").replace("](", "] (")
+    s = re.sub(r"\s+", " ", s).strip()
+    return s if len(s) <= limit else s[:limit - 3] + "..."
+
+
+def live_remote_lookup(remotes):
+    """remotes: iterable of (id, logicalPath, name). Returns (by lower logical path, by lower name -> [ids])."""
+    by_path, by_name = {}, {}
+    for ident, logical, name in sorted(remotes, key=lambda r: str(r[0])):
+        by_path[str(logical).lower()] = ident
+        by_name.setdefault(str(name).lower(), []).append(ident)
+    return by_path, by_name
+
+
+def live_shape_map(raw, by_path, by_name):
+    """Match persisted argShape records to remote ids. Returns ({id: {"C->S"|"S->C": {count, types, arities}}}, unmatched path count)."""
+    shapes, missed = {}, set()
+    for shp in (raw if isinstance(raw, list) else [])[:400]:
+        if not isinstance(shp, dict) or shp.get("direction") not in ("S->C", "C->S"):
+            continue
+        spath = str(shp.get("path") or "").replace(".", "/").strip("/")
+        matched = by_path.get(spath.lower())
+        if matched is None and spath:
+            cands = by_name.get(spath.split("/")[-1].lower(), [])
+            if len(cands) == 1:
+                matched = cands[0]
+        raw_types = shp.get("types")
+        if matched is None or not isinstance(raw_types, list):
+            missed.add(spath.lower())
+            continue
+        count = shp.get("count") if isinstance(shp.get("count"), int) and not isinstance(shp.get("count"), bool) else 0
+        prior = shapes.setdefault(matched, {}).get(shp["direction"])
+        if prior is None or count > prior["count"]:
+            shapes[matched][shp["direction"]] = {
+                "count": count,
+                "types": [_live_clean_type(t) for t in raw_types[:12]],
+                "arities": sorted(a for a in (shp.get("arities") or []) if isinstance(a, int) and not isinstance(a, bool))[:8],
+            }
+    return shapes, len(missed)
+
+
+def fuse_live_shape(entry, shape):
+    """Fold one remote's observed shapes into a protocol entry's liveSpy (in place; the caller passes a private copy).
+    Spy-log C->S types stay preferred; observed S->C types replace; a liveSpy made from evidence alone is rebuilt."""
+    cs_shape, sc_shape = shape.get("C->S"), shape.get("S->C")
+    samples = entry.get("observedSamples") or []
+    lspy = entry.get("liveSpy")
+    if lspy is None or not samples:
+        lspy = {
+            "count": sum(v["count"] for v in shape.values()),
+            "clientToServerCount": cs_shape["count"] if cs_shape else 0,
+            "serverToClientCount": sc_shape["count"] if sc_shape else 0,
+            "observedArgTypes": [],
+            "sampleArgs": "",
+            "callers": [],
+        }
+    else:
+        lspy = dict(lspy)
+    spy_typed = any(o.get("direction") == "client->server" and o.get("argTypes") for o in samples)
+    if cs_shape and not spy_typed:
+        lspy["observedArgTypes"] = cs_shape["types"]
+    if sc_shape:
+        lspy["observedListenerArgTypes"] = sc_shape["types"]
+    lspy["liveShape"] = {"evidence": "observed-live-shape",
+                         "clientToServerCount": cs_shape["count"] if cs_shape else 0,
+                         "serverToClientCount": sc_shape["count"] if sc_shape else 0,
+                         "arities": {k: v["arities"] for k, v in sorted(shape.items())}}
+    entry["liveSpy"] = lspy
+    return entry
 
 
 def clamp_budget_bytes(value) -> int:
@@ -278,6 +352,7 @@ class GameRefIndex:
         self._calls_by_target = collections.defaultdict(list)
         self._calls_by_symbol = collections.defaultdict(list)
         self.header_lines = HEADER_LINES
+        self._overlay: dict | None = None  # live evidence newer than this generation's snapshot (see set_overlay)
 
         if fast and self._try_open_sqlite():
             return
@@ -365,7 +440,54 @@ class GameRefIndex:
     @property
     def protocol(self) -> list:
         self._ensure_full_graph()
-        return self._protocol
+        return self._overlay_apply(self._protocol)
+
+    # --- live evidence overlay: observed types recorded after this generation was built, applied at query time ---
+    def set_overlay(self, overlay: dict | None) -> None:
+        """overlay: {"rev", "at", "shapes": [argShape records]} or None. Pass the same dict again to keep the caches."""
+        if overlay is self._overlay:
+            return
+        self._overlay = overlay
+        self._protocol_pre_cache = None
+
+    @staticmethod
+    def _overlay_lookup(base: list):
+        # query.sqlite keeps no remote node names, so the lookup covers remotes that have a protocol entry (a remote
+        # with evidence but no entry yet appears after the next rebuild); the short name is the last logical segment.
+        return live_remote_lookup((p.get("id"), p.get("logicalPath", ""), str(p.get("logicalPath", "")).rsplit("/", 1)[-1]) for p in base)
+
+    def _overlay_apply(self, base: list) -> list:
+        ov = self._overlay
+        if ov is None or not isinstance(base, list):
+            return base
+        cached = self.__dict__.get("_overlay_cache")
+        if cached is not None and cached[0] is ov and cached[1] is base:
+            return cached[2]
+        by_path, by_name = self._overlay_lookup(base)
+        shapes, missed = live_shape_map(ov.get("shapes"), by_path, by_name)
+        out, applied = [], set()
+        for p in base:
+            shape = shapes.get(p.get("id"))
+            if shape:
+                item = fuse_live_shape(dict(p), shape)
+                item["liveSpy"]["overlay"] = True
+                applied.add(p.get("id"))
+                out.append(item)
+            else:
+                out.append(p)
+        ov["applied"], ov["unmatched"] = len(applied), missed + len([i for i in shapes if i not in applied])
+        ov["matchedRemotes"] = len(shapes)
+        self._overlay_cache = (ov, base, out)
+        return out
+
+    def overlay_info(self) -> dict | None:
+        """{rev, at, applied, unmatched} for responses; computes the overlay on first use."""
+        ov = self._overlay
+        if ov is None:
+            return None
+        if "applied" not in ov:
+            self._overlay_apply(self._meta("protocol", []) or [])
+        return {"rev": ov.get("rev"), "at": ov.get("at"), "applied": ov.get("applied", 0), "unmatched": ov.get("unmatched", 0)}
 
     @staticmethod
     def _protocol_rank(p: dict):
@@ -555,7 +677,7 @@ class GameRefIndex:
         }
         return {
             "workspace": str(self.workspace),
-            "stats": self.graph.get("stats", {}),
+            "stats": self._overlay_stats(),
             "topHubs": (gameplay_hubs or self.hubs)[:12],
             "topRemotes": [
                 {
@@ -577,6 +699,13 @@ class GameRefIndex:
             "verifiedLiveFlows": self._meta("verifiedLiveFlows", None),
             "gameContextSummary": self._game_context_summary(),
         }
+
+    def _overlay_stats(self) -> dict:
+        stats = self.graph.get("stats", {})
+        info = self.overlay_info()
+        if info is None or not isinstance(stats, dict):
+            return stats
+        return dict(stats, liveEvidence=self._overlay["matchedRemotes"], evidenceOverlay=info)
 
     def _node_lookup(self, sid: str) -> dict:
         if self._full_loaded:
@@ -609,7 +738,7 @@ class GameRefIndex:
         if proto_list is self._protocol:
             proto_list = self.protocol_ranked
         else:
-            proto_list = sorted(proto_list, key=self._protocol_rank)
+            proto_list = sorted(self._overlay_apply(proto_list), key=self._protocol_rank)
         hits = []
         for p in proto_list:
             lp = p["logicalPath"].lower()
@@ -617,7 +746,7 @@ class GameRefIndex:
             if not q or q in lp or q in cmds:
                 hits.append(p)
         if untyped:
-            return self._untyped_protocol(query, hits, limit)
+            return self._with_overlay(self._untyped_protocol(query, hits, limit))
         exact = bool(q) and any(h["logicalPath"].lower() == q or h["logicalPath"].lower().endswith("/" + q) for h in hits)
         cap = PROTOCOL_DETAIL_CAP if (len(hits) == 1 or exact) else PROTOCOL_LIST_CAP
         if exact:
@@ -682,7 +811,13 @@ class GameRefIndex:
                         })
                         if len(matches) >= limit:
                             break
-        return {"query": query, "count": len(matches), "remotes": matches}
+        return self._with_overlay({"query": query, "count": len(matches), "remotes": matches})
+
+    def _with_overlay(self, out: dict) -> dict:
+        info = self.overlay_info()
+        if info is not None:
+            out["evidenceOverlay"] = info
+        return out
 
     @staticmethod
     def _untyped_protocol(query: str, hits: list, limit: int) -> dict:
@@ -1618,7 +1753,7 @@ class GameRefIndex:
         if pre is None:
             logical: dict[str, str] = {}
             pre = []
-            for p in self._meta("protocol", []) or []:
+            for p in self._overlay_apply(self._meta("protocol", []) or []):
                 scripts: set[str] = set()
                 for s in list(p.get("sends") or []) + list(p.get("listeners") or []):
                     sid = s.get("script", "")

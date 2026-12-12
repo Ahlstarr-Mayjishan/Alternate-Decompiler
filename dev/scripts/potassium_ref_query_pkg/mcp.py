@@ -830,13 +830,15 @@ class _IndexHolder:
         self._active: Path | None = None
         self.index: GameRefIndex | None = None
         self._sig = None
+        self._ov_stat = self._ov_raw = self._ov_key = self._ov_active = None
         resolved = self._resolve()
         if resolved is None:
             raise QueryError(f"Invalid live-status.json under {self.path}")
         active, live = resolved
         self.index = GameRefIndex(active, fast=True)
         self._active, self._live = active, live
-        self._sig = self._signature(active, live is not None)
+        self._sig = self._signature(active, live)
+        self._sync_overlay()
 
     @property
     def is_live(self) -> bool:
@@ -857,14 +859,19 @@ class _IndexHolder:
                 "scripts": int(data["scripts"]) if isinstance(data.get("scripts"), int) else None,
                 "remotes": int(data["remotes"]) if isinstance(data.get("remotes"), int) else None,
                 "liveEvidence": int(data["liveEvidence"]) if isinstance(data.get("liveEvidence"), int) else 0,
+                "evidenceRev": data["evidenceRev"] if isinstance(data.get("evidenceRev"), int) and not isinstance(data.get("evidenceRev"), bool) else None,
+                "evidenceFolded": data["evidenceFolded"] if isinstance(data.get("evidenceFolded"), int) and not isinstance(data.get("evidenceFolded"), bool) else 0,
+                "evidenceAt": data.get("evidenceAt") if isinstance(data.get("evidenceAt"), (int, float)) and not isinstance(data.get("evidenceAt"), bool) else None,
+                "placeId": data.get("placeId"),
             }
         except Exception:
             return None
 
-    def _signature(self, active: Path, live: bool):
+    def _signature(self, active: Path, live):
         ref = _ref_dir_of(active)
+        # Live: the generation identifies the status; evidence-overlay writes rewrite live-status.json without a new generation.
         return (
-            _stat_sig(self.path / "live-status.json") if live else None,
+            (active.name, live.get("generation")) if live is not None else None,
             _stat_sig(ref / "graph.json"),
             _stat_sig(ref / "query.sqlite"),
         )
@@ -875,14 +882,17 @@ class _IndexHolder:
             if resolved is None:
                 return self.index
             active, live = resolved
-            sig = self._signature(active, live is not None)
+            sig = self._signature(active, live)
             if sig == self._sig:
+                self._live = live
+                self._sync_overlay()
                 return self.index
             new = GameRefIndex(active, fast=True)
         except Exception:
             return self.index
         old = self.index
         self.index, self._sig, self._active, self._live = new, sig, active, live
+        self._sync_overlay()
         self.reloads += 1
         self.changed = True
         try:
@@ -891,6 +901,31 @@ class _IndexHolder:
         except Exception:
             pass
         return self.index
+
+    def _sync_overlay(self) -> None:
+        """Hand the index the live-evidence overlay when it is newer than the generation's own snapshot. A stat per call; the file
+        is parsed only when its (mtime, size) or the status revision changed."""
+        live, active = self._live, None
+        if live is not None:
+            stat = _stat_sig(self.path / "live-evidence.json")
+            key = (stat, live.get("evidenceRev"), live.get("evidenceFolded"), live.get("placeId"), live.get("generation"))
+            if key != self._ov_key:
+                self._ov_key, self._ov_active = key, None
+                if stat != self._ov_stat:
+                    self._ov_stat, self._ov_raw = stat, None
+                    try:
+                        raw = json.loads((self.path / "live-evidence.json").read_text(encoding="utf-8"))
+                        self._ov_raw = raw if isinstance(raw, dict) else None
+                    except (OSError, ValueError):
+                        self._ov_raw = None
+                raw = self._ov_raw
+                if raw is not None and isinstance(raw.get("rev"), int) and not isinstance(raw.get("rev"), bool) \
+                        and isinstance(raw.get("argShapes"), list) and raw["rev"] > (live.get("evidenceFolded") or 0) \
+                        and (raw.get("placeId") is None or live.get("placeId") is None or raw["placeId"] == live["placeId"]):
+                    self._ov_active = {"rev": raw["rev"], "at": raw.get("at"), "shapes": raw["argShapes"]}
+            active = self._ov_active
+        if self.index is not None:
+            self.index.set_overlay(active)
 
     def status(self) -> dict:
         live = self._live
@@ -929,6 +964,10 @@ def _live_status(holder: _IndexHolder) -> dict:
         out["liveDiffTruncated"] = truncated
         carried = (getattr(holder, "_live", None) or {}).get("liveEvidence")
         out["liveEvidence"] = carried if isinstance(carried, int) and not isinstance(carried, bool) else 0
+        out["evidenceRev"] = (holder._live or {}).get("evidenceRev")
+        info = holder.index.overlay_info()
+        if info is not None:
+            out["evidenceOverlay"] = info
         out["agent"] = live_probe.agent_status(holder)
     else:
         out["liveDiff"] = None

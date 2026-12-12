@@ -128,6 +128,80 @@ _DOMAIN_RULES = (
 )
 
 
+# --- Live evidence fusion (keep byte-identical in potassium_ref_pkg/surface.py and potassium_ref_query_pkg/index.py;
+# graph.py fuses evidence at build time, the MCP overlay re-applies it at query time; tests/live_evidence.py pins them equal). ---
+def _live_clean_type(text, limit=48):
+    s = str(text).replace("\r", " ").replace("\n", " ").replace("`", "'").replace("](", "] (")
+    s = re.sub(r"\s+", " ", s).strip()
+    return s if len(s) <= limit else s[:limit - 3] + "..."
+
+
+def live_remote_lookup(remotes):
+    """remotes: iterable of (id, logicalPath, name). Returns (by lower logical path, by lower name -> [ids])."""
+    by_path, by_name = {}, {}
+    for ident, logical, name in sorted(remotes, key=lambda r: str(r[0])):
+        by_path[str(logical).lower()] = ident
+        by_name.setdefault(str(name).lower(), []).append(ident)
+    return by_path, by_name
+
+
+def live_shape_map(raw, by_path, by_name):
+    """Match persisted argShape records to remote ids. Returns ({id: {"C->S"|"S->C": {count, types, arities}}}, unmatched path count)."""
+    shapes, missed = {}, set()
+    for shp in (raw if isinstance(raw, list) else [])[:400]:
+        if not isinstance(shp, dict) or shp.get("direction") not in ("S->C", "C->S"):
+            continue
+        spath = str(shp.get("path") or "").replace(".", "/").strip("/")
+        matched = by_path.get(spath.lower())
+        if matched is None and spath:
+            cands = by_name.get(spath.split("/")[-1].lower(), [])
+            if len(cands) == 1:
+                matched = cands[0]
+        raw_types = shp.get("types")
+        if matched is None or not isinstance(raw_types, list):
+            missed.add(spath.lower())
+            continue
+        count = shp.get("count") if isinstance(shp.get("count"), int) and not isinstance(shp.get("count"), bool) else 0
+        prior = shapes.setdefault(matched, {}).get(shp["direction"])
+        if prior is None or count > prior["count"]:
+            shapes[matched][shp["direction"]] = {
+                "count": count,
+                "types": [_live_clean_type(t) for t in raw_types[:12]],
+                "arities": sorted(a for a in (shp.get("arities") or []) if isinstance(a, int) and not isinstance(a, bool))[:8],
+            }
+    return shapes, len(missed)
+
+
+def fuse_live_shape(entry, shape):
+    """Fold one remote's observed shapes into a protocol entry's liveSpy (in place; the caller passes a private copy).
+    Spy-log C->S types stay preferred; observed S->C types replace; a liveSpy made from evidence alone is rebuilt."""
+    cs_shape, sc_shape = shape.get("C->S"), shape.get("S->C")
+    samples = entry.get("observedSamples") or []
+    lspy = entry.get("liveSpy")
+    if lspy is None or not samples:
+        lspy = {
+            "count": sum(v["count"] for v in shape.values()),
+            "clientToServerCount": cs_shape["count"] if cs_shape else 0,
+            "serverToClientCount": sc_shape["count"] if sc_shape else 0,
+            "observedArgTypes": [],
+            "sampleArgs": "",
+            "callers": [],
+        }
+    else:
+        lspy = dict(lspy)
+    spy_typed = any(o.get("direction") == "client->server" and o.get("argTypes") for o in samples)
+    if cs_shape and not spy_typed:
+        lspy["observedArgTypes"] = cs_shape["types"]
+    if sc_shape:
+        lspy["observedListenerArgTypes"] = sc_shape["types"]
+    lspy["liveShape"] = {"evidence": "observed-live-shape",
+                         "clientToServerCount": cs_shape["count"] if cs_shape else 0,
+                         "serverToClientCount": sc_shape["count"] if sc_shape else 0,
+                         "arities": {k: v["arities"] for k, v in sorted(shape.items())}}
+    entry["liveSpy"] = lspy
+    return entry
+
+
 def _classify_domain(name: str, logical_path: str) -> str:
     hay = f"{name} {logical_path}".lower()
     for domain, keywords in _DOMAIN_RULES:

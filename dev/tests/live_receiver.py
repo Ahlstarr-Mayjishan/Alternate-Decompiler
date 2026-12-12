@@ -297,6 +297,122 @@ class ReceiverStateTests(unittest.TestCase):
         self.assertEqual(rx.live, self.base)
         self.assertEqual((back["agentRoot"], back["resets"], back["reason"]), (str(self.base.resolve()), 2, "reset"))
 
+    # ---- evidence overlay (Wave 16): evidence-only changes never rebuild ----
+    def add_evidence(self, agent, count, types=("string",), path="ReplicatedStorage/Remotes/Action", direction="S->C"):
+        line = {"kind": "argShape", "path": path, "className": "RemoteEvent", "direction": direction, "count": count,
+                "arities": [len(types)], "types": list(types), "session": agent.session}
+        with open(self.base / "evidence.partial.jsonl", "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(line) + "\n")
+
+    def overlay_file(self):
+        return json.loads((self.out / "live-evidence.json").read_text(encoding="utf-8"))
+
+    def first_build(self, agent, rx, scripts=3):
+        agent.stream(scripts)
+        agent.status("steady")
+        built = self.tick(rx)
+        self.assertEqual(built["generation"], 1)
+        return built
+
+    def test_evidence_only_writes_overlay_and_never_builds(self):
+        agent = FakeAgent(self.base)
+        rx = self.receiver()
+        self.first_build(agent, rx)
+        self.assertEqual(len(self.builds), 1)
+        self.assertEqual(self.status_file()["evidenceFolded"], 0)
+        self.add_evidence(agent, 4)
+        self.assertEqual(self.run_for(rx, 4), [])  # no generation result
+        self.assertEqual(len(self.builds), 1)
+        self.assertFalse(list(self.out.glob("gen-000002")))
+        status = self.status_file()
+        self.assertEqual((status["generation"], status["workspace"], status["evidenceRev"], status["liveEvidence"]), (1, "gen-000001", 1, 1))
+        self.assertIsInstance(status["evidenceAt"], float)
+        overlay = self.overlay_file()
+        self.assertEqual((overlay["rev"], overlay["argShapes"][0]["count"]), (1, 4))
+
+    def test_overlay_is_debounced(self):
+        agent = FakeAgent(self.base)
+        rx = self.receiver()
+        self.first_build(agent, rx)
+        self.add_evidence(agent, 1)
+        self.run_for(rx, 1)
+        self.assertEqual(self.status_file()["evidenceRev"], 1)
+        self.add_evidence(agent, 2)
+        self.run_for(rx, 3)  # inside the 5 s window: nothing written yet
+        self.assertEqual(self.status_file()["evidenceRev"], 1)
+        self.run_for(rx, 3)
+        status = self.status_file()
+        self.assertEqual(status["evidenceRev"], 2)
+        self.assertEqual(self.overlay_file()["argShapes"][0]["count"], 3)  # recomputed from the file, not accumulated
+        self.assertEqual((rx.overlays, len(self.builds)), (2, 1))
+
+    def test_manifest_change_still_builds_and_does_not_double_count(self):
+        agent = FakeAgent(self.base)
+        rx = self.receiver()
+        self.first_build(agent, rx)
+        self.add_evidence(agent, 4)
+        self.run_for(rx, 2)
+        self.assertEqual(self.overlay_file()["rev"], 1)
+        agent.stream(1)
+        built = self.run_for(rx, 3)
+        self.assertEqual(len(built), 1)
+        self.assertEqual(len(self.builds), 2)
+        folded = json.loads((self.builds[-1] / "live-evidence.json").read_text(encoding="utf-8"))
+        self.assertEqual(folded["argShapes"][0]["count"], 4)  # the build's own snapshot: partial once, not carry + partial
+        status = self.status_file()
+        self.assertEqual((status["generation"], status["evidenceRev"], status["evidenceFolded"]), (2, 1, 1))
+        # more evidence after the build: the overlay is carry (base) + the whole partial file, still 4 + 3
+        self.add_evidence(agent, 3)
+        self.run_for(rx, 2)
+        self.assertEqual(self.overlay_file()["argShapes"][0]["count"], 7)
+        self.assertEqual(self.overlay_file()["rev"], 2)
+        agent.stream(1)  # next rebuild folds it exactly once
+        self.run_for(rx, 3)
+        self.assertEqual(json.loads((self.builds[-1] / "live-evidence.json").read_text(encoding="utf-8"))["argShapes"][0]["count"], 7)
+
+    def test_new_session_same_place_keeps_old_evidence_once(self):
+        agent = FakeAgent(self.base, place=5)
+        rx = self.receiver()
+        self.first_build(agent, rx)
+        self.add_evidence(agent, 4)
+        self.run_for(rx, 2)
+        agent.start("bbbbbbbb-2222")
+        (self.base / "evidence.partial.jsonl").write_text("", encoding="utf-8")
+        self.add_evidence(agent, 1, types=("number",))
+        agent.stream(2)
+        agent.status("steady")
+        self.run_for(rx, 3)
+        self.assertEqual(len(self.builds), 2)
+        folded = json.loads((self.builds[-1] / "live-evidence.json").read_text(encoding="utf-8"))["argShapes"][0]
+        self.assertEqual((folded["count"], folded["types"]), (5, ["number|string"]))
+        self.add_evidence(agent, 2, types=("number",))
+        self.run_for(rx, 7)
+        merged = self.overlay_file()["argShapes"][0]
+        self.assertEqual((merged["count"], merged["types"]), (7, ["number|string"]))  # 4 carried + 1 + 2, each once
+
+    def test_place_change_drops_foreign_evidence(self):
+        agent = FakeAgent(self.base, place=5)
+        rx = self.receiver()
+        self.first_build(agent, rx)
+        self.add_evidence(agent, 4)
+        self.run_for(rx, 2)
+        self.assertEqual(self.overlay_file()["placeId"], 5)
+        agent.place = 6
+        agent.start("cccccccc-3333")
+        (self.base / "evidence.partial.jsonl").write_text("", encoding="utf-8")
+        agent.stream(2)
+        agent.status("steady")
+        self.run_for(rx, 3)
+        self.assertEqual(len(self.builds), 2)
+        self.assertEqual(json.loads((self.builds[-1] / "live-evidence.json").read_text(encoding="utf-8")), {"argShapes": []})
+        status = self.status_file()
+        self.assertEqual((status["placeId"], status["evidenceFolded"]), (6, status["evidenceRev"]))
+        self.add_evidence(agent, 2, types=("boolean",))
+        self.run_for(rx, 2)
+        overlay = self.overlay_file()
+        self.assertEqual((overlay["placeId"], [(r["count"], r["types"]) for r in overlay["argShapes"]]), (6, [(2, ["boolean"])]))
+        self.assertGreater(overlay["rev"], status["evidenceFolded"])
+
 
 if __name__ == "__main__":
     unittest.main()
