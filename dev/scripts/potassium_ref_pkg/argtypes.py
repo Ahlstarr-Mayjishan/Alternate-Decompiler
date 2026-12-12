@@ -11,11 +11,18 @@ direct call (so no call site can be hidden behind a callback use), sites with an
 nothing, at least one non-nil site must be typed, and differing base kinds (e.g. number vs string) leave the slot unknown.
 """
 
+import re
+
 PROVENANCE = "inferred-static"
 WRAPPER_VIA = "wrapper"
 PARAM_USAGE_VIA = "param-usage"
 
 _MAX_DEPTH = 8
+_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+MAX_PAYLOAD_KEYS = 24  # keys kept per (remote, direction, slot); the rest are dropped with `truncated: true`
+VIA_LISTENER = "listener-reads"
+VIA_SENDER = "sender-literal"
+_PLAYER_ARG_APIS = frozenset({"FireClient", "FireClients", "InvokeClient"})  # first argument is the Player, not payload
 
 _VECTOR_LIKE = {"Vector3", "Vector2"}
 _BASEPARTS = {
@@ -114,9 +121,20 @@ def _union_site_types(types):
     return "|".join(out)
 
 
+def _join_parts(*types):
+    """The one normalizing union: split every type on '|', drop duplicate parts, sort."""
+    return "|".join(sorted({p for t in types for p in t.split("|")}))
+
+
 def _nilable(t):
     """Sorted union with nil, e.g. 'Instance:Model|nil' (same form as tonumber's 'nil|number')."""
-    return "|".join(sorted({t, "nil"}))
+    return _join_parts(t, "nil")
+
+
+def _or_type(lt, rt):
+    """`a or b`: a's non-nil parts (a is truthy there) united with b's parts; `nil or b` is b."""
+    kept = [p for p in lt.split("|") if p != "nil"]
+    return _join_parts(*kept, rt) if kept else _join_parts(rt)
 
 
 def _class_literal(args, idx=0):
@@ -134,6 +152,7 @@ def make_arg_type_inferer(parser, resolver, enum_chain):
     global_writes = getattr(parser, "global_writes", set())
     memo = {}
     visiting = set()
+    binding_visiting = set()
     acc = [0]  # bitmask of interprocedural rules the running computation used: 1 wrapper, 2 param-usage
     via_keys = {}
     pmemo = {}
@@ -227,8 +246,10 @@ def make_arg_type_inferer(parser, resolver, enum_chain):
             return "function"
         if kind == "binding":
             b = expr.data
+            if b.loop_kind:
+                return _loop_var(b, depth)
             if b.mutated:
-                return None
+                return _mutated_union(b, depth)
             if b.value is None:
                 return _wrapper_param(b) if b.param_index >= 0 else None
             return infer(b.value, depth + 1)
@@ -249,10 +270,10 @@ def make_arg_type_inferer(parser, resolver, enum_chain):
                 return "boolean"
             lt = infer(left, depth + 1)
             rt = infer(right, depth + 1)
+            if op == "or" and lt is not None and rt is not None:
+                return _or_type(lt, rt)
             if lt is not None and lt == rt:
                 return lt
-            if op == "or" and lt is not None and rt is not None:
-                return "|".join(sorted({lt, rt}))
             return None
         if kind == "computed":
             rec = ops.get(expr)
@@ -276,6 +297,51 @@ def make_arg_type_inferer(parser, resolver, enum_chain):
         if kind == "call":
             return _call(expr, depth)
         return None
+
+    def _loop_var(b, depth):
+        """Loop variables: numeric `for i = a, b` and the first variable of `ipairs(..)` are numbers; the rest stay unknown."""
+        if b.loop_kind == "num" or (b.loop_kind == "ipairs-index" and "ipairs" not in global_writes):
+            if not b.mutated:
+                return "number"
+            base = "number"
+        else:
+            return None
+        # A reassigned loop variable must keep agreeing with `number`.
+        return _union_values(b, [base], depth)
+
+    def _mutated_union(b, depth):
+        """Flow-insensitive union of a reassigned local's initial value and every assignment (Wave 18).
+
+        Unknown when any contributing value is untyped, when the assignment list reached its 16-entry cap (the parser
+        stops recording there), or when the initial value is not visible (parameters, multi-value call results).
+        """
+        if b.param_index >= 0:
+            return None
+        if b.value is not None:
+            first = [b.value]
+        elif b.bare:
+            first = ["nil"]
+        else:
+            return None
+        return _union_values(b, first, depth)
+
+    def _union_values(b, first, depth):
+        if not b.assigned_values or len(b.assigned_values) >= 16:
+            return None
+        key = id(b)
+        if key in binding_visiting:
+            return None
+        binding_visiting.add(key)
+        try:
+            seen = []
+            for v in first + list(b.assigned_values):
+                t = v if isinstance(v, str) else infer(v, depth + 1)
+                if t is None:
+                    return None
+                seen.append(t)
+        finally:
+            binding_visiting.discard(key)
+        return _union_site_types(seen)
 
     def _member(expr, depth):
         owner, name = expr.data
@@ -474,7 +540,91 @@ def static_arg_slots(args, infer):
     out = {"staticArgTypes": types}
     if any(via):
         out["staticArgVia"] = via
+    keys = [_literal_keys(a, infer) for a in args[:8]]
+    if any(keys):
+        out["staticPayloadKeys"] = keys
     return out
+
+
+def _table_literal(expr, depth=0):
+    """The table constructor behind an argument: the literal itself, or a never-reassigned local holding one."""
+    if expr.kind == "table":
+        return expr
+    if expr.kind == "binding" and depth < 4:
+        b = expr.data
+        if not b.mutated and b.value is not None:
+            return _table_literal(b.value, depth + 1)
+    return None
+
+
+def _literal_keys(expr, infer):
+    """{identifier key: inferred type or "?"} of a table-constructor argument, or None (no table / no identifier keys)."""
+    tbl = _table_literal(expr)
+    if tbl is None or not isinstance(tbl.data, tuple):
+        return None
+    out = {}
+    for name, field in tbl.data[0]:
+        if isinstance(name, str) and _KEY_RE.match(name):
+            out[name] = infer.top(field) or "?"
+    return out or None
+
+
+def merge_payload_keys(events):
+    """Aggregate table-payload key names per direction and 1-based slot from protocol events of one remote.
+
+    Sources: sender table literals (`staticPayloadKeys`, typed) and handler-parameter field reads (`paramKeys`, names only).
+    Returns {"c2s"|"s2c": {"<slot>": {"keys": {name: type|"?"}, "via": [...], "truncated"?: True}}} (empty when nothing)."""
+    acc = {}
+
+    def slot_rec(direction, slot):
+        return acc.setdefault(direction, {}).setdefault(slot, {"types": {}, "via": set()})
+
+    for ev in events:
+        mode, direction = ev.get("mode"), ev.get("direction")
+        if mode == "send":
+            d = {"client->server": "c2s", "server->client": "s2c", "server->clients": "s2c"}.get(direction)
+            offset = 1 if ev.get("api") in _PLAYER_ARG_APIS else 0
+            for pos, keys in enumerate(ev.get("staticPayloadKeys") or []):
+                if d is None or not keys or pos < offset:
+                    continue
+                rec = slot_rec(d, pos - offset + 1)
+                rec["via"].add(VIA_SENDER)
+                for name, t in keys.items():
+                    known = rec["types"].setdefault(name, set())
+                    if t and t != "?":
+                        known.update(t.split("|"))
+        elif mode in {"listen", "handler"}:
+            d = {"client->server": "c2s", "server->client": "s2c"}.get(direction)
+            offset = 1 if direction == "client->server" else 0  # a server handler's first parameter is the Player
+            for pos, names in enumerate(ev.get("paramKeys") or []):
+                if d is None or not names or pos < offset:
+                    continue
+                rec = slot_rec(d, pos - offset + 1)
+                rec["via"].add(VIA_LISTENER)
+                for name in names:
+                    rec["types"].setdefault(name, set())
+    out = {}
+    for d in sorted(acc):
+        slots = {}
+        for slot in sorted(acc[d]):
+            rec = acc[d][slot]
+            names = sorted(rec["types"])
+            kept = names[:MAX_PAYLOAD_KEYS]
+            entry = {"keys": {n: ("|".join(sorted(rec["types"][n])) or "?") for n in kept}, "via": sorted(rec["via"])}
+            if len(names) > len(kept):
+                entry["truncated"] = True
+            slots[str(slot)] = entry
+        out[d] = slots
+    return out
+
+
+def payload_compact(slot_rec, max_keys=12):
+    """`table{Health:number, Stamina:?}` for one payloadKeys slot record (keep in sync with the query package copy)."""
+    keys = slot_rec.get("keys") or {}
+    shown = list(keys)[:max_keys]
+    more = len(keys) - len(shown) + (1 if slot_rec.get("truncated") else 0)
+    parts = [f"{k}:{keys[k]}" for k in shown] + ([f"+{more}"] if more > 0 else [])
+    return "table{" + ", ".join(parts) + "}"
 
 
 def merge_slot_types(per_site_types, arity_cap=8):
@@ -532,6 +682,8 @@ def make_listener_usage_inferer(parser):
         strong = {k: set() for k in targets}
         weak = {k: set() for k in targets}
         names = {k: set() for k in targets}
+        reads = {k: set() for k in targets}  # identifier field reads (assignment targets `p.X = v` excluded)
+        written = {id(left) for left, _ in getattr(parser, "assignments", ())}
         poly = set()  # parameters inspected with type()/typeof()/tonumber()/tostring(): several shapes, never forward-typed
         fwd = {}  # id(param) -> [(callee fn expr, arg position)] for `G(p)` with G a same-script never-reassigned local fn
         local_fns = {id(b): fn for b, fn in getattr(parser, "local_fn_bindings", ()) if not b.mutated}
@@ -590,6 +742,8 @@ def make_listener_usage_inferer(parser):
                 strong[k].add("Instance")
             else:
                 names[k].add(name)
+                if id(m) not in written and _KEY_RE.match(name):
+                    reads[k].add(name)
         for op, left, right in ops.values():
             if op == "unary#":
                 k = tgt(left)
@@ -646,6 +800,8 @@ def make_listener_usage_inferer(parser):
                 via.add(k)
         state["types"] = out
         state["via"] = via
+        state["reads"] = reads
+        state["targets"] = targets
 
     def types_for(fn_expr):
         if "types" not in state:
@@ -660,5 +816,21 @@ def make_listener_usage_inferer(parser):
         pbs = param_bindings.get(fn_expr) or []
         return [FORWARD_VIA if id(b) in state["via"] else None for b in pbs[:8]]
 
+    def keys_for(fn_expr):
+        """Per parameter: sorted identifier field names the body reads (`p.Health`, `p["Health"]`), or None. Only for
+        parameters that are never reassigned and not typed as anything but a table."""
+        types_for(fn_expr)
+        pbs = param_bindings.get(fn_expr) or []
+        out = []
+        for b in pbs[:8]:
+            k = id(b)
+            names = state["reads"].get(k)
+            if not names or b.mutated or state["types"].get(k) not in (None, "table"):
+                out.append(None)
+            else:
+                out.append(sorted(names))
+        return out
+
     types_for.via = via_for
+    types_for.keys = keys_for
     return types_for

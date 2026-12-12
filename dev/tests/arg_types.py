@@ -11,7 +11,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from potassium_ref_pkg.analyzer import _enum_chain  # noqa: E402
 from potassium_ref_pkg.argtypes import (  # noqa: E402
-    make_arg_type_inferer, make_listener_usage_inferer, merge_slot_types, static_arg_slots, static_arg_types)
+    MAX_PAYLOAD_KEYS, make_arg_type_inferer, make_listener_usage_inferer, merge_payload_keys, merge_slot_types, payload_compact,
+    static_arg_slots, static_arg_types)
 from potassium_ref_pkg.luau_parser import Parser  # noqa: E402
 from potassium_ref_pkg.resolver import Resolved  # noqa: E402
 
@@ -263,6 +264,135 @@ class ArgTypeTests(unittest.TestCase):
     def test_repeat_run_identical(self):
         src = 'local a = tick()\nR:FireServer(a, workspace.CurrentCamera.CFrame, "k" .. a)'
         self.assertEqual(types_of(src), types_of(src))
+
+
+class MutatedAndLoopTests(unittest.TestCase):
+    def test_mutated_union_typed(self):
+        src = 'local u = Vector3.new()\nif c then u = Vector3.zero end\nR:FireServer(u)'
+        self.assertEqual(types_of(src), ["Vector3"])
+
+    def test_mutated_with_untyped_assignment_unknown(self):
+        src = 'local u = 1\nif c then u = foo() end\nR:FireServer(u)'
+        self.assertEqual(types_of(src), [None])
+
+    def test_mutated_conflicting_kinds_unknown(self):
+        self.assertEqual(types_of('local u = 1\nu = "x"\nR:FireServer(u)'), [None])
+
+    def test_nil_initialised_union(self):
+        src = 'local u = nil\nif c then u = workspace.CurrentCamera end\nR:FireServer(u)'
+        self.assertEqual(types_of(src), ["Instance:Camera|nil"])
+        src = 'local u\nif c then u = Instance.new("Part") end\nR:FireServer(u)'
+        self.assertEqual(types_of(src), ["Instance:Part|nil"])
+
+    def test_multi_value_initial_not_assumed_nil(self):
+        self.assertEqual(types_of('local a, b = f()\nb = 1\nR:FireServer(b)'), [None])
+
+    def test_self_assignment_cycle_terminates(self):
+        self.assertEqual(types_of('local u = 1\nu = u\nR:FireServer(u)'), [None])
+        self.assertEqual(types_of('local a = 1\nlocal b = 2\na = b\nb = a\nR:FireServer(a, b)'), [None, None])
+
+    def test_assignment_cap_unknown(self):
+        body = "\n".join("u = %d" % i for i in range(17))
+        self.assertEqual(types_of(f"local u = 0\n{body}\nR:FireServer(u)"), [None])
+        body = "\n".join("u = %d" % i for i in range(5))
+        self.assertEqual(types_of(f"local u = 0\n{body}\nR:FireServer(u)"), ["number"])
+
+    def test_numeric_for_and_ipairs_index(self):
+        self.assertEqual(types_of("for i = 1, 10 do R:FireServer(i) end"), ["number"])
+        self.assertEqual(types_of("for i, v in ipairs(t) do R:FireServer(i, v) end"), ["number", None])
+
+    def test_other_generic_loop_unknown(self):
+        self.assertEqual(types_of("for k, v in pairs(t) do R:FireServer(k, v) end"), [None, None])
+        self.assertEqual(types_of("for k, v in next, t do R:FireServer(k, v) end"), [None, None])
+        self.assertEqual(types_of("local ipairs = f\nfor i, v in ipairs(t) do R:FireServer(i) end"), [None])
+        self.assertEqual(types_of("for i, v in t:iter() do R:FireServer(i) end"), [None])
+
+
+def listener_keys(body, params="player, data"):
+    parser = Parser(f"R.OnServerEvent:Connect(function({params})\n{body}\nend)")
+    parser.block()
+    fn = min(parser.fn_param_bindings, key=lambda e: e.token.start)
+    return make_listener_usage_inferer(parser).keys(fn)
+
+
+class OrTypeTests(unittest.TestCase):
+    def test_or_drops_nil_and_dedupes(self):
+        self.assertEqual(types_of('local u\nif c then u = "a" end\nR:FireServer(u or "x")'), ["string"])
+        self.assertEqual(types_of('R:FireServer(nil or 5)'), ["number"])
+        self.assertEqual(types_of('R:FireServer(workspace:FindFirstChild("A") or "x")'), ["Instance|string"])
+        self.assertEqual(types_of('R:FireServer(tonumber(x) or 0)'), ["number"])
+        self.assertEqual(types_of('R:FireServer(foo() or 1)'), [None])
+
+    def test_no_inferred_type_has_repeated_parts(self):
+        sources = [
+            'local u\nif c then u = "a" end\nR:FireServer(u or "x", u or u, (u or 1) or "y", workspace:FindFirstChild("A") or "x")',
+            'local u = nil\nu = Instance.new("Part")\nu = Instance.new("Part")\nR:FireServer(u, u or nil)',
+            'R:FireServer(tonumber(a) or tonumber(b), tonumber(a) or "s", 1 or "x" or 2)',
+        ]
+        for src in sources:
+            for t in types_of(src):
+                if t:
+                    parts = t.split("|")
+                    self.assertEqual(len(parts), len(set(parts)), (src, t))
+                    self.assertEqual(parts, sorted(parts))
+
+
+class PayloadKeyTests(unittest.TestCase):
+    def test_listener_reads_give_sorted_identifier_keys(self):
+        keys = listener_keys('local h = data.Health\nlocal s = data["Stamina"]\nlocal b = data.Health')
+        self.assertEqual(keys, [None, ["Health", "Stamina"]])
+
+    def test_listener_ignores_computed_nonidentifier_writes_methods_and_typed_params(self):
+        body = 'local a = data[k]\nlocal b = data["not ident"]\nlocal c = data[1]\ndata.Written = 1\ndata:Method()\nlocal d = data.Real'
+        self.assertEqual(listener_keys(body), [None, ["Real"]])
+        self.assertEqual(listener_keys("local n = p1 + 1 local h = p1.Health", "p1"), [None])  # number-typed: not a table
+        self.assertEqual(listener_keys("local x = p1:IsA('Part') and p1.Health", "p1"), [None])  # Instance-typed
+        self.assertEqual(listener_keys("p1 = {} local x = p1.A", "p1"), [None])  # reassigned
+
+    def test_sender_literal_direct_and_via_local_with_types(self):
+        src = 'local t = {Health = 5, Name = "x", Mystery = foo(), [dyn] = 1, ["Odd Key"] = 2, ["Quoted"] = true, 7}\nR:FireServer(t, {A = 1})'
+        keys = static_arg_slots(*self._send_args(src))["staticPayloadKeys"]
+        self.assertEqual(keys[0], {"Health": "number", "Mystery": "?", "Name": "string", "Quoted": "boolean"})
+        self.assertEqual(keys[1], {"A": "number"})
+        mutated = 'local t = {A = 1}\nt = {B = 2}\nR:FireServer(t)'
+        self.assertNotIn("staticPayloadKeys", static_arg_slots(*self._send_args(mutated)))
+        self.assertNotIn("staticPayloadKeys", static_arg_slots(*self._send_args("R:FireServer({1, 2}, {})")))
+
+    @staticmethod
+    def _send_args(source):
+        parser = Parser(source)
+        parser.block()
+        infer = make_arg_type_inferer(parser, _NullResolver(), _enum_chain)
+        send = [c for c in parser.calls if c.data[0].kind == "member" and c.data[0].data[1] == "FireServer"][-1]
+        return send.data[1], infer
+
+    def test_merge_slots_offsets_via_and_types(self):
+        events = [
+            {"mode": "send", "direction": "client->server", "api": "FireServer", "staticPayloadKeys": [{"Health": "number", "X": "?"}]},
+            {"mode": "send", "direction": "client->server", "api": "FireServer", "staticPayloadKeys": [{"Health": "string", "Y": "?"}]},
+            {"mode": "listen", "direction": "client->server", "api": "OnServerEvent:Connect", "paramKeys": [None, ["Health", "Z"]]},
+            {"mode": "send", "direction": "server->client", "api": "FireClient", "staticPayloadKeys": [None, {"Hp": "number"}]},
+            {"mode": "listen", "direction": "server->client", "api": "OnClientEvent:Connect", "paramKeys": [["Hp"]]},
+            {"mode": "send", "direction": "local", "api": "Fire", "staticPayloadKeys": [{"L": "?"}]},
+        ]
+        got = merge_payload_keys(events)
+        self.assertEqual(got["c2s"]["1"], {"keys": {"Health": "number|string", "X": "?", "Y": "?", "Z": "?"}, "via": ["listener-reads", "sender-literal"]})
+        self.assertEqual(got["s2c"]["1"], {"keys": {"Hp": "number"}, "via": ["listener-reads", "sender-literal"]})
+        self.assertEqual(sorted(got), ["c2s", "s2c"])
+        self.assertEqual(merge_payload_keys(list(reversed(events))), got)
+        self.assertEqual(payload_compact(got["c2s"]["1"]), "table{Health:number|string, X:?, Y:?, Z:?}")
+        self.assertEqual(merge_payload_keys([]), {})
+
+    def test_cap_and_truncated_flag_are_deterministic(self):
+        names = [f"K{i:02d}" for i in range(MAX_PAYLOAD_KEYS + 6)]
+        ev = {"mode": "send", "direction": "client->server", "api": "FireServer", "staticPayloadKeys": [{n: "?" for n in reversed(names)}]}
+        rec = merge_payload_keys([ev])["c2s"]["1"]
+        self.assertEqual(list(rec["keys"]), names[:MAX_PAYLOAD_KEYS])
+        self.assertIs(rec["truncated"], True)
+        self.assertEqual(MAX_PAYLOAD_KEYS, 24)
+        self.assertTrue(payload_compact(rec, 12).endswith(", +13}"))
+        exact = {"mode": "send", "direction": "client->server", "api": "FireServer", "staticPayloadKeys": [{n: "?" for n in names[:24]}]}
+        self.assertNotIn("truncated", merge_payload_keys([exact])["c2s"]["1"])
 
 
 if __name__ == "__main__":

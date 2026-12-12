@@ -293,6 +293,32 @@ class OverlayTests(OverlayBase, unittest.TestCase):
             finally:
                 close_index(holder.index)
 
+    def test_slot_counters_follow_the_overlay_exactly_and_never_double_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = self.make(tmp)
+            holder = self.mcp._IndexHolder(out)
+            try:
+                base = holder.get().get_game_brain()["stats"]["sToCArgTypes"]
+                self.write_overlay(out, 1, [shape(ACTION, "S->C", 9, [1], ["string"])])  # fills one of the two S->C slots
+                index, found = self.action(holder)
+                self.assertEqual(found["remotes"][0]["signatureSources"]["s2c"], "O?")
+                over = index.get_game_brain()["stats"]
+                self.assertEqual({k: over["sToCArgTypes"][k] - base[k] for k in base},
+                                 {k: (1 if k in {"known", "observed"} else 0) for k in base})
+                # a rebuild folded revision 1 into its snapshot: overlay off, the (rebuilt) counters are used as they are
+                status = json.loads((out / "live-status.json").read_text(encoding="utf-8"))
+                status["evidenceFolded"] = 1
+                self.write_status(out, status)
+                index, found = self.action(holder)
+                self.assertNotIn("evidenceOverlay", found)
+                self.assertEqual(index.get_game_brain()["stats"]["sToCArgTypes"], base)
+                # newer evidence on top of the fold counts the slot once (rev 2 > folded 1)
+                self.write_overlay(out, 2, [shape(ACTION, "S->C", 9, [1], ["string"])])
+                index, _ = self.action(holder)
+                self.assertEqual(index.get_game_brain()["stats"]["sToCArgTypes"]["observed"], base["observed"] + 1)
+            finally:
+                close_index(holder.index)
+
     def test_static_workspace_is_unaffected(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = build_fixture(Path(tmp) / "static")

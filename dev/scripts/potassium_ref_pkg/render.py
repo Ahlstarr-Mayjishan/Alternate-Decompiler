@@ -14,6 +14,7 @@ from .graph import _is_library_node, _subsystem_name
 from .packets import render_packets_markdown
 from .anticheat import render_anti_cheat_markdown
 from .model import dedupe_sites, fix_code_spans, source_key_fn, FORMAT, HEADER_LINES, PAGE_BYTES, VERSION, RefError, digest, json_bytes, md, normalize_logical_path, safe_name, shorten, shorten_path, utf16_len
+from .argtypes import payload_compact
 from .surface import merge_remote_signature, render_interaction_surface_md
 from .ui_map import render_ui_map_markdown
 
@@ -267,6 +268,13 @@ def render(directory, export, graph, hashes):
                 entry += f"- {md(src_node.logical)}:{l['line']} — `{md(l['api'])}` -> `{md(sig)}` ({l['direction']})\n"
             if len(pitem["listeners"]) > 40:
                 entry += f"- ... and {len(pitem['listeners']) - 40} more listener sites.\n"
+            entry += "\n"
+        pkeys = pitem.get("payloadKeys")
+        if pkeys:
+            entry += "Table payload keys (static, identifier keys only):\n\n"
+            for dkey, dlabel in (("c2s", "C->S"), ("s2c", "S->C")):
+                for slot, rec in sorted((pkeys.get(dkey) or {}).items())[:4]:
+                    entry += f"- {dlabel} arg {slot}: `{md(payload_compact(rec, 10))}` via {', '.join(rec['via'])}\n"
             entry += "\n"
         if pitem.get("observedSamples"):
             entry += "Observed runtime samples `[observed-runtime]`:\n\n"

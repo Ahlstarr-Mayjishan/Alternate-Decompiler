@@ -8,7 +8,7 @@ from .analyzer import _clean_inline, build_shared_global_map, _extract_module_di
 from .packets import extract_packets
 from .anticheat import build_anti_cheat_map
 from .argtypes import (PROVENANCE as ARG_TYPE_PROVENANCE, USAGE_PROVENANCE, FORWARD_VIA, WRAPPER_VIA, PARAM_USAGE_VIA,
-                       merge_slot_types)
+                       merge_payload_keys, merge_slot_types)
 from .arch_detect import build_unique_remote_name_map, detect_network_architecture, extract_module_oop_remote_wrappers, extract_service_rpc_map
 from .data_schemas import build_data_schemas
 from .model import FORMAT, HEADER_LINES, REMOTES, SCRIPTS, VERSION, RefError, is_roblox_core_segments, no_links, normalize_player_segments, read_bytes, read_json, regular
@@ -766,6 +766,9 @@ def build_graph(export, watch, previous, spy_events=None):
                                         else f"{USAGE_PROVENANCE}:{FORWARD_VIA}")
                     if any(x and ":" in x for x in slot_src):
                         entry_proto["listenerArgTypeSources"] = slot_src
+            payload_keys = merge_payload_keys(pevs)
+            if payload_keys:
+                entry_proto["payloadKeys"] = payload_keys
             if obs:
                 entry_proto["observedSamples"] = obs
                 cs_obs = [o for o in obs if o.get("direction") == "client->server"]
@@ -828,6 +831,8 @@ def build_graph(export, watch, previous, spy_events=None):
                 if pos < len(srcs) and srcs[pos] and srcs[pos].endswith(":" + FORWARD_VIA):
                     s2c_fwd += 1
     s_to_c_arg_types = {"slots": s2c_slots, "known": s2c_known, "observed": s2c_observed, "inferredUsage": s2c_usage, "inferredUsageForward": s2c_fwd}
+    payload_key_remotes = {"cToS": sum(1 for p in protocol if "c2s" in (p.get("payloadKeys") or {})),
+                           "sToC": sum(1 for p in protocol if "s2c" in (p.get("payloadKeys") or {}))}
     protocol.sort(key=lambda p: (-(len(p["sends"]) + len(p["listeners"]) + len(p.get("observedSamples", []))), p["logicalPath"], p["id"]))
 
     # Synthesize deduplicated per-script execution flows (Triggers/Inputs/Loops -> Remotes & Cross-Module Calls)
@@ -931,7 +936,8 @@ def build_graph(export, watch, previous, spy_events=None):
              "liveEvidence": len(live_shapes),
              "liveListeners": len(live_listeners),
              "cToSArgTypes": c_to_s_arg_types,
-             "sToCArgTypes": s_to_c_arg_types}
+             "sToCArgTypes": s_to_c_arg_types,
+             "payloadKeyRemotes": payload_key_remotes}
     for name, collection, field in (("require", "requires", "requireSites"), ("remote", "remotes", "remoteSites")):
         total = sum(item[field] for item in scripts.values())
         resolved = sum(len(item[collection]) for item in scripts.values())

@@ -320,6 +320,60 @@ def remote_listener(p) -> dict:
     return out
 
 
+def payload_signature(p: dict) -> dict:
+    """Compact per-direction/slot table payload shapes from `payloadKeys`: {"c2s": {"1": "table{Health:number, Stamina:?}"}}.
+    Separate from merge_remote_signature (whose strings are pinned); same format as potassium_ref_pkg.argtypes.payload_compact."""
+    out = {}
+    for direction, slots in sorted((p.get("payloadKeys") or {}).items()):
+        for slot, rec in sorted(slots.items()):
+            keys = rec.get("keys") or {}
+            shown = list(keys)[:12]
+            more = len(keys) - len(shown) + (1 if rec.get("truncated") else 0)
+            parts = [f"{k}:{keys[k]}" for k in shown] + ([f"+{more}"] if more > 0 else [])
+            out.setdefault(direction, {})[slot] = "table{" + ", ".join(parts) + "}"
+    return out
+
+
+def arg_slot_counts(protocol) -> tuple:
+    """(cToSArgTypes, sToCArgTypes) slot counters of a protocol list: the same rules as the analyzer's build-time `stats`
+    (potassium_ref_pkg/graph.py), applied to whatever `liveSpy`/inferred types the entries carry, overlay included."""
+    cs = {"slots": 0, "known": 0, "observed": 0, "inferredStatic": 0, "inferredStaticWrapper": 0, "inferredStaticParamUsage": 0}
+    sc = {"slots": 0, "known": 0, "observed": 0, "inferredUsage": 0, "inferredUsageForward": 0}
+    for p in protocol:
+        spy = p.get("liveSpy") or {}
+        arity = [min(8, int(s.get("argCount") or 0)) for s in p.get("sends") or [] if s.get("direction") == "client->server"]
+        if arity and max(arity):
+            obs, inf, srcs = spy.get("observedArgTypes") or [], p.get("inferredArgTypes") or [], p.get("argTypeSources") or []
+            for pos in range(max(arity)):
+                cs["slots"] += 1
+                if pos < len(obs) and obs[pos]:
+                    cs["observed"] += 1
+                    cs["known"] += 1
+                elif pos < len(inf) and inf[pos]:
+                    cs["inferredStatic"] += 1
+                    cs["known"] += 1
+                    src = srcs[pos] if pos < len(srcs) else None
+                    if src and src.endswith(":wrapper"):
+                        cs["inferredStaticWrapper"] += 1
+                    elif src and src.endswith(":param-usage"):
+                        cs["inferredStaticParamUsage"] += 1
+        arity = [len([n for n in (l.get("params") or []) if n != "..."][:8]) for l in p.get("listeners") or [] if l.get("direction") == "server->client"]
+        if arity and max(arity):
+            obs, inf, srcs = spy.get("observedListenerArgTypes") or [], p.get("inferredListenerArgTypes") or [], p.get("listenerArgTypeSources") or []
+            for pos in range(max(arity)):
+                sc["slots"] += 1
+                if pos < len(obs) and obs[pos]:
+                    sc["observed"] += 1
+                    sc["known"] += 1
+                elif pos < len(inf) and inf[pos]:
+                    sc["inferredUsage"] += 1
+                    sc["known"] += 1
+                    src = srcs[pos] if pos < len(srcs) else None
+                    if src and src.endswith(":forward"):
+                        sc["inferredUsageForward"] += 1
+    return cs, sc
+
+
 def has_live_evidence(protocol) -> bool:
     for p in protocol or []:
         spy = p.get("liveSpy") or {}
@@ -867,6 +921,7 @@ class GameRefIndex:
                     "commands": p.get("commands", [])[:12],
                     "observedSamples": len(p.get("observedSamples", [])),
                     "signature": merge_remote_signature(p)["signature"],
+                    **({"payloadSignature": payload_signature(p)} if p.get("payloadKeys") else {}),
                 }
                 for p in self.protocol_ranked[:12]
             ],
@@ -896,7 +951,20 @@ class GameRefIndex:
         info = self.overlay_info()
         if info is None or not isinstance(stats, dict):
             return stats
-        return dict(stats, liveEvidence=self._overlay["matchedRemotes"], evidenceOverlay=info)
+        out = dict(stats, liveEvidence=self._overlay["matchedRemotes"], evidenceOverlay=info)
+        # Slot counters follow the overlay: build-time value plus the change the overlay makes to the counted slots, so a
+        # generation that already folded the evidence (overlay inactive, this branch not taken) is never counted twice.
+        base = self._meta("protocol", []) or []
+        over = self._overlay_apply(base)
+        cached = self.__dict__.get("_ov_stats_cache")
+        if cached is None or cached[0] is not over:
+            before, after = arg_slot_counts(base), arg_slot_counts(over)
+            deltas = [{k: after[i][k] - before[i][k] for k in after[i]} for i in (0, 1)]
+            cached = self._ov_stats_cache = (over, deltas)
+        for field, delta in zip(("cToSArgTypes", "sToCArgTypes"), cached[1]):
+            if isinstance(stats.get(field), dict) and any(delta.values()):
+                out[field] = {k: (v + delta[k] if k in delta and isinstance(v, int) else v) for k, v in stats[field].items()}
+        return out
 
     def _node_lookup(self, sid: str) -> dict:
         if self._full_loaded:
@@ -947,6 +1015,8 @@ class GameRefIndex:
         for p in hits[:limit]:
             item = dict(p)
             item.update(self._signature_extras(p, live_any))
+            if p.get("payloadKeys"):
+                item["payloadSignature"] = payload_signature(p)
             # Enrich sender/listener script IDs with readable logical paths & code lines.
             edge_lines = {(e["source"], e["line"], e.get("api")): e.get("code", "") for e in self._remote_edges_for(p["id"])}
             item["sendsTotal"] = len(p.get("sends", []))

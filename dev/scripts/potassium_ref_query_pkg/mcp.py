@@ -25,7 +25,7 @@ _ALL_TOOLS = [
     },
     {
         "name": "get_remote_protocol",
-        "description": "Inspect two-way RemoteEvent/RemoteFunction/Bindable protocols: senders, static argument shapes, literal action/command strings, handler parameter names, observed spy samples, and source lines. Network remotes carry `listener` {static, runtime: present|none|released|unknown, at?} (S->C) and, for slots still unknown, `unknownReason` per direction: no-runtime-listener | listened-not-fired | no-static-listener | c2s-not-captured | no-live-session | unresolved. `absent` lists slots the sender never passes (live evidence of >= 20 events).",
+        "description": "Inspect two-way RemoteEvent/RemoteFunction/Bindable protocols: senders, static argument shapes, literal action/command strings, handler parameter names, observed spy samples, and source lines. Network remotes carry `listener` {static, runtime: present|none|released|unknown, at?} (S->C) and, for slots still unknown, `unknownReason` per direction: no-runtime-listener | listened-not-fired | no-static-listener | c2s-not-captured | no-live-session | unresolved. `absent` lists slots the sender never passes (live evidence of >= 20 events). `payloadKeys` {c2s|s2c: {slot: {keys: {name: type|?}, via}}} / `payloadSignature` give table payload key names (handler field reads, sender table literals).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -312,7 +312,7 @@ _CONSOLIDATED = {
 _COMPOSITE_TOOLS = [
     {
         "name": "get_protocol",
-        "description": "Network protocol lookup. kind=remote: RemoteEvent/Function/Bindable senders, one merged per-direction `signature` (observed > static/usage > literal; `signatureSources` O/S/U/L/?), commands, handlers, spy samples; untyped=true lists only remotes with unresolved argument slots and says why (`unknownReason`, totals in `unknownReasons`); S->C items carry `listener` {static, runtime}. kind=packet: binary buffer packets (Blink/ByteNet/Zap/custom) as PacketID -> event -> direction -> field schema.",
+        "description": "Network protocol lookup. kind=remote: RemoteEvent/Function/Bindable senders, one merged per-direction `signature` (observed > static/usage > literal; `signatureSources` O/S/U/L/?), commands, handlers, spy samples; untyped=true lists only remotes with unresolved argument slots and says why (`unknownReason`, totals in `unknownReasons`); S->C items carry `listener` {static, runtime}; `payloadKeys`/`payloadSignature` name the keys of table payloads per slot. kind=packet: binary buffer packets (Blink/ByteNet/Zap/custom) as PacketID -> event -> direction -> field schema.",
         "inputSchema": {
             "type": "object",
             "properties": {

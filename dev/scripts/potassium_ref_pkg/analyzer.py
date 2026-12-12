@@ -868,15 +868,18 @@ def analyze_script(export, node, parse_cache=None):
         if not isinstance(params, _Params):
             continue
         ev["params"] = list(params)
-        if ev.get("direction") == "server->client" and ev.get("mode") in {"listen", "handler"} and params.fn is not None:
+        if ev.get("direction") in {"server->client", "client->server"} and ev.get("mode") in {"listen", "handler"} and params.fn is not None:
             if listener_types is None:
                 listener_types = make_listener_usage_inferer(parser)
             ptypes = listener_types(params.fn)
-            if any(ptypes):
+            if ev["direction"] == "server->client" and any(ptypes):
                 ev["paramTypes"] = ptypes
                 pvia = listener_types.via(params.fn)
                 if any(pvia):
                     ev["paramTypeVia"] = pvia
+            pkeys = listener_types.keys(params.fn)
+            if any(pkeys):
+                ev["paramKeys"] = pkeys
     return result, proto_events, mech
 
 

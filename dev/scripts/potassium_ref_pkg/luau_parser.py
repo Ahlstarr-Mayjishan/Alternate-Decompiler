@@ -269,6 +269,8 @@ class Binding:
     child_of: object = None
     name_guards: list = dataclasses.field(default_factory=list)
     read_count: int = 0
+    loop_kind: str = ""  # "num" numeric for, "ipairs-index" first var of `for i, v in ipairs(..)`, "other" any other loop variable
+    bare: bool = False  # `local x` declared without any `=`: starts as nil
 
 
 @dataclasses.dataclass(eq=False, slots=True)
@@ -548,12 +550,14 @@ class Parser:
                     self.skip_type({",", "="})
                 if not self.accept(","):
                     break
-            values = self.exprlist() if self.accept("=") else []
+            has_values = self.accept("=")
+            values = self.exprlist() if has_values else []
             for index, name in enumerate(names):
                 self.scopes[-1][name.value] = Binding(
                     name.value,
                     values[index] if index < len(values) else None,
                     func_depth=self.function_depth,
+                    bare=not values and not has_values,
                 )
             return
         if self.accept("function"):
@@ -618,11 +622,19 @@ class Parser:
                     self.skip_type({",", "=", "in"})
                 if not self.accept(","):
                     break
-            if not (self.accept("=") or self.accept("in")):
+            numeric = self.accept("=")
+            if not (numeric or self.accept("in")):
                 raise SyntaxIssue("Unsupported for binding", self.current)
-            self.exprlist()
+            iter_exprs = self.exprlist()
             self.expect("do")
-            self.scopes.append({name.value: Binding(name.value) for name in names})
+            ipairs_loop = (not numeric and len(iter_exprs) == 1 and iter_exprs[0].kind == "call"
+                           and iter_exprs[0].data[0].kind == "global" and iter_exprs[0].data[0].data == "ipairs"
+                           and not iter_exprs[0].data[2])
+            loop_bindings = {}
+            for index, name in enumerate(names):
+                kind = "num" if numeric else "ipairs-index" if ipairs_loop and index == 0 else "other"
+                loop_bindings[name.value] = Binding(name.value, loop_kind=kind)
+            self.scopes.append(loop_bindings)
             self.block({"end"})
             self.expect("end")
             self.scopes.pop()
