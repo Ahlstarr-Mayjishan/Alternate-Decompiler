@@ -4,8 +4,118 @@ Correlates static protocol, live spy/GC evidence, static pitfalls, input keybind
 frame/tick loops, and character/camera physics mutators into one actionable map.
 """
 from __future__ import annotations
+import re
 from collections import defaultdict
 from .model import dedupe_sites, is_roblox_core_segments, source_key_fn
+
+# --- Remote signature merge (keep byte-identical in potassium_ref_pkg/surface.py and potassium_ref_query_pkg/index.py;
+# the two packages ship separately, tests/reference_analysis.py pins them equal). ---
+_SIG_NETWORK = frozenset({"RemoteEvent", "RemoteFunction", "UnreliableRemoteEvent"})
+_SIG_PLAYER_ARG_APIS = frozenset({"FireClient", "FireClients", "InvokeClient"})
+_SIG_NUM = re.compile(r"^-?(?:0x[0-9a-fA-F_]+|\d[\d_]*\.?\d*(?:[eE][+-]?\d+)?|\.\d+)$")
+_SIG_MAX_SLOTS = 10
+
+
+def _sig_literal_type(shape):
+    s = shape.strip() if isinstance(shape, str) else ""
+    if s in ("true", "false"):
+        return "boolean"
+    if s == "nil":
+        return "nil"
+    if _SIG_NUM.match(s):
+        return "number"
+    if len(s) >= 2 and s[0] in "\"'" and s[-1] == s[0]:
+        return "string"
+    if s.startswith("{"):
+        return "table"
+    return None
+
+
+def _sig_known(t):
+    return isinstance(t, str) and t.strip() not in ("", "?", "any", "unknown")
+
+
+def _sig_union(per_send, i):
+    """Union of per-send slot types at index i; None when any send that has the slot is unknown."""
+    seen = set()
+    for lst in per_send:
+        if i < len(lst):
+            if not _sig_known(lst[i]):
+                return None
+            seen.update(lst[i].split("|"))
+    return "|".join(sorted(seen)) if seen else None
+
+
+def _sig_direction(method, observed, static, static_src, sends, offset_of, live_arities, declared=0):
+    arities = [max(0, int(s.get("argCount") or 0) - offset_of(s)) for s in sends] + [a for a in live_arities if isinstance(a, int)]
+    shapes = [list(s.get("argShapes") or [])[offset_of(s):] for s in sends]
+    lits = [[_sig_literal_type(x) for x in sh] for sh in shapes]
+    stat_sends = [list(s.get("staticArgTypes") or [])[offset_of(s):] for s in sends if s.get("staticArgTypes") is not None]
+    n = max([len(observed), len(static)] + [len(x) for x in lits] + arities + [declared])
+    n = min(n, 32)
+    low = min(arities) if arities else n
+    parts, srcs, typed = [], [], 0
+    for i in range(n):
+        if i < len(observed) and _sig_known(observed[i]):
+            t, src = observed[i].strip(), "O"
+        elif i < len(static) and _sig_known(static[i]):
+            t, src = static[i].strip(), static_src
+        elif _sig_union(stat_sends, i):
+            t, src = _sig_union(stat_sends, i), static_src
+        elif _sig_union(lits, i):
+            t, src = _sig_union(lits, i), "L"
+        else:
+            t, src = "?", "?"
+        typed += src != "?"
+        if len(t) > 40:
+            t = t[:39] + "…"
+        parts.append(t + ("?" if i >= low else ""))
+        srcs.append(src)
+    shown = parts[:_SIG_MAX_SLOTS] + (["…"] if len(parts) > _SIG_MAX_SLOTS else [])
+    return f"{method}({', '.join(shown)})", "".join(srcs), typed, n
+
+
+def merge_remote_signature(item):
+    """One merged signature per direction: observed > static/usage > literal shape per slot.
+
+    Returns {signature:{c2s,s2c,local}, signatureSources:{...}, typedSlots, totalSlots}; directions without sites are omitted.
+    Source letters per slot: O observed, S static, U usage, L literal, ? unknown. Trailing `?` on a type marks an optional slot."""
+    cls = item.get("className") or ""
+    sends, listeners = item.get("sends") or [], item.get("listeners") or []
+    spy = item.get("liveSpy") or {}
+    shape = spy.get("liveShape") or {}
+    arities = shape.get("arities") or {}
+    cs = [s for s in sends if s.get("direction") == "client->server"]
+    sc = [s for s in sends if s.get("direction") in ("server->client", "server->clients")]
+    loc = [s for s in sends if s.get("direction") == "local"]
+    zero = lambda s: 0
+    skip_player = lambda s: 1 if s.get("api") in _SIG_PLAYER_ARG_APIS else 0
+    out_sig, out_src, typed, total = {}, {}, 0, 0
+
+    def put(key, res):
+        nonlocal typed, total
+        out_sig[key], out_src[key] = res[0], res[1]
+        typed += res[2]
+        total += res[3]
+
+    obs_c = list(spy.get("observedArgTypes") or [])
+    st_c = list(item.get("inferredArgTypes") or [])
+    if cs or st_c or obs_c or int(spy.get("clientToServerCount") or 0):
+        invoke = any(s.get("api") == "InvokeServer" for s in cs) or (not cs and cls == "RemoteFunction")
+        put("c2s", _sig_direction("InvokeServer" if invoke else "FireServer", obs_c, st_c, "S", cs, zero, arities.get("C->S") or []))
+    obs_s = list(spy.get("observedListenerArgTypes") or [])
+    st_s = list(item.get("inferredListenerArgTypes") or [])
+    lis_s = [l for l in listeners if l.get("direction") == "server->client"]
+    if lis_s or sc or st_s or obs_s or int(spy.get("serverToClientCount") or 0):
+        apis = sorted({str(l.get("api", "")).split(":")[0] for l in lis_s if l.get("api")})
+        method = apis[0] if apis else ("OnClientInvoke" if any(s.get("api") == "InvokeClient" for s in sc) or cls == "RemoteFunction" else "OnClientEvent")
+        put("s2c", _sig_direction(method, obs_s, st_s, "U", sc, skip_player, arities.get("S->C") or [], max([len(l.get("params") or []) for l in lis_s] + [0])))
+    lis_l = [l for l in listeners if l.get("direction") == "local"]
+    if loc or lis_l:
+        meth = "Invoke" if any(s.get("api") == "Invoke" for s in loc) else "Fire"
+        put("local", _sig_direction(meth, [], [], "S", loc, zero, [], max([len(l.get("params") or []) for l in lis_l] + [0])))
+    return {"signature": out_sig, "signatureSources": out_src, "typedSlots": typed, "totalSlots": total}
+
 
 _DOMAIN_RULES = (
     ("Combat", ("shoot", "fire", "attack", "hit", "damage", "dmg", "weapon", "gun", "sword", "melee", "skill", "combat", "reload", "bullet", "slash", "punch", "cast", "ability", "strike", "parry", "block")),

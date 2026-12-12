@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from potassium_ref_pkg.analyzer import _enum_chain  # noqa: E402
 from potassium_ref_pkg.argtypes import (  # noqa: E402
-    make_arg_type_inferer, make_listener_usage_inferer, merge_slot_types, static_arg_types)
+    make_arg_type_inferer, make_listener_usage_inferer, merge_slot_types, static_arg_slots, static_arg_types)
 from potassium_ref_pkg.luau_parser import Parser  # noqa: E402
 from potassium_ref_pkg.resolver import Resolved  # noqa: E402
 
@@ -38,6 +38,111 @@ def handler_types(body, params="p1, p2"):
     parser.block()
     fn = min(parser.fn_param_bindings, key=lambda e: e.token.start)
     return make_listener_usage_inferer(parser)(fn)
+
+
+def slots_of(source):
+    parser = Parser(source)
+    parser.block()
+    infer = make_arg_type_inferer(parser, _NullResolver(), _enum_chain)
+    send = [c for c in parser.calls if c.data[0].kind == "member" and c.data[0].data[1] == "FireServer"][-1]
+    return static_arg_slots(send.data[1], infer)
+
+
+def forward_types(pre, body, params="p1, p2"):
+    """(types, via) of the handler declared after `pre` (helper functions)."""
+    parser = Parser(f"{pre}\nR.OnClientEvent:Connect(function({params})\n{body}\nend)")
+    parser.block()
+    fn = max(parser.fn_param_bindings, key=lambda e: e.token.start)
+    types_for = make_listener_usage_inferer(parser)
+    return types_for(fn), types_for.via(fn)
+
+
+class ListenerForwardTests(unittest.TestCase):
+    G = 'local function G(a, b) local x = a:lower() for _ in pairs(b) do end end'
+
+    def test_forward_positive_and_via(self):
+        types, via = forward_types(self.G, "G(p1, p2)")
+        self.assertEqual(types, ["string", "table"])
+        self.assertEqual(via, ["forward", "forward"])
+
+    def test_forward_position_and_own_usage_wins(self):
+        types, via = forward_types(self.G, "G(0, p1) local n = p2 + 1", "p1, p2")
+        self.assertEqual(types, ["table", "number"])
+        self.assertEqual(via, ["forward", None])
+        types, via = forward_types(self.G, "G(p1, p2) local n = p1 + 1")  # own number usage: not overridden by forward
+        self.assertEqual(types[0], "number")
+        self.assertEqual(via[0], None)
+
+    def test_forward_negatives(self):
+        self.assertEqual(forward_types(self.G, "G = nil G(p1, p2)")[0], [None, None])  # reassigned callee
+        self.assertEqual(forward_types(self.G, "p1 = 1 G(p1, p2)")[0][0], None)  # reassigned param
+        self.assertEqual(forward_types(self.G, 'if type(p1) == "table" then end G(p1, p2)')[0][0], None)  # polymorphic
+        self.assertEqual(forward_types("local function G(a) print(a) end", "G(p1)", "p1")[0], [None])  # G's param untyped
+        self.assertEqual(forward_types(self.G, "G(p1, p2) G(p2, p1)")[0], [None, None])  # contradictory forwards
+        # strictly one level: H types its param, G only forwards it, so the handler stays unknown
+        pre = "local function H(a) local x = a:lower() end\nlocal function G(a) H(a) end"
+        self.assertEqual(forward_types(pre, "G(p1)", "p1")[0], [None])
+
+    def test_forward_deterministic(self):
+        self.assertEqual(forward_types(self.G, "G(p1, p2)"), forward_types(self.G, "G(p1, p2)"))
+
+
+class WrapperPassThroughTests(unittest.TestCase):
+    def test_positive_and_via(self):
+        src = 'local function F(a)\n R:FireServer(a)\nend\nF(1)\nF(2)'
+        self.assertEqual(types_of(src), ["number"])
+        self.assertEqual(slots_of(src), {"staticArgTypes": ["number"], "staticArgVia": ["wrapper"]})
+
+    def test_direct_slots_have_no_via(self):
+        self.assertEqual(slots_of('R:FireServer(1)'), {"staticArgTypes": ["number"]})
+
+    def test_position_and_chain_of_wrappers(self):
+        src = 'local function G(x, y)\n R:FireServer(y)\nend\nlocal function F(a, b) G(a, b) end\nF(1, "s")'
+        self.assertEqual(types_of(src), ["string"])
+
+    def test_untyped_or_missing_sites_are_ignored_but_one_typed_site_required(self):
+        base = 'local function F(a)\n R:FireServer(a)\nend\n'
+        self.assertEqual(types_of(base + 'F(1) F(x) F()'), ["number"])
+        self.assertEqual(types_of(base + 'F(x) F(y)'), [None])
+        self.assertEqual(types_of(base + 'F(nil)'), [None])
+        self.assertEqual(types_of(base + 'F(1) F(nil)'), ["nil|number"])
+
+    def test_negative_conflicting_sites(self):
+        base = 'local function F(a)\n R:FireServer(a)\nend\n'
+        self.assertEqual(types_of(base + 'F(1) F("x")'), [None])
+        self.assertEqual(types_of(base + 'F(Vector3.new()) F(CFrame.new())'), [None])
+        self.assertEqual(types_of(base + 'F(Instance.new("Part")) F(Instance.new("Model"))'), ["Instance"])
+
+    def test_negative_reassigned_param_and_function(self):
+        self.assertEqual(types_of('local function F(a)\n a = "x"\n R:FireServer(a)\nend\nF(1)'), [None])
+        self.assertEqual(types_of('local function F(a)\n R:FireServer(a)\nend\nF = nil\nF(1)'), [None])
+
+    def test_negative_function_used_as_value(self):
+        base = 'local function F(a)\n R:FireServer(a)\nend\n'
+        self.assertEqual(types_of(base + 'F(1) Connect(F)'), [None])
+        self.assertEqual(types_of(base + 'F(1) t.cb = F'), [None])
+
+    def test_recursion_is_guarded(self):
+        self.assertEqual(types_of('local function F(a)\n R:FireServer(a)\n F(a)\nend\nF(1)'), ["number"])
+        self.assertEqual(types_of('local function F(a)\n R:FireServer(a)\n F(a)\nend'), [None])
+        # F and G call each other; only the external F(1) is typed, the cycle contributes nothing and cannot loop
+        src = 'local function F(a)\n R:FireServer(a)\n G(a)\nend\nlocal function G(b) F(b) end\nF(1)'
+        self.assertEqual(types_of(src), ["number"])
+        src = 'local G\nlocal function F(a)\n R:FireServer(a)\n G(a)\nend\nG = function(b) F(b) end'
+        self.assertEqual(types_of(src), [None])
+
+    def test_param_usage_fallback(self):
+        src = 'Conn:Connect(function(p)\n if p:IsA("Part") then R:FireServer(p) end\nend)'
+        self.assertEqual(slots_of(src), {"staticArgTypes": ["Instance"], "staticArgVia": ["param-usage"]})
+        self.assertEqual(types_of('Conn:Connect(function(p)\n R:FireServer(p)\nend)'), [None])
+
+    def test_method_self_and_anonymous_params_stay_unknown(self):
+        self.assertEqual(types_of('function M:send()\n R:FireServer(self)\nend'), [None])
+
+    def test_deterministic(self):
+        src = 'local function F(a, b)\n R:FireServer(a, b)\nend\nF(1, "s")\nF(2, "t")'
+        self.assertEqual(slots_of(src), slots_of(src))
+        self.assertEqual(types_of(src), ["number", "string"])
 
 
 class ListenerUsageTests(unittest.TestCase):

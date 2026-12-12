@@ -31,6 +31,7 @@ _ALL_TOOLS = [
             "properties": {
                 "query": {"type": "string", "description": "Optional remote path, name, or command substring filter."},
                 "limit": {"type": "integer", "description": "Max remotes to return (default 10).", "default": 10},
+                "untyped": {"type": "boolean", "description": "Only network remotes with unresolved argument slots (typedSlots < totalSlots), busiest first: the ones worth a live watch.", "default": False},
             },
         },
     },
@@ -311,7 +312,7 @@ _CONSOLIDATED = {
 _COMPOSITE_TOOLS = [
     {
         "name": "get_protocol",
-        "description": "Network protocol lookup. kind=remote: RemoteEvent/Function/Bindable senders, argument shapes, commands, handlers, spy samples. kind=packet: binary buffer packets (Blink/ByteNet/Zap/custom) as PacketID -> event -> direction -> field schema.",
+        "description": "Network protocol lookup. kind=remote: RemoteEvent/Function/Bindable senders, one merged per-direction `signature` (observed > static/usage > literal; `signatureSources` O/S/U/L/?), commands, handlers, spy samples; untyped=true lists only remotes with unresolved argument slots. kind=packet: binary buffer packets (Blink/ByteNet/Zap/custom) as PacketID -> event -> direction -> field schema.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -319,6 +320,7 @@ _COMPOSITE_TOOLS = [
                 "query": {"type": "string", "description": "Remote/command substring, or packet name/namespace/id.", "default": ""},
                 "direction": {"type": "string", "description": "kind=packet only: C->S, S->C, both.", "default": ""},
                 "limit": {"type": "integer", "default": 10},
+                "untyped": {"type": "boolean", "description": "kind=remote only: only remotes with typedSlots < totalSlots, busiest first.", "default": False},
             },
         },
     },
@@ -647,7 +649,7 @@ def _dispatch_tool_raw(index: GameRefIndex, name: str, args: dict) -> dict:
     if name == "get_protocol":
         if str(args.get("kind", "remote")) == "packet":
             return _dispatch_legacy(index, "get_packet_protocol", {"query": args.get("query", ""), "direction": args.get("direction", ""), "limit": args.get("limit", 30)})
-        return _dispatch_legacy(index, "get_remote_protocol", {"query": args.get("query", ""), "limit": args.get("limit", 10)})
+        return _dispatch_legacy(index, "get_remote_protocol", {"query": args.get("query", ""), "limit": args.get("limit", 10), "untyped": bool(args.get("untyped", False))})
     if name == "trace":
         mode = str(args.get("mode", "dependencies"))
         query = args.get("query", "")
@@ -681,7 +683,7 @@ def _dispatch_legacy(index: GameRefIndex, name: str, args: dict) -> dict:
     if name == "get_game_brain":
         return index.get_game_brain()
     if name == "get_remote_protocol":
-        return index.get_remote_protocol(str(args.get("query", "")), int(args.get("limit", 10)))
+        return index.get_remote_protocol(str(args.get("query", "")), int(args.get("limit", 10)), bool(args.get("untyped", False)))
     if name == "trace_dependencies":
         return index.trace_dependencies(str(args.get("query", "")), int(args.get("depth", 2)))
     if name == "get_mechanics":

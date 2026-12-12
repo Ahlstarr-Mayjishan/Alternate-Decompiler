@@ -171,7 +171,8 @@ class AnalyzerFusionTests(unittest.TestCase):
             entry = next(e for e in graph["interactionSurface"]["entrypoints"] if e["logicalPath"].endswith("Remotes/Action"))
             self.assertIn("string|nil, Vector3", entry["callExpr"])
             protocol_md = (gen / "_ref" / "PROTOCOL.md").read_text(encoding="utf-8")
-            self.assertIn("S->C observed (string, number)", protocol_md)
+            self.assertIn("S->C OnClientEvent(string, number)", protocol_md)
+            self.assertIn("src `OO`", protocol_md)
 
     def test_gen_snapshot_wins_and_bad_files_are_ignored(self):
         with tempfile.TemporaryDirectory() as tmp:

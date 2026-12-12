@@ -14,7 +14,7 @@ from .graph import _is_library_node, _subsystem_name
 from .packets import render_packets_markdown
 from .anticheat import render_anti_cheat_markdown
 from .model import dedupe_sites, fix_code_spans, source_key_fn, FORMAT, HEADER_LINES, PAGE_BYTES, VERSION, RefError, digest, json_bytes, md, normalize_logical_path, safe_name, shorten, shorten_path, utf16_len
-from .surface import render_interaction_surface_md
+from .surface import merge_remote_signature, render_interaction_surface_md
 from .ui_map import render_ui_map_markdown
 
 
@@ -45,40 +45,6 @@ MCP_VISIBLE_TOOLS = (
     "live_verify",
     "live_refresh_script",
 )
-
-
-def _format_inferred_tuple(sends):
-    """Synthesize a concise C->S inferred argument tuple signature across callsites (marking optional trailing args with `?`)."""
-    if not sends:
-        return ""
-    api = sends[0].get("api", "FireServer")
-    counts = [int(s.get("argCount") or 0) for s in sends]
-    min_c, max_c = min(counts), max(counts)
-    richest = max(sends, key=lambda s: len(s.get("argShapes") or []))
-    shapes = list(richest.get("argShapes") or [])
-    if not shapes and max_c == 0:
-        return f":{api}()"
-    labeled = []
-    for idx, sh in enumerate(shapes[:8]):
-        opt = "?" if idx >= min_c else ""
-        labeled.append(f"{_clean_inline(sh, 18)}{opt}")
-    if max_c > len(shapes):
-        labeled.append("...")
-    return f":{api}(" + ", ".join(labeled) + ")"
-
-
-def _format_listener_sig(listeners, observed):
-    """Synthesize a concise S->C listener parameter signature from static listeners or live OnClientInvoke."""
-    for li in listeners:
-        params = li.get("params")
-        api = li.get("api", "OnClientEvent").split(":")[0]
-        if params:
-            ps = ", ".join(_clean_inline(p, 16) for p in params[:6])
-            return f".{api}({ps})"
-    for ob in observed or []:
-        if "OnClientInvoke" in str(ob.get("api", "")):
-            return f".OnClientInvoke -> {shorten_path(str(ob.get('caller') or 'live'), 36)}"
-    return ""
 
 
 def _label_with_collision_hint(logical_path, readable_file, limit=64):
@@ -328,25 +294,13 @@ def render(directory, export, graph, hashes):
     )
     proto_preview = []
     for pitem in graph["protocol"][:25]:
-        cs_sends = [s for s in pitem["sends"] if s.get("direction") == "client->server"]
-        sc_sends = [s for s in pitem["sends"] if s.get("direction") in {"server->client", "server->all-clients"}]
-        cs_sig = _format_inferred_tuple(cs_sends)
-        sc_send_sig = _format_inferred_tuple(sc_sends)
-        sc_sig = _format_listener_sig(pitem["listeners"], pitem.get("observedSamples"))
+        msig = merge_remote_signature(pitem)
         dir_bits = []
-        if cs_sig:
-            dir_bits.append(f"`C->S {md(cs_sig)}`")
-        if sc_send_sig:
-            dir_bits.append(f"`S->C {md(sc_send_sig)}`")
-        if sc_sig:
-            dir_bits.append(f"`S->C {md(sc_sig)}`")
-        sc_obs_types = (pitem.get("liveSpy") or {}).get("observedListenerArgTypes") or []
-        if sc_obs_types:
-            dir_bits.append(f"`S->C observed ({md(', '.join(_clean_inline(t, 32) for t in sc_obs_types[:6]))})`")
-        else:
-            sc_inf_types = pitem.get("inferredListenerArgTypes") or []
-            if any(sc_inf_types):
-                dir_bits.append(f"`S->C inferred ({md(', '.join(_clean_inline(t or '?', 32) for t in sc_inf_types[:6]))})`")
+        for key, label in (("c2s", "C->S"), ("s2c", "S->C"), ("local", "local")):
+            if key in msig["signature"]:
+                dir_bits.append(f"`{label} {md(msig['signature'][key])}` src `{msig['signatureSources'][key]}`")
+        if msig["totalSlots"]:
+            dir_bits.append(f"typed {msig['typedSlots']}/{msig['totalSlots']}")
         dir_note = " · " + " · ".join(dir_bits) if dir_bits else ""
         cmd_note = ""
         if pitem["commands"]:
@@ -356,14 +310,8 @@ def render(directory, export, graph, hashes):
         spy_note = ""
         lspy = pitem.get("liveSpy")
         if lspy and lspy.get("count"):
-            t_str = ", ".join(lspy.get("observedArgTypes") or [])
             s_str = _clean_inline(lspy.get("sampleArgs") or "", 48)
-            parts = []
-            if t_str:
-                parts.append(f"({md(t_str)})")
-            if s_str:
-                parts.append(md(s_str))
-            detail = ": " + " | ".join(parts) if parts else ""
+            detail = ": " + md(s_str) if s_str else ""
             spy_note = f" `[LIVE-VERIFIED x{lspy['count']}{detail}]`"
         proto_preview.append(
             f"- **{md(shorten_path(pitem['logicalPath'], 85))}** ({md(pitem['className'])}, "

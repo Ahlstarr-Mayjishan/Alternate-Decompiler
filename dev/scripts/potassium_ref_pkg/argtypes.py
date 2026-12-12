@@ -4,9 +4,16 @@ Provenance of every type produced here is `inferred-static`; it never overrides 
 Decompiled code names locals u1/p6/v12, so types come only from data flow: literals, constructors, well-known
 API return types, and single-assignment locals (`Binding.mutated` is False and `Binding.value` is set).
 Unknown stays unknown (None). No whole-file rescans: each argument expression is walked once, memoised per script.
+
+One-level wrapper pass-through: an argument that is parameter k of a never-reassigned `local function F` is typed from the
+union of argument k at F's direct call sites in the same script (`WRAPPER_VIA`). Only used when every reference to F is a
+direct call (so no call site can be hidden behind a callback use), sites with an untyped/missing argument contribute
+nothing, at least one non-nil site must be typed, and differing base kinds (e.g. number vs string) leave the slot unknown.
 """
 
 PROVENANCE = "inferred-static"
+WRAPPER_VIA = "wrapper"
+PARAM_USAGE_VIA = "param-usage"
 
 _MAX_DEPTH = 8
 
@@ -89,6 +96,24 @@ def _arith_type(op, lt, rt):
     return None
 
 
+def _union_site_types(types):
+    """Union of per-call-site types of one wrapper parameter, or None when kinds conflict / nothing non-nil is known."""
+    parts = set()
+    for t in types:
+        parts.update(t.split("|"))
+    nilable = "nil" in parts
+    parts.discard("nil")
+    if not parts:
+        return None
+    bases = {p.split(":", 1)[0] for p in parts}
+    if len(bases) != 1:
+        return None
+    if len(parts) > 1:  # same base kind, different class refinements (only Instance:X can differ)
+        parts = set(bases)
+    out = sorted(parts | ({"nil"} if nilable else set()))
+    return "|".join(out)
+
+
 def _nilable(t):
     """Sorted union with nil, e.g. 'Instance:Model|nil' (same form as tonumber's 'nil|number')."""
     return "|".join(sorted({t, "nil"}))
@@ -109,19 +134,80 @@ def make_arg_type_inferer(parser, resolver, enum_chain):
     global_writes = getattr(parser, "global_writes", set())
     memo = {}
     visiting = set()
+    acc = [0]  # bitmask of interprocedural rules the running computation used: 1 wrapper, 2 param-usage
+    via_keys = {}
+    pmemo = {}
+    state = {}
 
     def infer(expr, depth=0):
         key = id(expr)
         if key in memo:
+            acc[0] |= via_keys.get(key, 0)
             return memo[key]
         if depth > _MAX_DEPTH or key in visiting:
             return None
         visiting.add(key)
+        outer = acc[0]
+        acc[0] = 0
         try:
             out = _infer(expr, depth)
         finally:
             visiting.discard(key)
+        if acc[0] and out is not None:
+            via_keys[key] = acc[0]
+        acc[0] |= outer
         memo[key] = out
+        return out
+
+    def _call_sites():
+        """Pre-indexed (once) direct call sites of never-reassigned local functions: id(fn expr) -> [args lists]."""
+        if "sites" in state:
+            return state["sites"]
+        state["sites"] = {}  # sentinel before building
+        owner = {id(b): (b, fn) for b, fn in getattr(parser, "local_fn_bindings", ()) if not b.mutated}
+        sites = {}
+        for call in parser.calls:
+            callee, args, method = call.data
+            if method or callee.kind != "binding":
+                continue
+            hit = owner.get(id(callee.data))
+            if hit is not None:
+                sites.setdefault(id(callee.data), []).append(args)
+        # every reference must be a direct call, otherwise the function can also run through an unseen callback
+        state["sites"] = {id(owner[k][1]): v for k, v in sites.items() if owner[k][0].read_count == len(v)}
+        return state["sites"]
+
+    def _wrapper_param(b):
+        if b.name == "self" or b.owner_fn is None or b.param_index < 0:
+            return None
+        key = id(b)
+        if key in pmemo:
+            acc[0] |= pmemo[key][1] if pmemo[key][0] is not None else 0
+            return pmemo[key][0]
+        pmemo[key] = (None, 0)  # sentinel: recursion through the same parameter contributes nothing
+        sites = _call_sites().get(id(b.owner_fn))
+        out = None
+        mask = 1
+        outer = acc[0]
+        if sites:
+            seen = []
+            for args in sites:
+                if b.param_index < len(args):
+                    t = infer.top(args[b.param_index])
+                    if t is not None:
+                        seen.append(t)
+            if seen:
+                out = _union_site_types(seen)
+        if out is None:
+            # The parameter's own body usage (same rules as S->C listeners): `function(p) ... p:IsA(..) ... R:FireServer(p)`.
+            if "usage" not in state:
+                state["usage"] = make_listener_usage_inferer(parser)
+            fn_types = state["usage"](b.owner_fn)
+            if b.param_index < len(fn_types):
+                out = fn_types[b.param_index]
+                mask = 2
+        pmemo[key] = (out, mask)
+        acc[0] = outer | (mask if out is not None else 0)
         return out
 
     def _infer(expr, depth):
@@ -141,8 +227,10 @@ def make_arg_type_inferer(parser, resolver, enum_chain):
             return "function"
         if kind == "binding":
             b = expr.data
-            if b.mutated or b.value is None:
+            if b.mutated:
                 return None
+            if b.value is None:
+                return _wrapper_param(b) if b.param_index >= 0 else None
             return infer(b.value, depth + 1)
         if kind == "global":
             name = expr.data
@@ -342,7 +430,9 @@ def make_arg_type_inferer(parser, resolver, enum_chain):
 
     def infer_top(expr):
         """Type for one argument slot; falls back to the resolver (already used by argShapes) for tree nodes/constants."""
+        acc[0] = 0
         t = infer(expr)
+        infer.last_via = acc[0] if t is not None else 0
         if t is not None:
             return t
         if expr.kind in {"member", "call", "binding"}:
@@ -365,12 +455,26 @@ def make_arg_type_inferer(parser, resolver, enum_chain):
         return None
 
     infer.top = infer_top
+    infer.last_via = 0
     return infer
 
 
 def static_arg_types(args, infer):
     """Per-slot inferred types for the first 8 arguments (None = unknown)."""
     return [infer.top(a) for a in args[:8]]
+
+
+def static_arg_slots(args, infer):
+    """`{"staticArgTypes": [...]}` plus `"staticArgVia": [None|"wrapper", ...]` only when some slot used the wrapper rule."""
+    types, via = [], []
+    for a in args[:8]:
+        types.append(infer.top(a))
+        m = infer.last_via
+        via.append(None if not m else PARAM_USAGE_VIA if m & 2 else WRAPPER_VIA)
+    out = {"staticArgTypes": types}
+    if any(via):
+        out["staticArgVia"] = via
+    return out
 
 
 def merge_slot_types(per_site_types, arity_cap=8):
@@ -388,6 +492,7 @@ def merge_slot_types(per_site_types, arity_cap=8):
 
 # --- S->C listener parameter types from handler-body usage (provenance `inferred-usage`) -------------------------
 USAGE_PROVENANCE = "inferred-usage"
+FORWARD_VIA = "forward"
 
 _INSTANCE_ONLY_METHODS = {
     "IsA", "FindFirstChild", "WaitForChild", "FindFirstChildOfClass", "FindFirstChildWhichIsA", "FindFirstAncestor",
@@ -400,6 +505,7 @@ _STRING_ONLY_METHODS = {"sub", "lower", "upper", "split", "match", "format", "gm
 _NUMBER_STRICT_OPS = {"+", "-", "%", "^"}  # `*` and `/` are excluded: Vector3 * 2 is common
 _NUMBER_CMP_OPS = {"<", ">", "<=", ">="}
 _ITER_GLOBALS = {"pairs", "ipairs", "next"}
+_POLY_GLOBALS = {"type", "typeof", "tonumber", "tostring"}
 
 
 def _is_num_literal(expr):
@@ -426,6 +532,9 @@ def make_listener_usage_inferer(parser):
         strong = {k: set() for k in targets}
         weak = {k: set() for k in targets}
         names = {k: set() for k in targets}
+        poly = set()  # parameters inspected with type()/typeof()/tonumber()/tostring(): several shapes, never forward-typed
+        fwd = {}  # id(param) -> [(callee fn expr, arg position)] for `G(p)` with G a same-script never-reassigned local fn
+        local_fns = {id(b): fn for b, fn in getattr(parser, "local_fn_bindings", ()) if not b.mutated}
 
         def tgt(expr):
             if expr.kind == "binding" and id(expr.data) in targets:
@@ -435,6 +544,11 @@ def make_listener_usage_inferer(parser):
         skip_members = set()
         for call in parser.calls:
             callee, args, method = call.data
+            if callee.kind == "binding" and not method and id(callee.data) in local_fns:
+                for pos, a in enumerate(args):
+                    k = tgt(a)
+                    if k is not None:
+                        fwd.setdefault(k, []).append((local_fns[id(callee.data)], pos))
             if callee.kind == "member":
                 owner, name = callee.data
                 if method:
@@ -455,6 +569,10 @@ def make_listener_usage_inferer(parser):
                         k = tgt(args[0])
                         if k is not None:
                             strong[k].add("string" if owner.data == "string" else "table")
+            elif callee.kind == "global" and callee.data in _POLY_GLOBALS and args:
+                k = tgt(args[0])
+                if k is not None:
+                    poly.add(k)
             elif callee.kind == "global" and callee.data in _ITER_GLOBALS and callee.data not in global_writes and args:
                 k = tgt(args[0])
                 if k is not None:
@@ -492,18 +610,42 @@ def make_listener_usage_inferer(parser):
                     strong[k].add("string")
                 elif other.kind == "literal" and other.data in {"true", "false"}:
                     strong[k].add("boolean")
-        out = {}
-        for k, b in targets.items():
-            if b.mutated:
-                continue
-            votes = set(strong[k])
+        def decide(k, extra_strong=(), extra_weak=()):
+            votes = set(strong[k]) | set(extra_strong)
             if "Z" in names[k] and ("Magnitude" in names[k] or "Unit" in names[k]):
                 votes.add("Vector3")
             if not votes:
-                votes = weak[k]
-            if len(votes) == 1:
-                out[k] = next(iter(votes))
+                votes = set(weak[k]) | set(extra_weak)
+            return next(iter(votes)) if len(votes) == 1 else None
+
+        base, base_strong = {}, set()
+        for k, b in targets.items():
+            if b.mutated:
+                continue
+            t = decide(k)
+            if t is not None:
+                base[k] = t
+                if strong[k] or ("Z" in names[k] and ("Magnitude" in names[k] or "Unit" in names[k])):
+                    base_strong.add(k)
+        out = dict(base)
+        via = set()
+        # One level deep: a parameter forwarded as argument k of a local function G also gets G's own parameter-k usage.
+        for k, sites in fwd.items():
+            if k in base or k in poly or targets[k].mutated:
+                continue  # own usage already decided (or the parameter is reassigned)
+            f_strong, f_weak = set(), set()
+            for fn, pos in sites:
+                pbs = param_bindings.get(fn) or []
+                if pos < len(pbs) and id(pbs[pos]) in base and pbs[pos].name != "self":
+                    (f_strong if id(pbs[pos]) in base_strong else f_weak).add(base[id(pbs[pos])])
+            if not f_strong and not f_weak:
+                continue
+            t = decide(k, f_strong, f_weak)
+            if t is not None:
+                out[k] = t
+                via.add(k)
         state["types"] = out
+        state["via"] = via
 
     def types_for(fn_expr):
         if "types" not in state:
@@ -513,4 +655,10 @@ def make_listener_usage_inferer(parser):
             return []
         return [state["types"].get(id(b)) for b in pbs[:8]]
 
+    def via_for(fn_expr):
+        types_for(fn_expr)
+        pbs = param_bindings.get(fn_expr) or []
+        return [FORWARD_VIA if id(b) in state["via"] else None for b in pbs[:8]]
+
+    types_for.via = via_for
     return types_for

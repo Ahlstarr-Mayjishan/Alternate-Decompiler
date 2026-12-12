@@ -1373,8 +1373,9 @@ return {}
         self.assertIn("Purchase", ut_md)
         # P0 #4: C->S inferred tuple, S->C params, asset URL filtered from commands
         proto_md = (ref_dir / "PROTOCOL.md").read_text(encoding="utf-8")
-        self.assertIn("C->S :FireServer(", proto_md)
-        self.assertIn("S->C .OnClientEvent(duration, stationPos)", proto_md)
+        self.assertIn("C->S FireServer(", proto_md)
+        self.assertIn("S->C OnClientEvent(", proto_md)
+        self.assertIn("function(duration, stationPos)", (ref_dir / "protocol/list.md").read_text(encoding="utf-8"))
         self.assertNotIn("rbxassetid://123456789", proto_md)
         # P1 #5: Roblox Core PlayerModule collapsed out of gameplay classes
         cls_md = (ref_dir / "CLASSES.md").read_text(encoding="utf-8")
@@ -1538,9 +1539,9 @@ return {}
         self.assertEqual(rb["network"]["percent"], 100.0)
         proto_md = (self.fixture.root / "_ref/PROTOCOL.md").read_text(encoding="utf-8")
         self.assertIn("ItemPackageEvent", proto_md)
-        self.assertIn("C->S :InvokeServer(", proto_md)
-        self.assertIn("S->C :FireClient(", proto_md)
-        self.assertIn("S->C .OnClientEvent(slot, owner)", proto_md)
+        self.assertIn("C->S InvokeServer(", proto_md)
+        self.assertIn("S->C OnClientEvent(", proto_md)
+        self.assertIn("function(slot, owner)", (self.fixture.root / "_ref/protocol/list.md").read_text(encoding="utf-8"))
         self.assertIn("Equip", proto_md)
 
     def test_wave12_knit_rpc_oop_wrapper_and_family6_arch_detector(self):
@@ -2929,6 +2930,100 @@ def benchmark(directory, count):
             "deterministic": True, "originalFilesUnchanged": True, "stats": report["stats"]}
 
 
+class RemoteSignatureTests(unittest.TestCase):
+    """Merged per-remote signature: precedence, optional slots, unknowns, determinism, untyped filter, helper parity."""
+
+    @staticmethod
+    def _mods():
+        if str(ROOT / "scripts") not in sys.path:
+            sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_pkg import surface
+        from potassium_ref_query_pkg import index as index_mod
+        return surface, index_mod
+
+    @staticmethod
+    def _send(api, shapes, count=None, direction="client->server", static=None):
+        s = {"api": api, "direction": direction, "argCount": len(shapes) if count is None else count, "argShapes": shapes, "script": "n1", "line": 1}
+        if static is not None:
+            s["staticArgTypes"] = static
+        return s
+
+    def _item(self, **kw):
+        base = {"id": "r1", "logicalPath": "RS/Equip", "className": "RemoteEvent", "sends": [], "listeners": []}
+        base.update(kw)
+        return base
+
+    def test_precedence_observed_static_literal_and_unknown(self):
+        surface, index_mod = self._mods()
+        item = self._item(
+            sends=[self._send("FireServer", ["u1", "true", "p2", "\"x\""])],
+            inferredArgTypes=["Instance|nil", "string", None, None],
+            liveSpy={"count": 3, "observedArgTypes": ["Vector3"], "clientToServerCount": 3},
+        )
+        for mod in (surface, index_mod):
+            m = mod.merge_remote_signature(item)
+            self.assertEqual(m["signature"]["c2s"], "FireServer(Vector3, string, ?, string)")
+            self.assertEqual(m["signatureSources"]["c2s"], "OS?L")
+            self.assertEqual((m["typedSlots"], m["totalSlots"]), (3, 4))
+            self.assertNotIn("s2c", m["signature"])
+
+    def test_optional_slots_and_listener_direction(self):
+        surface, index_mod = self._mods()
+        item = self._item(
+            className="RemoteFunction",
+            sends=[self._send("InvokeServer", ["1", "\"a\"", "true"]), self._send("InvokeServer", ["2"])],
+            listeners=[{"api": "OnClientInvoke", "direction": "server->client", "params": ["a", "b"], "script": "n2", "line": 3}],
+            inferredListenerArgTypes=["Instance"],
+        )
+        m = surface.merge_remote_signature(item)
+        self.assertEqual(m["signature"]["c2s"], "InvokeServer(number, string?, boolean?)")
+        self.assertEqual(m["signature"]["s2c"], "OnClientInvoke(Instance, ?)")
+        self.assertEqual(m["signatureSources"], {"c2s": "LLL", "s2c": "U?"})
+        self.assertEqual((m["typedSlots"], m["totalSlots"]), (4, 5))
+        self.assertEqual(m, index_mod.merge_remote_signature(item))
+
+    def test_no_sites_omits_direction_and_zero_args_is_typed(self):
+        surface, _ = self._mods()
+        m = surface.merge_remote_signature(self._item(sends=[self._send("FireServer", [])]))
+        self.assertEqual(m["signature"], {"c2s": "FireServer()"})
+        self.assertEqual((m["typedSlots"], m["totalSlots"]), (0, 0))
+        self.assertEqual(surface.merge_remote_signature(self._item())["signature"], {})
+
+    def test_deterministic_and_helper_parity(self):
+        import inspect
+        surface, index_mod = self._mods()
+        item = self._item(
+            sends=[self._send("FireServer", ["p1", "nil"]), self._send("FireClient", ["plr", "5"], direction="server->client")],
+            listeners=[{"api": "OnClientEvent:Connect", "direction": "server->client", "params": ["x"], "script": "n2", "line": 3}],
+        )
+        first = json.dumps(surface.merge_remote_signature(item), sort_keys=True)
+        self.assertEqual(first, json.dumps(surface.merge_remote_signature(json.loads(json.dumps(item))), sort_keys=True))
+        self.assertEqual(first, json.dumps(index_mod.merge_remote_signature(item), sort_keys=True))
+        for name in ("merge_remote_signature", "_sig_direction", "_sig_union", "_sig_known", "_sig_literal_type"):
+            self.assertEqual(inspect.getsource(getattr(surface, name)), inspect.getsource(getattr(index_mod, name)), name)
+        self.assertEqual(surface._SIG_NUM.pattern, index_mod._SIG_NUM.pattern)
+        # FireClient's leading player argument is not a payload slot.
+        self.assertEqual(surface.merge_remote_signature(item)["signature"]["s2c"], "OnClientEvent(number)")
+
+    def test_untyped_filter_orders_by_traffic_and_skips_bindables(self):
+        _, index_mod = self._mods()
+        quiet = self._item(id="a", logicalPath="RS/Quiet", sends=[self._send("FireServer", ["p1"])])
+        busy = self._item(id="b", logicalPath="RS/Busy", sends=[self._send("FireServer", ["p1"])], liveSpy={"count": 50, "clientToServerCount": 50})
+        typed = self._item(id="c", logicalPath="RS/Typed", sends=[self._send("FireServer", ["true"])])
+        bind = self._item(id="d", logicalPath="RS/Bind", className="BindableEvent", sends=[self._send("Fire", ["p1"], direction="local")])
+        out = index_mod.GameRefIndex._untyped_protocol("", [quiet, typed, bind, busy], 10)
+        self.assertEqual([r["logicalPath"] for r in out["remotes"]], ["RS/Busy", "RS/Quiet"])
+        self.assertEqual(out["untypedTotal"], 2)
+        self.assertTrue(all(r["typedSlots"] < r["totalSlots"] for r in out["remotes"]))
+        self.assertEqual(index_mod.GameRefIndex._untyped_protocol("", [quiet, busy], 1)["count"], 1)
+
+    def test_schema_exposes_untyped_and_visible_tools_unchanged(self):
+        self._mods()
+        from potassium_ref_query_pkg import mcp as mcp_mod
+        tool = next(t for t in mcp_mod.MCP_TOOLS if t["name"] == "get_protocol")
+        self.assertEqual(tool["inputSchema"]["properties"]["untyped"]["type"], "boolean")
+
+
 class RenderFixTests(unittest.TestCase):
     def setUp(self):
         if str(ROOT / "scripts") not in sys.path:
@@ -3081,7 +3176,7 @@ def main():
     args = parser.parse_args()
     QA = args.report.parent.resolve()
     QA.mkdir(parents=True, exist_ok=True)
-    suite = unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(ReferenceTests), unittest.defaultTestLoader.loadTestsFromTestCase(RenderFixTests)])
+    suite = unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(ReferenceTests), unittest.defaultTestLoader.loadTestsFromTestCase(RenderFixTests), unittest.defaultTestLoader.loadTestsFromTestCase(RemoteSignatureTests)])
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     report = {"toolSha256": hashlib.sha256((ROOT / "scripts/potassium_ref.py").read_bytes()).hexdigest(),
               "pythonVersion": sys.version.split()[0], "testsRun": result.testsRun, "failures": len(result.failures), "errors": len(result.errors), "success": result.wasSuccessful()}

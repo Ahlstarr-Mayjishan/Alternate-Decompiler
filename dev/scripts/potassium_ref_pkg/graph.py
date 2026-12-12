@@ -7,7 +7,8 @@ import re
 from .analyzer import _clean_inline, build_shared_global_map, _extract_module_dispatcher_behaviors, _extract_module_proxy_behaviors, _extract_module_static_exports, analyze_script
 from .packets import extract_packets
 from .anticheat import build_anti_cheat_map
-from .argtypes import PROVENANCE as ARG_TYPE_PROVENANCE, USAGE_PROVENANCE, merge_slot_types
+from .argtypes import (PROVENANCE as ARG_TYPE_PROVENANCE, USAGE_PROVENANCE, FORWARD_VIA, WRAPPER_VIA, PARAM_USAGE_VIA,
+                       merge_slot_types)
 from .arch_detect import build_unique_remote_name_map, detect_network_architecture, extract_module_oop_remote_wrappers, extract_service_rpc_map
 from .data_schemas import build_data_schemas
 from .model import FORMAT, HEADER_LINES, REMOTES, SCRIPTS, VERSION, RefError, is_roblox_core_segments, no_links, normalize_player_segments, read_bytes, read_json, regular
@@ -729,10 +730,12 @@ def build_graph(export, watch, previous, spy_events=None):
             commands = sorted({ev["command"] for ev in pevs if ev.get("command")})
             sends = [{"script": ev["script"], "line": ev["line"], "api": ev["api"], "direction": ev["direction"],
                       "argCount": ev.get("argCount", 0), "argShapes": ev.get("argShapes", []), "command": ev.get("command"),
-                      "staticArgTypes": ev.get("staticArgTypes", [])}
+                      "staticArgTypes": ev.get("staticArgTypes", []),
+                      **({"staticArgVia": ev["staticArgVia"]} if ev.get("staticArgVia") else {})}
                      for ev in pevs if ev["mode"] == "send"]
             listeners = [{"script": ev["script"], "line": ev["line"], "api": ev["api"], "direction": ev["direction"],
-                          "params": ev.get("params"), "paramTypes": ev.get("paramTypes") or []}
+                          "params": ev.get("params"), "paramTypes": ev.get("paramTypes") or [],
+                          **({"paramTypeVia": ev["paramTypeVia"]} if ev.get("paramTypeVia") else {})}
                          for ev in pevs if ev["mode"] in {"listen", "handler"}]
             entry_proto = {"id": ident, "logicalPath": node.logical, "className": node.cls,
                            "server": server, "commands": commands, "sends": sends, "listeners": listeners}
@@ -745,6 +748,21 @@ def build_graph(export, watch, previous, spy_events=None):
                     # Provenance: static data flow only; observed liveSpy types are kept separately and win in rendering.
                     entry_proto["inferredArgTypes"] = merged
                     entry_proto["argTypeProvenance"] = ARG_TYPE_PROVENANCE
+                    # Per-slot source: "inferred-static:wrapper" only when no send site typed the slot directly.
+                    cs_sites = [s for s in sends if s["direction"] == "client->server" and s.get("staticArgTypes")]
+                    slot_src = []
+                    for pos, t in enumerate(merged):
+                        direct, vias = False, set()
+                        for s in cs_sites:
+                            if pos < len(s["staticArgTypes"]) and s["staticArgTypes"][pos]:
+                                if pos < len(s.get("staticArgVia") or []) and s["staticArgVia"][pos]:
+                                    vias.add(s["staticArgVia"][pos])
+                                else:
+                                    direct = True
+                        slot_src.append(None if not t else ARG_TYPE_PROVENANCE if direct or not vias
+                                        else f"{ARG_TYPE_PROVENANCE}:{sorted(vias)[0]}")
+                    if any(x and ":" in x for x in slot_src):
+                        entry_proto["argTypeSources"] = slot_src
             sc_static = [l["paramTypes"] for l in listeners
                          if l["direction"] == "server->client" and l["paramTypes"]]
             if sc_static:
@@ -753,6 +771,20 @@ def build_graph(export, watch, previous, spy_events=None):
                     # Usage-derived (handler body); observed liveSpy.observedListenerArgTypes still wins per slot.
                     entry_proto["inferredListenerArgTypes"] = merged_sc
                     entry_proto["listenerArgTypeProvenance"] = USAGE_PROVENANCE
+                    sc_ls = [l for l in listeners if l["direction"] == "server->client" and l["paramTypes"]]
+                    slot_src = []
+                    for pos, t in enumerate(merged_sc):
+                        direct = fwd = False
+                        for l in sc_ls:
+                            if pos < len(l["paramTypes"]) and l["paramTypes"][pos]:
+                                if pos < len(l.get("paramTypeVia") or []) and l["paramTypeVia"][pos]:
+                                    fwd = True
+                                else:
+                                    direct = True
+                        slot_src.append(None if not t else USAGE_PROVENANCE if direct or not fwd
+                                        else f"{USAGE_PROVENANCE}:{FORWARD_VIA}")
+                    if any(x and ":" in x for x in slot_src):
+                        entry_proto["listenerArgTypeSources"] = slot_src
             if obs:
                 entry_proto["observedSamples"] = obs
                 cs_obs = [o for o in obs if o.get("direction") == "client->server"]
@@ -789,7 +821,7 @@ def build_graph(export, watch, previous, spy_events=None):
                                      "serverToClientCount": sc_shape["count"] if sc_shape else 0,
                                      "arities": {k: v["arities"] for k, v in sorted(shape.items())}}
             protocol.append(entry_proto)
-    c2s_slots = c2s_known = c2s_observed = c2s_static = 0
+    c2s_slots = c2s_known = c2s_observed = c2s_static = c2s_wrapper = c2s_pusage = 0
     for p_entry in protocol:
         cs_arity = [min(8, int(s.get("argCount") or 0)) for s in p_entry["sends"] if s.get("direction") == "client->server"]
         if not cs_arity or not max(cs_arity):
@@ -804,8 +836,14 @@ def build_graph(export, watch, previous, spy_events=None):
             elif pos < len(inf_types) and inf_types[pos]:
                 c2s_static += 1
                 c2s_known += 1
-    c_to_s_arg_types = {"slots": c2s_slots, "known": c2s_known, "observed": c2s_observed, "inferredStatic": c2s_static}
-    s2c_slots = s2c_known = s2c_observed = s2c_usage = 0
+                srcs = p_entry.get("argTypeSources") or []
+                if pos < len(srcs) and srcs[pos] and srcs[pos].endswith(":" + WRAPPER_VIA):
+                    c2s_wrapper += 1
+                elif pos < len(srcs) and srcs[pos] and srcs[pos].endswith(":" + PARAM_USAGE_VIA):
+                    c2s_pusage += 1
+    c_to_s_arg_types = {"slots": c2s_slots, "known": c2s_known, "observed": c2s_observed, "inferredStatic": c2s_static, "inferredStaticWrapper": c2s_wrapper,
+                       "inferredStaticParamUsage": c2s_pusage}
+    s2c_slots = s2c_known = s2c_observed = s2c_usage = s2c_fwd = 0
     for p_entry in protocol:
         sc_arity = [len([n for n in (l.get("params") or []) if n != "..."][:8])
                     for l in p_entry["listeners"] if l.get("direction") == "server->client"]
@@ -821,7 +859,10 @@ def build_graph(export, watch, previous, spy_events=None):
             elif pos < len(inf_types) and inf_types[pos]:
                 s2c_usage += 1
                 s2c_known += 1
-    s_to_c_arg_types = {"slots": s2c_slots, "known": s2c_known, "observed": s2c_observed, "inferredUsage": s2c_usage}
+                srcs = p_entry.get("listenerArgTypeSources") or []
+                if pos < len(srcs) and srcs[pos] and srcs[pos].endswith(":" + FORWARD_VIA):
+                    s2c_fwd += 1
+    s_to_c_arg_types = {"slots": s2c_slots, "known": s2c_known, "observed": s2c_observed, "inferredUsage": s2c_usage, "inferredUsageForward": s2c_fwd}
     protocol.sort(key=lambda p: (-(len(p["sends"]) + len(p["listeners"]) + len(p.get("observedSamples", []))), p["logicalPath"], p["id"]))
 
     # Synthesize deduplicated per-script execution flows (Triggers/Inputs/Loops -> Remotes & Cross-Module Calls)
