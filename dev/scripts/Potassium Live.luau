@@ -129,6 +129,9 @@ writefile(
 )
 writefile(root .. "/manifest.partial.jsonl", "")
 writefile(root .. "/remotes.partial.jsonl", "")
+if not try(isfile, root .. "/evidence.partial.jsonl") then
+	pcall(writefile, root .. "/evidence.partial.jsonl", "")
+end
 -- Place-change pointer: the receiver reads <BaseRoot>/follow.json (the folder it was started on) and watches `root`.
 -- Root == BaseRoot points to itself so returning to the original place switches the receiver back.
 do
@@ -824,8 +827,150 @@ local function sampleOf(packed)
 	return out
 end
 
+-- Persisted live evidence: per remote and direction, TYPES ONLY (never values), appended to <root>/evidence.partial.jsonl.
+-- The receiver compacts it into stage/live-evidence.json and the analyzer fuses it into the next generation's protocol.
+local EVIDENCE = {
+	file = root .. "/evidence.partial.jsonl",
+	capBytes = 2 * 1024 * 1024,
+	bytes = 0,
+	maxSlots = 12,
+	maxTagsPerSlot = 6,
+}
+if try(isfile, EVIDENCE.file) and type(readfile) == "function" then
+	EVIDENCE.bytes = #(try(readfile, EVIDENCE.file) or "")
+end
+
+function EVIDENCE.typeTag(value)
+	local t = typeof(value)
+	if t == "Instance" then
+		local class = try(function()
+			return value.ClassName
+		end)
+		return "Instance:" .. string.gsub(safeJsonString(class or "Instance", 40), "[^%w_]", "_")
+	end
+	return (string.gsub(safeJsonString(t, 40), "[^%w_]", "_"))
+end
+
+function EVIDENCE.new()
+	return { count = 0, arities = {}, slots = {} }
+end
+
+function EVIDENCE.note(ev, packed)
+	ev.count += 1
+	if #ev.arities < 8 and not table.find(ev.arities, packed.n) then
+		table.insert(ev.arities, packed.n)
+	end
+	for i = 1, math.min(packed.n, EVIDENCE.maxSlots) do
+		local slot = ev.slots[i]
+		if not slot then
+			slot = { tags = {}, n = 0 }
+			ev.slots[i] = slot
+		end
+		local tag = EVIDENCE.typeTag(packed[i])
+		if not slot.tags[tag] then
+			if slot.n < EVIDENCE.maxTagsPerSlot then
+				slot.tags[tag] = true
+				slot.n += 1
+			elseif not slot.tags["other"] then
+				slot.tags["other"] = true
+			end
+		end
+	end
+end
+
+function EVIDENCE.types(ev)
+	local out = {}
+	local top = 0
+	for i in pairs(ev.slots) do
+		top = math.max(top, i)
+	end
+	for i = 1, top do
+		local names = {}
+		local slot = ev.slots[i]
+		if slot then
+			for tag in pairs(slot.tags) do
+				table.insert(names, tag)
+			end
+		end
+		table.sort(names)
+		out[i] = #names > 0 and table.concat(names, "|") or "nil"
+	end
+	return out
+end
+
+function EVIDENCE.line(path, className, direction, ev)
+	local arities = table.clone(ev.arities)
+	table.sort(arities)
+	return HttpService:JSONEncode({
+		kind = "argShape",
+		path = maskText(safeJsonString(path, 400)),
+		className = className,
+		direction = direction,
+		count = ev.count,
+		arities = arities,
+		types = EVIDENCE.types(ev),
+		session = session,
+	})
+end
+
+-- Appends as many whole lines as fit under the cap; returns how many were written.
+function EVIDENCE.append(lines)
+	local fit, size = {}, 0
+	for _, line in ipairs(lines) do
+		if EVIDENCE.bytes + size + #line + 1 > EVIDENCE.capBytes then
+			break
+		end
+		table.insert(fit, line)
+		size += #line + 1
+	end
+	if #fit == 0 then
+		return 0
+	end
+	local text = table.concat(fit, "\n") .. "\n"
+	local ok = false
+	if type(appendfile) == "function" then
+		ok = pcall(appendfile, EVIDENCE.file, text)
+	elseif type(readfile) == "function" then
+		local readOk, current = pcall(readfile, EVIDENCE.file)
+		if not readOk or type(current) ~= "string" then
+			current = ""
+		end
+		if #current + #text <= EVIDENCE.capBytes then
+			ok = pcall(writefile, EVIDENCE.file, current .. text)
+		end
+	end
+	if not ok then
+		return 0
+	end
+	EVIDENCE.bytes += #text
+	return #fit
+end
+
+-- records: watch records whose `ev` (S->C) and `outgoing.ev` (C->S) hold the observations.
+function EVIDENCE.flush(records)
+	local lines = {}
+	for _, record in ipairs(records) do
+		local class = record.className
+		if record.path and (class == "RemoteEvent" or class == "UnreliableRemoteEvent") then
+			if record.ev and record.ev.count > 0 then
+				pcall(function()
+					table.insert(lines, EVIDENCE.line(record.path, class, "S->C", record.ev))
+				end)
+			end
+			if record.outgoing and record.outgoing.ev.count > 0 then
+				pcall(function()
+					table.insert(lines, EVIDENCE.line(record.path, class, "C->S", record.outgoing.ev))
+				end)
+			end
+		end
+	end
+	local ok, written = pcall(EVIDENCE.append, lines)
+	return ok and written or 0
+end
+
 local function recordCall(record, packed)
 	record.count += 1
+	pcall(EVIDENCE.note, record.ev, packed)
 	if record.count == 1 then
 		record.shape = shapeOf(packed)
 	end
@@ -838,7 +983,7 @@ local function recordCall(record, packed)
 end
 
 local function newRecord()
-	return { count = 0, shape = {}, arities = {}, samples = {} }
+	return { count = 0, shape = {}, arities = {}, samples = {}, ev = EVIDENCE.new() }
 end
 
 local function sortedChildren(instance)
@@ -1097,19 +1242,81 @@ PROBES.watch = function(args, b)
 		error("another watch is running", 0)
 	end
 	local targets = args.targets
-	if type(targets) ~= "table" or #targets == 0 then
+	local sweep = targets == "all"
+	if sweep then
+		targets = {}
+	elseif type(targets) ~= "table" or #targets == 0 then
 		error("targets required", 0)
 	end
 	if #targets > 10 then
 		error("max 10 targets", 0)
 	end
-	local seconds = clampInt(args.seconds, 1, 15, 5)
+	local seconds = clampInt(args.seconds, 1, sweep and 30 or 15, sweep and 10 or 5)
 	local outgoing = args.outgoing == true
+	local sweepMax = clampInt(args.max, 1, 400, 400)
+	local discovered, sweepTruncated = 0, false
 	watchActive = true
 	local conns, records, outgoingByRemote = {}, {}, {}
 	local hookInstalled, hookActive, original = false, true, nil
 	local outgoingNote
 	local ok, failure = pcall(function()
+		if sweep then
+			-- Budgeted discovery of every client-visible remote event (engine containers skipped, Workspace last).
+			local found = {}
+			local function scan(container)
+				for _, candidate in ipairs(try(container.GetDescendants, container) or {}) do
+					if over(b) then
+						sweepTruncated = true
+						return
+					end
+					if candidate.ClassName == "RemoteEvent" or candidate.ClassName == "UnreliableRemoteEvent" then
+						discovered += 1
+						if #found >= sweepMax then
+							sweepTruncated = true
+							return
+						end
+						table.insert(found, candidate)
+					end
+				end
+			end
+			local services = {}
+			for _, service in ipairs(game:GetChildren()) do
+				if not CORE_ROOTS[service.Name] and service.Name ~= "RobloxReplicatedStorage" then
+					table.insert(services, service)
+				end
+			end
+			table.sort(services, function(x, y)
+				local xw, yw = x.ClassName == "Workspace", y.ClassName == "Workspace"
+				if xw ~= yw then
+					return yw
+				end
+				return x.Name < y.Name
+			end)
+			for _, service in ipairs(services) do
+				if sweepTruncated then
+					break
+				end
+				scan(service)
+			end
+			for _, instance in ipairs(found) do
+				local record = newRecord()
+				record.kind = "event"
+				record.path = maskedPath(instance)
+				record.className = instance.ClassName
+				table.insert(records, record)
+				table.insert(
+					conns,
+					instance.OnClientEvent:Connect(function(...)
+						record.count += 1
+						pcall(EVIDENCE.note, record.ev, table.pack(...))
+					end)
+				)
+				if outgoing and not outgoingByRemote[instance] then
+					record.outgoing = newRecord()
+					outgoingByRemote[instance] = record.outgoing
+				end
+			end
+		end
 		for _, target in ipairs(targets) do
 			local record = newRecord()
 			record.kind = type(target) == "table" and tostring(target.kind) or "?"
@@ -1213,7 +1420,51 @@ PROBES.watch = function(args, b)
 	if not ok then
 		error(safeJsonString(maskText(tostring(failure)), 300), 0)
 	end
-	return { seconds = seconds, outgoingNote = outgoingNote, targets = records }, false
+	local evidenceLines = EVIDENCE.flush(records)
+	if sweep then
+		local rows = {}
+		for _, record in ipairs(records) do
+			local outCount = record.outgoing and record.outgoing.count or 0
+			if record.count > 0 or outCount > 0 then
+				local arities = table.clone(record.ev.arities)
+				table.sort(arities)
+				local row = {
+					path = record.path,
+					className = record.className,
+					count = record.count,
+					arities = arities,
+					types = EVIDENCE.types(record.ev),
+				}
+				if outCount > 0 then
+					row.outgoing = { count = outCount, types = EVIDENCE.types(record.outgoing.ev) }
+				end
+				table.insert(rows, row)
+			end
+		end
+		table.sort(rows, function(x, y)
+			if x.count ~= y.count then
+				return x.count > y.count
+			end
+			return x.path < y.path
+		end)
+		return {
+			seconds = seconds,
+			discovered = discovered,
+			connected = #records,
+			truncated = sweepTruncated,
+			evidenceLines = evidenceLines,
+			outgoingNote = outgoingNote,
+			targets = rows,
+		},
+			sweepTruncated
+	end
+	for _, record in ipairs(records) do
+		record.ev = nil
+		if record.outgoing then
+			record.outgoing.ev = nil
+		end
+	end
+	return { seconds = seconds, outgoingNote = outgoingNote, evidenceLines = evidenceLines, targets = records }, false
 end
 
 local function runProbe(id, request)

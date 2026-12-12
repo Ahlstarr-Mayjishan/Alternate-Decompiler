@@ -18,7 +18,7 @@ import uuid
 
 FRESH_SECONDS = 6.0
 POLL_SECONDS = 0.05
-MAX_TIMEOUT = 20.0
+MAX_TIMEOUT = 60.0
 DEFAULT_TIMEOUT = 8.0
 STALE_FILE_SECONDS = 120.0
 MAX_DIFF_LINES = 120
@@ -437,9 +437,54 @@ def _agreement(item: dict, proto: dict | None, outgoing: bool) -> list[str]:
     return notes
 
 
+SWEEP_TOP = 40
+
+
+def _live_watch_all(holder, args: dict) -> dict:
+    """Sweep every non-engine RemoteEvent for up to 30 s. The agent also persists type-only evidence for the next generation."""
+    seconds = _clamp(args.get("seconds", 10), 1, 30, 10)
+    outgoing = bool(args.get("outgoing", False))
+    cap = _clamp(args.get("max", 400), 1, 400, 400)
+    response = probe(holder, "watch", {"targets": "all", "seconds": seconds, "max": cap, "outgoing": outgoing}, timeout=seconds + 12)
+    if not response.get("ok"):
+        return {"ok": False, "error": response.get("error", "probe failed")}
+    result = response.get("result") if isinstance(response.get("result"), dict) else {}
+    rows = [t for t in (result.get("targets") or []) if isinstance(t, dict)]
+
+    def calls(t):
+        return t.get("count") if isinstance(t.get("count"), int) else 0
+
+    def out_calls(t):
+        o = t.get("outgoing")
+        return o.get("count", 0) if isinstance(o, dict) and isinstance(o.get("count"), int) else 0
+
+    rows.sort(key=lambda t: (-(calls(t) + out_calls(t)), str(t.get("path", ""))))
+    top = [{k: t[k] for k in ("path", "className", "count", "arities", "types", "outgoing") if k in t} for t in rows[:SWEEP_TOP]]
+    out = {
+        "ok": True,
+        "mode": "all",
+        "seconds": result.get("seconds", seconds),
+        "discovered": result.get("discovered", len(rows)),
+        "connected": result.get("connected", len(rows)),
+        "active": sum(1 for t in rows if calls(t) + out_calls(t) > 0),
+        "totalCalls": sum(calls(t) for t in rows),
+        "totalOutgoingCalls": sum(out_calls(t) for t in rows),
+        "truncated": bool(result.get("truncated")),
+        "evidenceLines": result.get("evidenceLines", 0),
+        "top": top,
+        "note": "type-only argShape evidence is persisted to evidence.partial.jsonl and fused into the next live generation (liveSpy.observedListenerArgTypes / observedArgTypes).",
+        "elapsedMs": response.get("elapsedMs"),
+    }
+    if result.get("outgoingNote"):
+        out["outgoingNote"] = result["outgoingNote"]
+    return mask_players(out)
+
+
 def live_watch(holder, index, args: dict) -> dict:
     targets = args.get("targets")
     remote = str(args.get("remote") or "").strip()
+    if targets == "all" or remote == "*":
+        return _live_watch_all(holder, args)
     resolved_from = None
     if not targets:
         if not remote:

@@ -2574,13 +2574,81 @@ return Sched
                              f'local R = game:GetService("ReplicatedStorage").Remotes.Remote{i:03d}\nR:FireServer("{cmd}", {i})\nreturn {{}}\n', "LocalScript")
         self.fixture.write().graph()
         big = self._tool_text(self.fixture.root, "get_protocol", {"kind": "remote", "limit": 100})
-        self.assertLessEqual(len(big.encode("utf-8")), 24600)
-        meta = json.loads(big)["_budget"]
+        self.assertLessEqual(len(big.encode("utf-8")), 12100)
+        meta = json.loads(big)
         self.assertTrue(meta["truncated"])
-        self.assertGreater(meta["originalBytes"], 24000)
+        self.assertGreater(meta["originalBytes"], 12000)
         self.assertEqual(big, self._tool_text(self.fixture.root, "get_protocol", {"kind": "remote", "limit": 100}))
         small = json.loads(self._tool_text(self.fixture.root, "get_protocol", {"kind": "remote", "limit": 1}))
         self.assertNotIn("_budget", small)
+        self.assertNotIn("truncated", small)
+
+    def test_heavy_tools_budget_ordering_and_truncation(self):
+        if str(ROOT / "scripts") not in sys.path:
+            sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_query_pkg import index as index_mod, mcp as mcp_mod
+        # Bindable with many senders must not outrank network remotes.
+        sends = "\n".join(f'ev:Fire("Cmd{i}", {i})' for i in range(30))
+        self.fixture.add("bindsend", "BindSend", "specials",
+                         'local ev = game:GetService("ReplicatedStorage"):WaitForChild("BigBindable")\n' + sends + "\nreturn {}\n", "LocalScript")
+        for i in range(12):
+            self.fixture.add(f"net{i}", f"Net{i}", "specials",
+                             f'local R = game:GetService("ReplicatedStorage").Remotes.Net{i:02d}\nR:FireServer("Act{i}", {i})\nreturn {{}}\n', "LocalScript")
+        self.fixture.write().graph()
+        idx = index_mod.GameRefIndex(self.fixture.root, fast=True)
+        try:
+            ranked = idx.protocol_ranked
+            classes = [p.get("className") for p in ranked]
+            first_bind = next((i for i, c in enumerate(classes) if c not in index_mod.NETWORK_REMOTE_CLASSES), len(classes))
+            self.assertTrue(all(c in index_mod.NETWORK_REMOTE_CLASSES for c in classes[:first_bind]))
+            self.assertTrue(all(c not in index_mod.NETWORK_REMOTE_CLASSES for c in classes[first_bind:]))
+            self.assertEqual([p["id"] for p in ranked], [p["id"] for p in sorted(ranked, key=idx._protocol_rank)])
+            top = idx.get_remote_protocol("", 1)["remotes"][0]
+            self.assertIn(top["className"], index_mod.NETWORK_REMOTE_CLASSES)
+            for r in idx.get_remote_protocol("", 100)["remotes"]:
+                self.assertGreaterEqual(r["sendsTotal"], len(r["sends"]))
+                self.assertLessEqual(len(r["sends"]), index_mod.PROTOCOL_LIST_CAP)
+            bind = next(p for p in ranked if p["className"] not in index_mod.NETWORK_REMOTE_CLASSES and len(p.get("sends", [])) > index_mod.PROTOCOL_LIST_CAP)
+            one = idx.get_remote_protocol(bind["logicalPath"], 5)["remotes"]
+            self.assertEqual(one[0]["logicalPath"], bind["logicalPath"])
+            self.assertEqual(one[0]["sendsTotal"], len(bind["sends"]))
+            self.assertEqual(len(one[0]["sends"]), min(len(bind["sends"]), index_mod.PROTOCOL_DETAIL_CAP))
+            brain = idx.get_game_brain()
+            self.assertEqual([r["logicalPath"] for r in brain["topRemotes"]][:3], [p["logicalPath"] for p in ranked[:3]])
+            # Budget compliance, summary fields kept, limit semantic preserved.
+            for tool in ("get_protocol", "get_mechanics", "get_state_bus", "get_ui_map", "get_interaction_surface", "get_game_brain"):
+                for budget in (2000, 5000, 12000):
+                    args = {"budget_bytes": budget} if tool == "get_game_brain" else {"limit": 100, "budget_bytes": budget}
+                    data = mcp_mod._dispatch_tool(idx, tool, args)
+                    size = len(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+                    if tool == "get_game_brain" and budget < 5000:
+                        continue  # protected summary fields (stats, networkArchitecture) may exceed tiny budgets
+                    if data.get("truncated"):
+                        self.assertLessEqual(size, budget + 150 if budget > 2000 else budget + 600, (tool, budget, size))
+                        self.assertIsInstance(data["omitted"], dict)
+                        self.assertEqual(data["budgetBytes"], budget)
+                    else:
+                        self.assertLessEqual(size, budget)
+                    if tool == "get_game_brain":
+                        self.assertIn("stats", data)
+                    if tool == "get_protocol":
+                        self.assertEqual(data["query"], "")
+                        self.assertGreaterEqual(len(data["remotes"]), 1)
+            proto = mcp_mod._dispatch_tool(idx, "get_protocol", {"limit": 100, "budget_bytes": 2000})
+            self.assertTrue(proto["truncated"])
+            self.assertTrue(any(v > 0 for v in proto["omitted"].values()))
+            self.assertEqual(mcp_mod._dispatch_tool(idx, "get_protocol", {"limit": 100, "budget_bytes": 2000}), proto)
+            self.assertEqual(index_mod.clamp_budget_bytes(1), 2000)
+            self.assertEqual(index_mod.clamp_budget_bytes(10**9), 60000)
+            self.assertEqual(index_mod.clamp_budget_bytes(None), 12000)
+            small = {"query": "q", "items": [1, 2, 3]}
+            self.assertIs(index_mod.fit_to_budget(small, 12000), small)
+            for name in ("get_mechanics", "get_state_bus", "get_ui_map", "get_interaction_surface", "get_protocol", "get_game_brain"):
+                tool = next(t for t in mcp_mod.MCP_TOOLS if t["name"] == name)
+                self.assertEqual(tool["inputSchema"]["properties"]["budget_bytes"]["default"], 12000)
+        finally:
+            if idx._db:
+                idx._db.close()
 
     def test_game_brain_summarizes_game_context(self):
         live = json.loads((ROOT / "tests/fixtures/live_game_context.json").read_text(encoding="utf-8"))

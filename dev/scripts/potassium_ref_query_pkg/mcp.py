@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import sys
 from . import live_probe
-from .index import MCP_PROTOCOL_VERSION, VERSION, GameRefIndex, QueryError  # noqa: F401  (MCP_PROTOCOL_VERSION kept for compat)
+from .index import MCP_PROTOCOL_VERSION, VERSION, BUDGET_DEFAULT_BYTES, GameRefIndex, QueryError, clamp_budget_bytes, fit_to_budget  # noqa: F401  (MCP_PROTOCOL_VERSION kept for compat)
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_INSTRUCTIONS = (
@@ -422,9 +422,9 @@ _LIVE_TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "remote": {"type": "string", "description": "Remote name; resolved through the static index."},
+                "remote": {"type": "string", "description": "Remote name; resolved through the static index. \"*\" (or targets=\"all\") sweeps every non-engine RemoteEvent for up to 30 s and persists type-only evidence for the next live generation."},
                 "targets": {"type": "array", "maxItems": 10, "items": {"type": "object", "properties": {"path": {"type": "string"}, "kind": {"type": "string", "enum": ["event", "attribute", "value"]}, "name": {"type": "string"}}, "required": ["path", "kind"]}},
-                "seconds": {"type": "integer", "description": "Window 1..15 (default 5).", "default": 5, "minimum": 1, "maximum": 15},
+                "seconds": {"type": "integer", "description": "Window 1..15 (default 5); sweep (remote \"*\") 1..30 (default 10).", "default": 5, "minimum": 1, "maximum": 30},
                 "outgoing": {"type": "boolean", "default": False},
             },
         },
@@ -472,6 +472,18 @@ for _tool in _ALL_TOOLS + _COMPOSITE_TOOLS + _BRAIN_TOOLS:
                 _pschema["maximum"] = _BOUND_DEFAULTS[_pname]
 
 MAX_RESPONSE_BYTES = 24000
+# Heavy list-style tools accept budget_bytes (default 12000, 2000..60000) and shrink by value via index.fit_to_budget.
+_BUDGETED_TOOLS = frozenset({
+    "get_mechanics", "get_state_bus", "get_ui_map", "get_interaction_surface", "get_protocol", "get_game_brain",
+    "get_remote_protocol", "get_packet_protocol",
+})
+for _tool in _ALL_TOOLS + _COMPOSITE_TOOLS:
+    if _tool["name"] in _BUDGETED_TOOLS:
+        _tool["inputSchema"].setdefault("properties", {})["budget_bytes"] = {
+            "type": "integer",
+            "description": "Max JSON size of the reply (default 12000, min 2000, max 60000). Longest nested lists/strings are shortened first; a trimmed reply carries truncated/omitted counts.",
+            "default": BUDGET_DEFAULT_BYTES, "minimum": 2000, "maximum": 60000,
+        }
 _BUDGET_HINT = "Response was trimmed; pass a narrower query or smaller limit (or a more specific mode/view) to see more."
 
 
@@ -625,6 +637,13 @@ def _fit_budget(data, max_bytes: int = MAX_RESPONSE_BYTES):
 
 
 def _dispatch_tool(index: GameRefIndex, name: str, args: dict) -> dict:
+    data = _dispatch_tool_raw(index, name, args)
+    if name in _BUDGETED_TOOLS and isinstance(data, dict):
+        data = fit_to_budget(data, args.get("budget_bytes", BUDGET_DEFAULT_BYTES))
+    return data
+
+
+def _dispatch_tool_raw(index: GameRefIndex, name: str, args: dict) -> dict:
     if name == "get_protocol":
         if str(args.get("kind", "remote")) == "packet":
             return _dispatch_legacy(index, "get_packet_protocol", {"query": args.get("query", ""), "direction": args.get("direction", ""), "limit": args.get("limit", 30)})
@@ -824,6 +843,7 @@ class _IndexHolder:
                 "generation": int(data.get("generation")) if data.get("generation") is not None else None,
                 "scripts": int(data["scripts"]) if isinstance(data.get("scripts"), int) else None,
                 "remotes": int(data["remotes"]) if isinstance(data.get("remotes"), int) else None,
+                "liveEvidence": int(data["liveEvidence"]) if isinstance(data.get("liveEvidence"), int) else 0,
             }
         except Exception:
             return None
@@ -894,6 +914,8 @@ def _live_status(holder: _IndexHolder) -> dict:
             pass
         out["liveDiff"] = diff
         out["liveDiffTruncated"] = truncated
+        carried = (getattr(holder, "_live", None) or {}).get("liveEvidence")
+        out["liveEvidence"] = carried if isinstance(carried, int) and not isinstance(carried, bool) else 0
         out["agent"] = live_probe.agent_status(holder)
     else:
         out["liveDiff"] = None
@@ -1140,7 +1162,7 @@ def serve_mcp(workspace: str | Path) -> int:
                     data = _dispatch_tool(index, tname, targs)
                     if tname == "get_feature_brief" and holder.is_live and isinstance(data, dict):
                         data["liveHint"] = "Verify against the running game: live_watch {remote}, live_inspect {path}, live_verify {query}."
-                data = _fit_budget(data, MAX_RESPONSE_BYTES)
+                data = _fit_budget(data, max(MAX_RESPONSE_BYTES, clamp_budget_bytes(targs.get("budget_bytes")) if tname in _BUDGETED_TOOLS else 0))
                 # Use compact JSON encoding to minimize LLM token consumption per MCP tool call.
                 result = {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, separators=(",", ":"))}], "isError": False}
             elif method == "resources/list":

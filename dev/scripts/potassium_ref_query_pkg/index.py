@@ -23,6 +23,118 @@ class QueryError(Exception):
     pass
 
 
+BUDGET_DEFAULT_BYTES = 12000
+BUDGET_MIN_BYTES = 2000
+BUDGET_MAX_BYTES = 60000
+_BUDGET_PROTECTED = frozenset({
+    "stats", "summary", "workspace", "query", "count", "category", "domain", "hint",
+    "mechanicsSummary", "gameContextSummary", "networkArchitecture", "verifiedLiveFlows",
+})
+NETWORK_REMOTE_CLASSES = frozenset({"RemoteEvent", "RemoteFunction", "UnreliableRemoteEvent"})
+PROTOCOL_LIST_CAP = 8
+PROTOCOL_DETAIL_CAP = 40
+
+
+def clamp_budget_bytes(value) -> int:
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        n = BUDGET_DEFAULT_BYTES
+    return max(BUDGET_MIN_BYTES, min(n, BUDGET_MAX_BYTES))
+
+
+def _jb(value) -> int:
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _budget_lists(node, path, inside_list, protected, out):
+    """Collect (container, key, path, inner) for every list with more than one item, in sorted-key order."""
+    if isinstance(node, list):
+        out.append((node, path, inside_list))
+        for item in node:
+            if isinstance(item, (list, dict)):
+                _budget_lists(item, path + "[]", True, protected, out)
+    elif isinstance(node, dict):
+        for k in sorted(node, key=str):
+            v = node[k]
+            if protected and k in protected:
+                continue
+            if isinstance(v, (list, dict)):
+                _budget_lists(v, f"{path}.{k}" if path else str(k), inside_list, None, out)
+
+
+def _budget_strings(node, cap, protected=None):
+    n = 0
+    stack = [(node, True)]
+    while stack:
+        cur, top = stack.pop()
+        items = enumerate(cur) if isinstance(cur, list) else (sorted(cur.items(), key=lambda kv: str(kv[0])) if isinstance(cur, dict) else ())
+        for k, v in items:
+            if top and protected and k in protected:
+                continue
+            if isinstance(v, str):
+                if len(v) > cap and not (top and isinstance(cur, dict)):
+                    cur[k] = v[:cap] + "\u2026"
+                    n += 1
+            elif isinstance(v, (list, dict)):
+                stack.append((v, False))
+    return n
+
+
+def fit_to_budget(data: dict, budget_bytes: int = BUDGET_DEFAULT_BYTES) -> dict:
+    """Shrink `data` to <= budget_bytes by value: longest nested lists first, then long strings, then entry lists.
+
+    Top-level scalars/summary fields are never touched. Adds `truncated: true` and `omitted` (path -> items dropped).
+    Returns `data` unchanged when it already fits. Deterministic."""
+    import copy
+    budget = clamp_budget_bytes(budget_bytes)
+    if not isinstance(data, dict) or _jb(data) <= budget:
+        return data
+    out = copy.deepcopy(data)
+    original = _jb(data)
+    omitted: dict = {}
+    strings_cut = 0
+
+    def size() -> int:
+        return _jb(out)
+
+    def target() -> int:
+        return budget - 80 - 36 * len(omitted)
+
+    def cut_lists(floor: int, inner_only: bool) -> None:
+        while size() > target():
+            cands: list = []
+            _budget_lists(out, "", False, _BUDGET_PROTECTED, cands)
+            best = None
+            for lst, path, inner in cands:
+                if len(lst) <= floor or (inner_only and not inner):
+                    continue
+                if best is None or len(lst) > len(best[0]) or (len(lst) == len(best[0]) and path < best[1]):
+                    best = (lst, path)
+            if best is None:
+                return
+            lst, path = best
+            keep = max(floor, len(lst) - max(1, len(lst) // 3))
+            omitted[path] = omitted.get(path, 0) + len(lst) - keep
+            del lst[keep:]
+
+    ladder = ((8, None), (8, 300), (4, 300), (4, 120), (2, 120), (1, 80))
+    for floor, cap in ladder:
+        if cap is not None and size() > target():
+            strings_cut += _budget_strings(out, cap, _BUDGET_PROTECTED)
+        cut_lists(floor, True)
+    if size() > target():
+        strings_cut += _budget_strings(out, 80, _BUDGET_PROTECTED)
+    cut_lists(1, False)
+    out["truncated"] = True
+    out["omitted"] = dict(sorted(omitted.items()))
+    if strings_cut:
+        out["stringsShortened"] = strings_cut
+    out["budgetBytes"] = budget
+    out["originalBytes"] = original
+    return out
+
+
 def _resolve_ref_dir(workspace: str | Path) -> Path:
     root = Path(os.path.abspath(str(workspace)))
     ref = root if root.name == "_ref" and (root / "graph.json").is_file() else root / "_ref"
@@ -145,6 +257,21 @@ class GameRefIndex:
     def protocol(self) -> list:
         self._ensure_full_graph()
         return self._protocol
+
+    @staticmethod
+    def _protocol_rank(p: dict):
+        """Network remotes first, then relevance (senders+listeners desc), then name: deterministic."""
+        net = 0 if p.get("className") in NETWORK_REMOTE_CLASSES else 1
+        return (net, -(len(p.get("sends", [])) + len(p.get("listeners", []))), str(p.get("logicalPath", "")), str(p.get("id", "")))
+
+    @property
+    def protocol_ranked(self) -> list:
+        cached = self.__dict__.get("_protocol_ranked_cache")
+        src = self.protocol
+        if cached is None or cached[0] is not src:
+            cached = (src, sorted(src, key=self._protocol_rank))
+            self._protocol_ranked_cache = cached
+        return cached[1]
 
     @property
     def hubs(self) -> list:
@@ -331,7 +458,7 @@ class GameRefIndex:
                     "commands": p.get("commands", [])[:12],
                     "observedSamples": len(p.get("observedSamples", [])),
                 }
-                for p in self.protocol[:12]
+                for p in self.protocol_ranked[:12]
             ],
             "topFlows": self.flows[:10],
             "topCalledSymbols": top_symbols,
@@ -369,35 +496,46 @@ class GameRefIndex:
         limit = max(1, min(int(limit), 100))
         q = query.strip().lower()
         proto_list = self._meta("protocol", []) or []
-        matches = []
+        if proto_list is self._protocol:
+            proto_list = self.protocol_ranked
+        else:
+            proto_list = sorted(proto_list, key=self._protocol_rank)
+        hits = []
         for p in proto_list:
             lp = p["logicalPath"].lower()
             cmds = " ".join(p.get("commands", [])).lower()
             if not q or q in lp or q in cmds:
-                item = dict(p)
-                # Enrich sender/listener script IDs with readable logical paths & code lines.
-                edge_lines = {(e["source"], e["line"], e.get("api")): e.get("code", "") for e in self._remote_edges_for(p["id"])}
-                item["sends"] = [
-                    {
-                        **s,
-                        "scriptPath": self._node_lookup(s["script"]).get("logicalPath", s["script"]),
-                        "readableFile": self._node_lookup(s["script"]).get("readableFile"),
-                        "code": edge_lines.get((s["script"], s["line"], s["api"]), "").strip(),
-                    }
-                    for s in p.get("sends", [])[:25]
-                ]
-                item["listeners"] = [
-                    {
-                        **l,
-                        "scriptPath": self._node_lookup(l["script"]).get("logicalPath", l["script"]),
-                        "readableFile": self._node_lookup(l["script"]).get("readableFile"),
-                        "code": edge_lines.get((l["script"], l["line"], l["api"]), "").strip(),
-                    }
-                    for l in p.get("listeners", [])[:25]
-                ]
-                matches.append(item)
-                if len(matches) >= limit:
-                    break
+                hits.append(p)
+        exact = bool(q) and any(h["logicalPath"].lower() == q or h["logicalPath"].lower().endswith("/" + q) for h in hits)
+        cap = PROTOCOL_DETAIL_CAP if (len(hits) == 1 or exact) else PROTOCOL_LIST_CAP
+        if exact:
+            hits = [h for h in hits if h["logicalPath"].lower() == q or h["logicalPath"].lower().endswith("/" + q)] + [h for h in hits if not (h["logicalPath"].lower() == q or h["logicalPath"].lower().endswith("/" + q))]
+        matches = []
+        for p in hits[:limit]:
+            item = dict(p)
+            # Enrich sender/listener script IDs with readable logical paths & code lines.
+            edge_lines = {(e["source"], e["line"], e.get("api")): e.get("code", "") for e in self._remote_edges_for(p["id"])}
+            item["sendsTotal"] = len(p.get("sends", []))
+            item["listenersTotal"] = len(p.get("listeners", []))
+            item["sends"] = [
+                {
+                    **s,
+                    "scriptPath": self._node_lookup(s["script"]).get("logicalPath", s["script"]),
+                    "readableFile": self._node_lookup(s["script"]).get("readableFile"),
+                    "code": edge_lines.get((s["script"], s["line"], s["api"]), "").strip(),
+                }
+                for s in p.get("sends", [])[:cap]
+            ]
+            item["listeners"] = [
+                {
+                    **l,
+                    "scriptPath": self._node_lookup(l["script"]).get("logicalPath", l["script"]),
+                    "readableFile": self._node_lookup(l["script"]).get("readableFile"),
+                    "code": edge_lines.get((l["script"], l["line"], l["api"]), "").strip(),
+                }
+                for l in p.get("listeners", [])[:cap]
+            ]
+            matches.append(item)
         # Also include matched remotes that have zero linked protocol entries so caller sees them.
         if q and not matches:
             if self._db is not None and not self._full_loaded:

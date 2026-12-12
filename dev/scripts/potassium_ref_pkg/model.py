@@ -340,7 +340,35 @@ class Node:
         return "/".join(self.segments)
 
 
+LIVE_EVIDENCE_MAX_BYTES = 2 * 1024 * 1024
+
+
 class Export:
+    def _merge_live_evidence(self):
+        """Fold Live Mode `live-evidence.json` (type-only remote payload shapes) into `gameContext["liveArgShapes"]`.
+        Looked up next to the manifest (gen snapshot), else in the receiver's `_stage` sibling while a `gen-*` is being built."""
+        candidates = [self.root / "live-evidence.json"]
+        if self.root.name.startswith("gen-"):
+            candidates.append(self.root.parent / "_stage" / "live-evidence.json")
+        for path in candidates:
+            try:
+                if not path.is_file() or path.is_symlink() or path.stat().st_size > LIVE_EVIDENCE_MAX_BYTES:
+                    continue
+                data = json.loads(path.read_bytes().decode("utf-8-sig"))
+            except (OSError, ValueError, UnicodeError):
+                continue
+            shapes = data.get("argShapes") if isinstance(data, dict) else None
+            if not isinstance(shapes, list):
+                continue
+            clean = [item for item in shapes[:400] if isinstance(item, dict) and isinstance(item.get("path"), str)
+                     and item.get("direction") in ("S->C", "C->S") and isinstance(item.get("types"), list)]
+            if not clean:
+                return
+            if not isinstance(self.manifest.get("gameContext"), dict):
+                self.manifest["gameContext"] = {}
+            self.manifest["gameContext"]["liveArgShapes"] = clean
+            return
+
     def __init__(self, directory):
         raw_root = Path(os.path.abspath(directory))
         no_links(raw_root)
@@ -358,6 +386,7 @@ class Export:
         self.manifest = read_json(self.root / "studio-import-manifest.json")
         if not isinstance(self.manifest, dict) or type(self.manifest.get("schemaVersion")) is not int or self.manifest["schemaVersion"] != 2:
             raise RefError("Unsupported studio-import manifest: expected schemaVersion 2")
+        self._merge_live_evidence()
         entries = self.manifest.get("nodes")
         if not isinstance(entries, list) or len(entries) > 200_000:
             raise RefError("Manifest nodes must be an array of at most 200000 nodes")

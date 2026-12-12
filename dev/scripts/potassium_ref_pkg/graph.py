@@ -674,6 +674,31 @@ def build_graph(export, watch, previous, spy_events=None):
                 })
     live_flows_items.sort(key=lambda x: (-(1 if x["remotes"] else 0), -(1 if x["hasSendApi"] else 0), x["triggerKind"], x["trigger"], x["scriptPath"], x["line"]))
 
+    # Persisted live evidence (`gameContext.liveArgShapes`, types only): per remote and direction.
+    # It never creates edges and never counts toward static resolution stats.
+    live_shapes = collections.defaultdict(dict)
+    if isinstance(live_ctx_raw, dict) and isinstance(live_ctx_raw.get("liveArgShapes"), list):
+        for shp in live_ctx_raw["liveArgShapes"][:400]:
+            if not isinstance(shp, dict) or shp.get("direction") not in ("S->C", "C->S"):
+                continue
+            spath = str(shp.get("path") or "").replace(".", "/").strip("/")
+            matched = remote_by_path.get(spath.lower())
+            if matched is None and spath:
+                cands = remote_by_name.get(spath.split("/")[-1].lower(), [])
+                if len(cands) == 1:
+                    matched = cands[0]
+            raw_types = shp.get("types")
+            if matched is None or not isinstance(raw_types, list):
+                continue
+            count = shp.get("count") if isinstance(shp.get("count"), int) and not isinstance(shp.get("count"), bool) else 0
+            prior = live_shapes[matched].get(shp["direction"])
+            if prior is None or count > prior["count"]:
+                live_shapes[matched][shp["direction"]] = {
+                    "count": count,
+                    "types": [_clean_inline(str(t), 48) for t in raw_types[:12]],
+                    "arities": sorted(a for a in (shp.get("arities") or []) if isinstance(a, int) and not isinstance(a, bool))[:8],
+                }
+
     remotes = []
     protocol = []
     for ident in sorted(export.nodes):
@@ -698,7 +723,8 @@ def build_graph(export, watch, previous, spy_events=None):
         if not pevs and all_proto.get(ident):
             pevs = sorted(all_proto.get(ident, []), key=lambda x: (x["script"], x["line"], x["api"]))
         obs = sorted(observed_by_remote.get(ident, []), key=lambda x: (x["api"], x["args"], x["caller"]))
-        if pevs or obs:
+        shape = live_shapes.get(ident)
+        if pevs or obs or shape:
             commands = sorted({ev["command"] for ev in pevs if ev.get("command")})
             sends = [{"script": ev["script"], "line": ev["line"], "api": ev["api"], "direction": ev["direction"],
                       "argCount": ev.get("argCount", 0), "argShapes": ev.get("argShapes", []), "command": ev.get("command")}
@@ -725,6 +751,26 @@ def build_graph(export, watch, previous, spy_events=None):
                     "sampleArgs": sample_args,
                     "callers": spy_callers,
                 }
+            if shape:
+                cs_shape, sc_shape = shape.get("C->S"), shape.get("S->C")
+                lspy = entry_proto.get("liveSpy")
+                if lspy is None:
+                    lspy = entry_proto["liveSpy"] = {
+                        "count": sum(v["count"] for v in shape.values()),
+                        "clientToServerCount": cs_shape["count"] if cs_shape else 0,
+                        "serverToClientCount": sc_shape["count"] if sc_shape else 0,
+                        "observedArgTypes": [],
+                        "sampleArgs": "",
+                        "callers": [],
+                    }
+                if cs_shape and not lspy.get("observedArgTypes"):
+                    lspy["observedArgTypes"] = cs_shape["types"]  # spy-log types stay preferred when present
+                if sc_shape:
+                    lspy["observedListenerArgTypes"] = sc_shape["types"]
+                lspy["liveShape"] = {"evidence": "observed-live-shape",
+                                     "clientToServerCount": cs_shape["count"] if cs_shape else 0,
+                                     "serverToClientCount": sc_shape["count"] if sc_shape else 0,
+                                     "arities": {k: v["arities"] for k, v in sorted(shape.items())}}
             protocol.append(entry_proto)
     protocol.sort(key=lambda p: (-(len(p["sends"]) + len(p["listeners"]) + len(p.get("observedSamples", []))), p["logicalPath"], p["id"]))
 
@@ -825,7 +871,8 @@ def build_graph(export, watch, previous, spy_events=None):
              "missingSources": sum(node.missing for node in export.nodes.values() if node.cls in SCRIPTS),
              "fullyParsedFiles": sum(item["parseStatus"] == "ok" for item in scripts.values()),
              "partialOrUnsupportedFiles": sum(item["parseStatus"] not in {"ok", "missing-source"} for item in scripts.values()),
-             "runtimeClonesDeduped": len(clone_to_canonical)}
+             "runtimeClonesDeduped": len(clone_to_canonical),
+             "liveEvidence": len(live_shapes)}
     for name, collection, field in (("require", "requires", "requireSites"), ("remote", "remotes", "remoteSites")):
         total = sum(item[field] for item in scripts.values())
         resolved = sum(len(item[collection]) for item in scripts.values())

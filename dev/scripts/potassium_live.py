@@ -77,6 +77,61 @@ def compact_remotes(records):
     return [dict(item, index=i) for i, item in enumerate(ordered, 1)]
 
 
+EVIDENCE_CAP = 200
+_TYPE_OK = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_:.")
+
+
+def _clean_type(text):
+    return isinstance(text, str) and 0 < len(text) <= 64 and all(ch in _TYPE_OK for ch in text)
+
+
+def compact_evidence(records, cap=EVIDENCE_CAP):
+    """Merge argShape records per (path, direction): sum counts, union arities, per-slot type union ("a|b").
+    Types only (never values). Idempotent, so a previously compacted list can be merged again."""
+    merged = {}
+    for record in records:
+        path, direction = record.get("path"), record.get("direction")
+        if not isinstance(path, str) or not path or len(path.encode("utf-8", "replace")) > 500 or direction not in ("S->C", "C->S"):
+            continue
+        if any(ord(ch) < 32 for ch in path):
+            continue
+        count = record.get("count")
+        count = count if isinstance(count, int) and not isinstance(count, bool) and count > 0 else 0
+        entry = merged.setdefault((path, direction), {"count": 0, "arities": set(), "slots": [], "className": None})
+        entry["count"] += count
+        if isinstance(record.get("className"), str) and _clean_type(record["className"]):
+            entry["className"] = record["className"]
+        for arity in record.get("arities") or []:
+            if isinstance(arity, int) and not isinstance(arity, bool) and 0 <= arity <= 255:
+                entry["arities"].add(arity)
+        for slot, text in enumerate((record.get("types") or [])[:12]):
+            while len(entry["slots"]) <= slot:
+                entry["slots"].append(set())
+            for part in str(text).split("|") if isinstance(text, str) else []:
+                if _clean_type(part):
+                    entry["slots"][slot].add(part)
+    rows = []
+    for (path, direction), entry in merged.items():
+        if entry["count"] <= 0:
+            continue
+        rows.append({
+            "path": path,
+            "direction": direction,
+            "className": entry["className"] or "RemoteEvent",
+            "count": entry["count"],
+            "arities": sorted(entry["arities"]),
+            "types": ["|".join(sorted(slot)) or "nil" for slot in entry["slots"]],
+        })
+    # cap by remote (both directions of one remote count once), keeping the busiest
+    totals = {}
+    for row in rows:
+        totals[row["path"]] = totals.get(row["path"], 0) + row["count"]
+    keep = set(sorted(totals, key=lambda p: (-totals[p], p))[:cap])
+    rows = [row for row in rows if row["path"] in keep]
+    rows.sort(key=lambda r: (r["path"], r["direction"]))
+    return rows
+
+
 def dumps(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
@@ -124,6 +179,8 @@ def stage_input(live, stage):
         kept.append(record)
     write_atomic(stage / "manifest.partial.jsonl", "".join(dumps(r) + "\n" for r in kept))
     write_atomic(stage / "remotes.partial.jsonl", "".join(dumps(r) + "\n" for r in remotes))
+    evidence = compact_evidence(read_jsonl(live / "evidence.partial.jsonl"))
+    write_atomic(stage / "live-evidence.json", dumps({"argShapes": evidence}) + "\n")
     return kept, remotes
 
 
@@ -147,7 +204,14 @@ ABORTED = "aborted"
 
 def build_generation(live, out, exe, keep, log, suppress_diff=False, session=None, place_id=None, resets=0, reason="update", expected_session=None, expected_size=None):
     stage = out / "_stage"
+    carry_path = out / "live-evidence-carry.json"
+    carried = read_json(carry_path)
+    carry = carried.get("argShapes") if place_id is not None and carried.get("placeId") == place_id else None
     scripts, remotes = stage_input(live, stage)
+    if isinstance(carry, list) and carry:
+        staged_now = read_json(stage / "live-evidence.json").get("argShapes")
+        merged = compact_evidence(carry + (staged_now if isinstance(staged_now, list) else []))
+        write_atomic(stage / "live-evidence.json", dumps({"argShapes": merged}) + "\n")
     # The agent may have restarted between the caller's identity read and staging: never publish such a mixed generation.
     meta = read_json(live / "manifest.json")
     now_session = meta.get("session") if isinstance(meta.get("session"), str) else read_json(live / "live-status.json").get("session")
@@ -165,6 +229,12 @@ def build_generation(live, out, exe, keep, log, suppress_diff=False, session=Non
     if not ok:
         shutil.rmtree(target, ignore_errors=True)
         return None
+    snapshot = stage / "live-evidence.json"
+    if snapshot.is_file():
+        try:
+            shutil.copyfile(snapshot, target / "live-evidence.json")  # reproducible --reindex of this generation
+        except OSError:
+            pass
     previous = out / f"gen-{number - 1:06d}"
     if suppress_diff:
         where = place_id if place_id is not None else "unknown"
@@ -182,7 +252,14 @@ def build_generation(live, out, exe, keep, log, suppress_diff=False, session=Non
         status["placeId"] = place_id
     status["resets"] = resets
     status["reason"] = reason
+    staged = read_json(stage / "live-evidence.json").get("argShapes")
+    if isinstance(staged, list):
+        status["liveEvidence"] = len(staged)
     write_atomic(out / "live-status.json", dumps(status) + "\n")
+    if place_id is not None:
+        # Evidence survives agent resets for the same place; analyzer matches it by path.
+        if isinstance(staged, list):
+            write_atomic(carry_path, dumps({"placeId": place_id, "argShapes": staged}) + "\n")
     for old in sorted(out.glob("gen-[0-9][0-9][0-9][0-9][0-9][0-9]"))[:-keep]:
         shutil.rmtree(old, ignore_errors=True)  # best effort: a reader may still hold a file open
     return status
@@ -190,7 +267,7 @@ def build_generation(live, out, exe, keep, log, suppress_diff=False, session=Non
 
 def signature(live):
     parts = []
-    for name in ("manifest.partial.jsonl", "remotes.partial.jsonl"):
+    for name in ("manifest.partial.jsonl", "remotes.partial.jsonl", "evidence.partial.jsonl"):
         path = live / name
         parts.append(path.stat().st_size if path.is_file() else -1)
     return tuple(parts)
@@ -300,7 +377,7 @@ class LiveReceiver:
             self.seen, self.last_change = current, now
         if self.wait_start is None:
             self.wait_start = now
-        dirty = current != self.built and current != (-1, -1)
+        dirty = current != self.built and current != (-1, -1, -1)
         self.dirty_since = (self.dirty_since or now) if dirty else None
         if not dirty:
             return None
