@@ -10,7 +10,8 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from potassium_ref_pkg.analyzer import _enum_chain  # noqa: E402
-from potassium_ref_pkg.argtypes import make_arg_type_inferer, merge_slot_types, static_arg_types  # noqa: E402
+from potassium_ref_pkg.argtypes import (  # noqa: E402
+    make_arg_type_inferer, make_listener_usage_inferer, merge_slot_types, static_arg_types)
 from potassium_ref_pkg.luau_parser import Parser  # noqa: E402
 from potassium_ref_pkg.resolver import Resolved  # noqa: E402
 
@@ -29,6 +30,62 @@ def types_of(source):
     infer = make_arg_type_inferer(parser, _NullResolver(), _enum_chain)
     send = [c for c in parser.calls if c.data[0].kind == "member" and c.data[0].data[1] == "FireServer"][-1]
     return static_arg_types(send.data[1], infer)
+
+
+def handler_types(body, params="p1, p2"):
+    """Usage-inferred types of an `R.OnClientEvent:Connect(function(<params>) <body> end)` handler."""
+    parser = Parser(f"R.OnClientEvent:Connect(function({params})\n{body}\nend)")
+    parser.block()
+    fn = min(parser.fn_param_bindings, key=lambda e: e.token.start)
+    return make_listener_usage_inferer(parser)(fn)
+
+
+class ListenerUsageTests(unittest.TestCase):
+    def test_instance_rules(self):
+        self.assertEqual(handler_types('p1:IsA("Part") p2:FindFirstChild("x")'), ["Instance", "Instance"])
+        self.assertEqual(handler_types("local a = p1.Parent local b = p2.ClassName"), ["Instance", "Instance"])
+        self.assertEqual(handler_types('p1:Destroy() print(p1:GetAttribute("a"))', "p1"), ["Instance"])
+
+    def test_number_rules(self):
+        self.assertEqual(handler_types("local a = p1 + 1 if p2 > 5 then end"), ["number", "number"])
+        self.assertEqual(handler_types("local a = math.floor(p1) local b = math.max(2, p2)"), ["number", "number"])
+
+    def test_string_and_boolean_rules(self):
+        self.assertEqual(handler_types('if p1 == "x" then end local s = p2:lower()'), ["string", "string"])
+        self.assertEqual(handler_types('if p1 ~= "x" then end local s = string.len(p2)'), ["string", "string"])
+        self.assertEqual(handler_types("if p1 == true then end if p2 == false then end"), ["boolean", "boolean"])
+
+    def test_table_rules(self):
+        self.assertEqual(handler_types("for k, v in pairs(p1) do end for i, v in ipairs(p2) do end"), ["table", "table"])
+        self.assertEqual(handler_types("table.insert(p1, 1) local n = #p2"), ["table", "table"])
+        self.assertEqual(handler_types("local x = p1[k]", "p1"), ["table"])
+
+    def test_vector3_rule(self):
+        self.assertEqual(handler_types("local m = p1.Magnitude local z = p1.Z", "p1"), ["Vector3"])
+        self.assertEqual(handler_types("local m = p1.Magnitude", "p1"), [None])
+
+    def test_negative_reassigned(self):
+        self.assertEqual(handler_types("p1 = 5 local a = p1 + 1 p2 += 1 local b = p2 + 1"), [None, None])
+
+    def test_negative_conflicting(self):
+        self.assertEqual(handler_types('p1:IsA("X") if p1 == "s" then end', "p1"), [None])
+        self.assertEqual(handler_types('p1:IsA("X") for _ in pairs(p1) do end', "p1"), [None])
+        # a weak table hint never overrides decisive usage
+        self.assertEqual(handler_types("local a = p1 + 1 local b = p1[k]", "p1"), ["number"])
+
+    def test_negative_weak_or_truthiness_only(self):
+        self.assertEqual(handler_types("local a = p1.Position local b = p2.CFrame"), [None, None])
+        self.assertEqual(handler_types("if p1 then end if not p2 then end"), [None, None])
+        self.assertEqual(handler_types("local a = p1.Name local b = p2 * 2"), [None, None])
+        self.assertEqual(handler_types("local a = p1.Position:Lerp(x)", "p1"), [None])
+
+    def test_other_variable_not_confused(self):
+        self.assertEqual(handler_types('local q = 1 local a = q + 1 p1:IsA("X")'), ["Instance", None])
+
+    def test_deterministic_and_union_across_listeners(self):
+        body = 'p1:IsA("X") if p2 == "k" then end'
+        self.assertEqual(handler_types(body), handler_types(body))
+        self.assertEqual(merge_slot_types([["Instance", None], ["string", "string"]]), ["Instance|string", "string"])
 
 
 class ArgTypeTests(unittest.TestCase):

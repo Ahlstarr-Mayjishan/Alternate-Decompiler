@@ -1,7 +1,7 @@
 """Per-script static analyzer: requires, remotes, protocol payloads, exports, and mechanics."""
 import json
 import re
-from .argtypes import make_arg_type_inferer, static_arg_types
+from .argtypes import make_arg_type_inferer, make_listener_usage_inferer, static_arg_types
 from .luau_parser import Expr, Parser, SyntaxIssue
 from .model import CALLBACK_APIS, EVENT_APIS, REMOTES, SEND_APIS, is_roblox_core_segments, shorten
 from .resolver import FAMILY_BINDABLE, FAMILY_DIRECT, FAMILY_DISPATCHER, FAMILY_UNATTRIBUTED, SHARED_EVIDENCE, SHARED_GLOBALS, Resolved, Resolver, _ensure_inferred_remote
@@ -301,14 +301,23 @@ def _detect_static_pitfalls(node, parser):
     return pitfalls
 
 
+class _Params(list):
+    """Handler parameter names that remember their function Expr until the per-script usage pass runs."""
+    fn = None
+
+
 def _extract_func_params(expr, resolver):
     if expr is None:
         return None
     if expr.kind == "function" and isinstance(expr.data, list):
-        return list(expr.data)
+        out = _Params(expr.data)
+        out.fn = expr
+        return out
     res = resolver.resolve(expr)
     if res.kind == "function" and isinstance(res.value, Expr) and isinstance(res.value.data, list):
-        return list(res.value.data)
+        out = _Params(res.value.data)
+        out.fn = res.value
+        return out
     return None
 
 
@@ -853,6 +862,18 @@ def analyze_script(export, node, parse_cache=None):
             result["exportsStatus"] = "unknown"
             issue("exports", parser.returns[0][0].token.line if parser.returns[0] else 1, "Returned value/table is dynamic or re-exported; exports are not guessed")
     mech["pitfalls"] = _detect_static_pitfalls(node, parser)
+    listener_types = None
+    for ev in proto_events:
+        params = ev.get("params")
+        if not isinstance(params, _Params):
+            continue
+        ev["params"] = list(params)
+        if ev.get("direction") == "server->client" and ev.get("mode") in {"listen", "handler"} and params.fn is not None:
+            if listener_types is None:
+                listener_types = make_listener_usage_inferer(parser)
+            ptypes = listener_types(params.fn)
+            if any(ptypes):
+                ev["paramTypes"] = ptypes
     return result, proto_events, mech
 
 

@@ -384,3 +384,133 @@ def merge_slot_types(per_site_types, arity_cap=8):
                 seen.update(site[pos].split("|"))
         out.append("|".join(sorted(seen)) if seen else None)
     return out
+
+
+# --- S->C listener parameter types from handler-body usage (provenance `inferred-usage`) -------------------------
+USAGE_PROVENANCE = "inferred-usage"
+
+_INSTANCE_ONLY_METHODS = {
+    "IsA", "FindFirstChild", "WaitForChild", "FindFirstChildOfClass", "FindFirstChildWhichIsA", "FindFirstAncestor",
+    "FindFirstAncestorOfClass", "FindFirstAncestorWhichIsA", "FindFirstDescendant", "GetChildren", "GetDescendants",
+    "GetAttribute", "SetAttribute", "GetAttributes", "Destroy", "Clone", "IsDescendantOf", "IsAncestorOf", "GetFullName",
+    "ClearAllChildren", "GetTags", "HasTag", "AddTag", "RemoveTag", "GetPropertyChangedSignal",
+}
+_INSTANCE_ONLY_MEMBERS = {"Parent", "ClassName"}  # `.Name` is deliberately excluded: plain tables carry it too
+_STRING_ONLY_METHODS = {"sub", "lower", "upper", "split", "match", "format", "gmatch", "gsub", "find", "rep", "byte"}
+_NUMBER_STRICT_OPS = {"+", "-", "%", "^"}  # `*` and `/` are excluded: Vector3 * 2 is common
+_NUMBER_CMP_OPS = {"<", ">", "<=", ">="}
+_ITER_GLOBALS = {"pairs", "ipairs", "next"}
+
+
+def _is_num_literal(expr):
+    return expr.kind == "literal" and expr.data not in {"true", "false", "nil"}
+
+
+def make_listener_usage_inferer(parser):
+    """Return `types_for(fn_expr) -> [type|None, ...]` for the parameters of one handler function.
+
+    One lazily built O(N) index per script (members, calls, operators) is shared by every handler. A parameter is typed
+    only if it is never reassigned and all of its decisive usages agree; contradictory usages leave it unknown.
+    """
+    param_bindings = getattr(parser, "fn_param_bindings", None) or {}
+    ops = getattr(parser, "expr_ops", None) or {}
+    global_writes = getattr(parser, "global_writes", set())
+    state = {}
+
+    def build():
+        targets = {}
+        for fn, pbs in param_bindings.items():
+            for b in pbs:
+                if b.name != "self" and b.name != "...":
+                    targets[id(b)] = b
+        strong = {k: set() for k in targets}
+        weak = {k: set() for k in targets}
+        names = {k: set() for k in targets}
+
+        def tgt(expr):
+            if expr.kind == "binding" and id(expr.data) in targets:
+                return id(expr.data)
+            return None
+
+        skip_members = set()
+        for call in parser.calls:
+            callee, args, method = call.data
+            if callee.kind == "member":
+                owner, name = callee.data
+                if method:
+                    skip_members.add(id(callee))
+                    k = tgt(owner)
+                    if k is not None and isinstance(name, str):
+                        if name in _INSTANCE_ONLY_METHODS:
+                            strong[k].add("Instance")
+                        elif name in _STRING_ONLY_METHODS:
+                            strong[k].add("string")
+                elif owner.kind == "global" and owner.data not in global_writes and isinstance(name, str) and args:
+                    if owner.data == "math":
+                        for a in args:
+                            k = tgt(a)
+                            if k is not None:
+                                strong[k].add("number")
+                    elif owner.data in {"string", "table"}:
+                        k = tgt(args[0])
+                        if k is not None:
+                            strong[k].add("string" if owner.data == "string" else "table")
+            elif callee.kind == "global" and callee.data in _ITER_GLOBALS and callee.data not in global_writes and args:
+                k = tgt(args[0])
+                if k is not None:
+                    strong[k].add("table")
+        for m in parser.members:
+            if id(m) in skip_members:
+                continue
+            owner, name = m.data
+            k = tgt(owner)
+            if k is None:
+                continue
+            if name is None:
+                weak[k].add("table")  # p[k] with a dynamic key
+            elif name in _INSTANCE_ONLY_MEMBERS:
+                strong[k].add("Instance")
+            else:
+                names[k].add(name)
+        for op, left, right in ops.values():
+            if op == "unary#":
+                k = tgt(left)
+                if k is not None:
+                    weak[k].add("table")  # `#s` also works on strings, so only a fallback
+                continue
+            if right is None or left is None:
+                continue
+            kl, kr = tgt(left), tgt(right)
+            if kl is None and kr is None:
+                continue
+            k, other = (kl, right) if kl is not None else (kr, left)
+            if op in _NUMBER_STRICT_OPS or op in _NUMBER_CMP_OPS:
+                if _is_num_literal(other):
+                    strong[k].add("number")
+            elif op in {"==", "~="}:
+                if other.kind == "string":
+                    strong[k].add("string")
+                elif other.kind == "literal" and other.data in {"true", "false"}:
+                    strong[k].add("boolean")
+        out = {}
+        for k, b in targets.items():
+            if b.mutated:
+                continue
+            votes = set(strong[k])
+            if "Z" in names[k] and ("Magnitude" in names[k] or "Unit" in names[k]):
+                votes.add("Vector3")
+            if not votes:
+                votes = weak[k]
+            if len(votes) == 1:
+                out[k] = next(iter(votes))
+        state["types"] = out
+
+    def types_for(fn_expr):
+        if "types" not in state:
+            build()
+        pbs = param_bindings.get(fn_expr)
+        if not pbs:
+            return []
+        return [state["types"].get(id(b)) for b in pbs[:8]]
+
+    return types_for

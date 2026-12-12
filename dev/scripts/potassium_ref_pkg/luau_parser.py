@@ -785,6 +785,8 @@ class Parser:
             right = self.expression(precedence if op in {"^", ".."} else precedence + 1)
             if op in {"and", "or", "=="}:
                 expr = Expr("binop", (op, expr, right), expr.token, right.end)
+                if op == "==":
+                    self.expr_ops[expr] = (op, left_operand, right)
             else:
                 expr = Expr("computed", None, expr.token, right.end)
                 self.expr_ops[expr] = (op, left_operand, right)

@@ -343,6 +343,10 @@ def render(directory, export, graph, hashes):
         sc_obs_types = (pitem.get("liveSpy") or {}).get("observedListenerArgTypes") or []
         if sc_obs_types:
             dir_bits.append(f"`S->C observed ({md(', '.join(_clean_inline(t, 32) for t in sc_obs_types[:6]))})`")
+        else:
+            sc_inf_types = pitem.get("inferredListenerArgTypes") or []
+            if any(sc_inf_types):
+                dir_bits.append(f"`S->C inferred ({md(', '.join(_clean_inline(t or '?', 32) for t in sc_inf_types[:6]))})`")
         dir_note = " · " + " · ".join(dir_bits) if dir_bits else ""
         cmd_note = ""
         if pitem["commands"]:

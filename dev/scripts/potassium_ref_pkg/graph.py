@@ -7,7 +7,7 @@ import re
 from .analyzer import _clean_inline, build_shared_global_map, _extract_module_dispatcher_behaviors, _extract_module_proxy_behaviors, _extract_module_static_exports, analyze_script
 from .packets import extract_packets
 from .anticheat import build_anti_cheat_map
-from .argtypes import PROVENANCE as ARG_TYPE_PROVENANCE, merge_slot_types
+from .argtypes import PROVENANCE as ARG_TYPE_PROVENANCE, USAGE_PROVENANCE, merge_slot_types
 from .arch_detect import build_unique_remote_name_map, detect_network_architecture, extract_module_oop_remote_wrappers, extract_service_rpc_map
 from .data_schemas import build_data_schemas
 from .model import FORMAT, HEADER_LINES, REMOTES, SCRIPTS, VERSION, RefError, is_roblox_core_segments, no_links, normalize_player_segments, read_bytes, read_json, regular
@@ -732,7 +732,7 @@ def build_graph(export, watch, previous, spy_events=None):
                       "staticArgTypes": ev.get("staticArgTypes", [])}
                      for ev in pevs if ev["mode"] == "send"]
             listeners = [{"script": ev["script"], "line": ev["line"], "api": ev["api"], "direction": ev["direction"],
-                          "params": ev.get("params")}
+                          "params": ev.get("params"), "paramTypes": ev.get("paramTypes") or []}
                          for ev in pevs if ev["mode"] in {"listen", "handler"}]
             entry_proto = {"id": ident, "logicalPath": node.logical, "className": node.cls,
                            "server": server, "commands": commands, "sends": sends, "listeners": listeners}
@@ -745,6 +745,14 @@ def build_graph(export, watch, previous, spy_events=None):
                     # Provenance: static data flow only; observed liveSpy types are kept separately and win in rendering.
                     entry_proto["inferredArgTypes"] = merged
                     entry_proto["argTypeProvenance"] = ARG_TYPE_PROVENANCE
+            sc_static = [l["paramTypes"] for l in listeners
+                         if l["direction"] == "server->client" and l["paramTypes"]]
+            if sc_static:
+                merged_sc = merge_slot_types(sc_static)
+                if any(merged_sc):
+                    # Usage-derived (handler body); observed liveSpy.observedListenerArgTypes still wins per slot.
+                    entry_proto["inferredListenerArgTypes"] = merged_sc
+                    entry_proto["listenerArgTypeProvenance"] = USAGE_PROVENANCE
             if obs:
                 entry_proto["observedSamples"] = obs
                 cs_obs = [o for o in obs if o.get("direction") == "client->server"]
@@ -797,6 +805,23 @@ def build_graph(export, watch, previous, spy_events=None):
                 c2s_static += 1
                 c2s_known += 1
     c_to_s_arg_types = {"slots": c2s_slots, "known": c2s_known, "observed": c2s_observed, "inferredStatic": c2s_static}
+    s2c_slots = s2c_known = s2c_observed = s2c_usage = 0
+    for p_entry in protocol:
+        sc_arity = [len([n for n in (l.get("params") or []) if n != "..."][:8])
+                    for l in p_entry["listeners"] if l.get("direction") == "server->client"]
+        if not sc_arity or not max(sc_arity):
+            continue
+        obs_types = (p_entry.get("liveSpy") or {}).get("observedListenerArgTypes") or []
+        inf_types = p_entry.get("inferredListenerArgTypes") or []
+        for pos in range(max(sc_arity)):
+            s2c_slots += 1
+            if pos < len(obs_types) and obs_types[pos]:
+                s2c_observed += 1
+                s2c_known += 1
+            elif pos < len(inf_types) and inf_types[pos]:
+                s2c_usage += 1
+                s2c_known += 1
+    s_to_c_arg_types = {"slots": s2c_slots, "known": s2c_known, "observed": s2c_observed, "inferredUsage": s2c_usage}
     protocol.sort(key=lambda p: (-(len(p["sends"]) + len(p["listeners"]) + len(p.get("observedSamples", []))), p["logicalPath"], p["id"]))
 
     # Synthesize deduplicated per-script execution flows (Triggers/Inputs/Loops -> Remotes & Cross-Module Calls)
@@ -898,7 +923,8 @@ def build_graph(export, watch, previous, spy_events=None):
              "partialOrUnsupportedFiles": sum(item["parseStatus"] not in {"ok", "missing-source"} for item in scripts.values()),
              "runtimeClonesDeduped": len(clone_to_canonical),
              "liveEvidence": len(live_shapes),
-             "cToSArgTypes": c_to_s_arg_types}
+             "cToSArgTypes": c_to_s_arg_types,
+             "sToCArgTypes": s_to_c_arg_types}
     for name, collection, field in (("require", "requires", "requireSites"), ("remote", "remotes", "remoteSites")):
         total = sum(item[field] for item in scripts.values())
         resolved = sum(len(item[collection]) for item in scripts.values())

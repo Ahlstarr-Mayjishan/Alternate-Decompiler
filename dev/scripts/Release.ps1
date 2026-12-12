@@ -77,6 +77,7 @@ try {
     Run 'format-rust' $taskCargo @('fmt', '--package', 'rbxl-script-extractor', '--check')
     Run 'format-luau' $taskStylua @('--syntax', 'Luau', '--check', 'Potassium Decompiler.luau')
     Run 'vendor-source' $taskPython @('tests\vendor_source_audit.py', '--source', $SourceRoot, '--report', (Join-Path $taskReports 'VENDOR-SOURCE.json'))
+    Run 'embed-list' $taskPython @('tests\embed_list.py')
     Run 'clippy' $taskCargo (@('clippy', '--all-targets') + $taskCargoFlags + @('--', '-D', 'warnings'))
     Run 'rust-tests' $taskCargo (@('test', '--all-targets') + $taskCargoFlags)
     Run 'build-release' $taskCargo (@('build', '--release', '--bins') + $taskCargoFlags)
