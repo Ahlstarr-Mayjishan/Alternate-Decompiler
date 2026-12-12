@@ -28,7 +28,7 @@ MAX_CHILDREN = 60  # agent clamp maximum (Potassium Live.luau inspect: clamp 1..
 NOT_AVAILABLE = "live agent not available: run Potassium Live.luau and point --mcp at the live output folder"
 NOT_CONNECTED = "live agent not connected: probe heartbeat (probe/agent.json) is missing or older than 6 s; is Potassium Live.luau still running in the game?"
 
-LIVE_TOOL_NAMES = ("live_inspect", "live_watch", "live_verify", "live_refresh_script")
+LIVE_TOOL_NAMES = ("live_inspect", "live_watch", "live_verify", "live_refresh_script", "live_observe")
 REMOTE_CLASSES = frozenset({"RemoteEvent", "UnreliableRemoteEvent", "RemoteFunction", "BindableEvent", "BindableFunction"})
 EVENT_CLASSES = frozenset({"RemoteEvent", "UnreliableRemoteEvent", "BindableEvent"})
 SERVER_ONLY_ROOTS = ("serverstorage/", "serverscriptservice/")
@@ -182,8 +182,10 @@ def agent_status(holder) -> dict:
     if info is None:
         return {"connected": False, "reason": NOT_CONNECTED}
     caps = info.get("capabilities")
+    observe = info.get("observe")
     return {
         "connected": True,
+        **({"observe": observe} if isinstance(observe, dict) else {}),
         "enabled": info.get("enabled") is not False,
         "placeId": info.get("placeId"),
         "seq": info.get("seq"),
@@ -456,6 +458,33 @@ def _outgoing_summary(out: dict, result: dict, requested: bool) -> None:
     out["totalOutgoingCalls"] = sum(o["count"] for o in rows)
 
 
+def _guard_fields(out: dict, result: dict, always: bool = True) -> None:
+    """Queue-guard report from the agent: remotes skipped because the game had no OnClientEvent listener yet (connecting
+    would have consumed the engine's queued events), plus the agent's note (also set when the guard was unavailable)."""
+    skipped = result.get("skippedNoListener")
+    if isinstance(skipped, int) and (always or skipped):
+        out["skippedNoListener"] = skipped
+    guard = result.get("note")
+    if isinstance(guard, str) and guard:
+        out["note"] = f"{out['note']} {guard[:200]}" if isinstance(out.get("note"), str) else guard[:200]
+
+
+def live_observe(holder, index, args: dict) -> dict:
+    """Switch the agent's passive server->client observer on/off, or just read its status (`status_only`)."""
+    status_only = args.get("status_only") is True or not isinstance(args.get("on"), bool)
+    response = probe(holder, "observe", {} if status_only else {"on": args["on"]}, timeout=DEFAULT_TIMEOUT + 4)
+    if not response.get("ok"):
+        return {"ok": False, "error": response.get("error", "probe failed")}
+    result = response.get("result") if isinstance(response.get("result"), dict) else {}
+    keep = ("active", "supported", "observed", "skippedNoListener", "events", "linesWritten", "droppedByCap", "lastFlush", "atCap", "reason")
+    out = {"ok": True, **{k: result[k] for k in keep if k in result}}
+    if result.get("supported") is False:
+        out["note"] = "getconnections is unavailable, so nothing is connected (queue guard); use live_watch for bounded windows"
+    elif result.get("active") is True:
+        out["note"] = "types-only; connects only to remotes the game already listens to; evidence is flushed to evidence.partial.jsonl every >=30 s"
+    return mask_players(out)
+
+
 def _live_watch_all(holder, args: dict) -> dict:
     """Sweep every non-engine RemoteEvent for up to 30 s. The agent also persists type-only evidence for the next generation."""
     seconds = _clamp(args.get("seconds", 10), 1, 30, 10)
@@ -487,10 +516,12 @@ def _live_watch_all(holder, args: dict) -> dict:
         "totalOutgoingCalls": sum(out_calls(t) for t in rows),
         "truncated": bool(result.get("truncated")),
         "evidenceLines": result.get("evidenceLines", 0),
+        "skippedNoListener": result.get("skippedNoListener", 0),
         "top": top,
         "note": "type-only argShape evidence is persisted to evidence.partial.jsonl and fused into the next live generation (liveSpy.observedListenerArgTypes / observedArgTypes).",
         "elapsedMs": response.get("elapsedMs"),
     }
+    _guard_fields(out, result)
     _outgoing_summary(out, result, outgoing)
     return mask_players(out)
 
@@ -545,6 +576,7 @@ def live_watch(holder, index, args: dict) -> dict:
     out = {"ok": True, "seconds": result.get("seconds", seconds), "targets": out_targets, "elapsedMs": response.get("elapsedMs")}
     if resolved_from:
         out["resolvedFrom"] = resolved_from
+    _guard_fields(out, result, always=False)
     _outgoing_summary(out, result, outgoing)
     return mask_players(out)
 
@@ -764,6 +796,7 @@ _HANDLERS = {
     "live_watch": live_watch,
     "live_verify": live_verify,
     "live_refresh_script": live_refresh_script,
+    "live_observe": live_observe,
 }
 
 

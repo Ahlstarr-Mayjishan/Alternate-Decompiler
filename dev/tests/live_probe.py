@@ -262,7 +262,7 @@ class StaticWorkspaceTests(unittest.TestCase):
             index = GameRefIndex(export, fast=True)
             try:
                 for name, args in (("live_inspect", {"path": "ReplicatedStorage"}), ("live_watch", {"remote": "Action"}),
-                                   ("live_verify", {}), ("live_refresh_script", {"name": "Sender"})):
+                                   ("live_verify", {}), ("live_refresh_script", {"name": "Sender"}), ("live_observe", {"on": True})):
                     result = live_probe.dispatch(name, holder, index, args)
                     self.assertFalse(result["ok"], name)
                     self.assertIn("live agent not available: run Potassium Live.luau and point --mcp at the live output folder", result["error"])
@@ -339,6 +339,54 @@ class ToolTests(Base):
         self.assertTrue(any("extra args beyond handler params" in note for note in result["targets"][0]["agreement"]))
         bad = live_probe.dispatch("live_watch", holder, holder.index, {"targets": [{"path": "x", "kind": "nope"}]})
         self.assertFalse(bad["ok"])
+
+    def test_live_observe_round_trip_status_and_guard_fields(self):
+        status = {"active": True, "supported": True, "observed": 12, "skippedNoListener": 3, "events": 99, "linesWritten": 5,
+                  "droppedByCap": 0, "lastFlush": 4, "atCap": False}
+        calls = []
+
+        def observe(args):
+            calls.append(dict(args))
+            if "on" in args and status["supported"]:
+                status["active"] = args["on"]
+            return {"result": dict(status)}
+
+        agent = self.start_agent({"observe": observe})
+        holder = self.holder()
+        on = live_probe.dispatch("live_observe", holder, holder.index, {"on": True})
+        self.assertTrue(on["ok"], on)
+        self.assertEqual((on["active"], on["observed"], on["skippedNoListener"], on["events"], on["lastFlush"]), (True, 12, 3, 99, 4))
+        self.assertEqual(calls[-1], {"on": True})
+        off = live_probe.dispatch("live_observe", holder, holder.index, {"on": False})
+        self.assertEqual((off["active"], calls[-1]), (False, {"on": False}))
+        only = live_probe.dispatch("live_observe", holder, holder.index, {"on": False, "status_only": True})
+        self.assertEqual(calls[-1], {})  # status_only never changes the observer
+        self.assertTrue(only["ok"])
+        none = live_probe.dispatch("live_observe", holder, holder.index, {})
+        self.assertEqual(calls[-1], {})
+        self.assertEqual(self.leftovers(), [])
+        status.update(supported=False, active=False, reason="getconnections unavailable")
+        un = live_probe.dispatch("live_observe", holder, holder.index, {"on": True})
+        self.assertEqual((un["supported"], un["active"]), (False, False))
+        self.assertIn("getconnections", un["note"])
+        # heartbeat carries the observer status into get_live_status.agent
+        doc = json.loads((agent.dir / "agent.json").read_text(encoding="utf-8"))
+        doc["observe"] = {"active": True, "observed": 2}
+        (agent.dir / "agent.json").write_text(json.dumps(doc), encoding="utf-8")
+        self.assertEqual(live_probe.agent_status(holder)["observe"], {"active": True, "observed": 2})
+        # live_watch exposes the agent's queue-guard report
+        agent.handlers["watch"] = lambda a: {"result": {"seconds": 1, "skippedNoListener": 4, "note": "skipped 4 remote(s) with no existing listener (queue guard)",
+                                                         "targets": []}}
+        sweep = live_probe.dispatch("live_watch", holder, holder.index, {"remote": "*"})
+        self.assertEqual(sweep["skippedNoListener"], 4)
+        self.assertIn("queue guard", sweep["note"])
+        self.assertIn("type-only argShape", sweep["note"])
+        one = live_probe.dispatch("live_watch", holder, holder.index, {"targets": [{"path": "ReplicatedStorage/Remotes/Action", "kind": "event"}]})
+        self.assertEqual((one["skippedNoListener"], "queue guard" in one["note"]), (4, True))
+        agent.handlers["watch"] = lambda a: {"result": {"seconds": 1, "targets": []}}
+        quiet = live_probe.dispatch("live_watch", holder, holder.index, {"targets": [{"path": "ReplicatedStorage/Remotes/Action", "kind": "event"}]})
+        self.assertNotIn("skippedNoListener", quiet)
+        self.assertNotIn("note", quiet)
 
     def test_live_verify_set_logic(self):
         runtime = [
@@ -529,7 +577,11 @@ class McpWiringTests(unittest.TestCase):
         self.assertEqual(tuple(t["name"] for t in mcp.MCP_TOOLS), render.MCP_VISIBLE_TOOLS)
         live_tools = [t for t in mcp.MCP_TOOLS if t["name"].startswith("live_")]
         self.assertEqual(tuple(t["name"] for t in live_tools), live_probe.LIVE_TOOL_NAMES)
-        self.assertLessEqual(len(live_tools), 4)
+        self.assertLessEqual(len(live_tools), 5)
+        observe = next(t for t in live_tools if t["name"] == "live_observe")
+        self.assertEqual(set(observe["inputSchema"]["properties"]), {"on", "status_only"})
+        self.assertEqual(observe["inputSchema"]["properties"]["on"]["type"], "boolean")
+        self.assertNotIn("required", observe["inputSchema"])
         for tool in live_tools:
             self.assertLess(len(tool["description"]), 330)
             self.assertTrue(tool["annotations"]["readOnlyHint"])

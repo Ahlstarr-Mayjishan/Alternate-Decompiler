@@ -44,6 +44,7 @@ MCP_VISIBLE_TOOLS = (
     "live_watch",
     "live_verify",
     "live_refresh_script",
+    "live_observe",
 )
 
 

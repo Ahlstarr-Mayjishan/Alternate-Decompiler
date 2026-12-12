@@ -448,6 +448,17 @@ _LIVE_TOOLS = [
             },
         },
     },
+    {
+        "name": "live_observe",
+        "description": "Live probe: passive observer of server->client remote argument TYPES (never values) while the user plays. on=true/false switches it; status_only reads {active, supported, observed, skippedNoListener, events, linesWritten, droppedByCap, lastFlush}. Connects only to remotes the game already listens to.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "on": {"type": "boolean", "description": "true starts the observer (needs executor getconnections), false stops it and flushes the final evidence."},
+                "status_only": {"type": "boolean", "default": False, "description": "Only report the observer status; change nothing."},
+            },
+        },
+    },
 ]
 
 # Visible tools: everything not folded into a composite, plus the composites. Folded names stay callable (deprecated aliases).

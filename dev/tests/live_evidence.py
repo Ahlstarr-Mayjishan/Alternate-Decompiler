@@ -251,12 +251,41 @@ class SweepAndAgentContractTests(probe_tests.Base):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("OUTGOING_OK", r.stdout)
 
+    def run_observer_harness(self):
+        luau = shutil.which("luau")
+        if not luau:
+            self.skipTest("luau CLI not installed")
+        text = LUAU.read_text(encoding="utf-8")
+        evidence = text.split("-- EVIDENCE-BEGIN")[1].split("-- EVIDENCE-END")[0]
+        observe = text.split("-- OBSERVE-BEGIN")[1].split("-- OBSERVE-END")[0]
+        script = OBSERVE_HEAD + evidence + observe + OBSERVE_BODY
+        with tempfile.TemporaryDirectory(prefix="observe-") as d:
+            path = Path(d) / "t.luau"
+            path.write_text(script, encoding="utf-8")
+            r = subprocess.run([luau, str(path)], capture_output=True, text=True, encoding="utf-8", timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("OBSERVE_OK", r.stdout)
+        return r.stdout
+
+    def test_observer_harness_guard_flush_and_delta_compaction(self):
+        out = self.run_observer_harness()
+        lines = [json.loads(l[5:]) for l in out.splitlines() if l.startswith("LINE ")]
+        fired = int(next(l for l in out.splitlines() if l.startswith("FIRED "))[6:])
+        self.assertEqual(len(lines), 4)  # new tag, new tag, 300 s re-line, forced final line; nothing else
+        self.assertTrue(all(l["direction"] == "S->C" and l["path"] == "ReplicatedStorage/Remotes/Action" for l in lines))
+        merged = live.compact_evidence(lines)
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["count"], fired)  # delta lines sum to every event the handler saw
+        self.assertEqual(merged[0]["arities"], [1, 2])
+        self.assertEqual(merged[0]["types"], ["boolean|string", "number"])
+        self.assertNotIn("session", json.dumps(merged))
+
     def test_agent_contract(self):
         text = LUAU.read_text(encoding="utf-8")
         self.assertEqual(text, LUAU_COPY.read_text(encoding="utf-8"))
         self.assertNotIn("\r", text)
         for needle in ('targets == "all"', "evidence.partial.jsonl", '"S->C"', '"C->S"', "appendfile", "capBytes = 2 * 1024 * 1024",
-                       "maskText(safeJsonString(path, 400))", "OUTGOING-HOOK-BEGIN", "checkcaller()", "table.pack(...)", "ctx.original(self, ...)", "CORE_ROOTS[service.Name]", "RobloxReplicatedStorage", "clampInt(args.seconds, 1, sweep and 30 or 15"):
+                       "maskText(safeJsonString(path, 400))", "OUTGOING-HOOK-BEGIN", "checkcaller()", "table.pack(...)", "ctx.original(self, ...)", "CORE_ROOTS[service.Name]", "RobloxReplicatedStorage", "clampInt(args.seconds, 1, sweep and 30 or 15", "OBSERVE-BEGIN", "EVIDENCE-BEGIN", "OBSERVE.check(instance)", "skippedNoListener = skippedNoListener", "PROBES.observe", "options.Observe == true", "getconnections"):
             self.assertIn(needle, text)
 
 
@@ -336,6 +365,163 @@ local orig = hookmetamethod(nil, "__namecall", hook)
 assert(installed == hook and type(orig) == "function")
 assert(pcall(hookmetamethod, nil, "__namecall", orig) and installed == orig, "restore failed")
 print("OUTGOING_OK")
+"""
+
+
+OBSERVE_HEAD = """
+local root = "AHL Live/test"
+local session = "s1"
+local function try(fn, ...) local ok, a = pcall(fn, ...) if ok then return a end return nil end
+local function safeJsonString(v) return tostring(v or "") end
+local function maskText(t) return t end
+local fs = {}
+function isfile(p) return fs[p] ~= nil end
+function readfile(p) return fs[p] end
+function appendfile(p, t) fs[p] = (fs[p] or "") .. t end
+local function encode(v)
+	local t = type(v)
+	if t == "string" then return '"' .. v .. '"' end
+	if t == "number" or t == "boolean" then return tostring(v) end
+	if t ~= "table" then return "null" end
+	if #v > 0 or next(v) == nil then
+		local out = {}
+		for i, x in ipairs(v) do out[i] = encode(x) end
+		return "[" .. table.concat(out, ",") .. "]"
+	end
+	local keys = {}
+	for k in pairs(v) do table.insert(keys, k) end
+	table.sort(keys)
+	local out = {}
+	for _, k in ipairs(keys) do table.insert(out, encode(k) .. ":" .. encode(v[k])) end
+	return "{" .. table.concat(out, ",") .. "}"
+end
+local HttpService = { JSONEncode = function(_, v) return encode(v) end }
+local state = { stopped = false }
+local watchActive = false
+local knownRemotes = {}
+local function refreshPlayerNames() end
+local function maskedPath(i) return i.path end
+task = { wait = function() end }
+local function newSignal()
+	local signal = { conns = {} }
+	function signal:Connect(fn)
+		local conn = { fn = fn }
+		function conn:Disconnect()
+			local at = table.find(signal.conns, conn)
+			if at then table.remove(signal.conns, at) end
+		end
+		table.insert(signal.conns, conn)
+		return conn
+	end
+	return signal
+end
+local function fire(signal, ...)
+	for _, conn in ipairs(table.clone(signal.conns)) do conn.fn(...) end
+end
+local realGetconnections = function(signal) return table.clone(signal.conns) end
+getconnections = realGetconnections
+local function newRemote(path)
+	return { ClassName = "RemoteEvent", path = path, Parent = {}, OnClientEvent = newSignal() }
+end
+"""
+
+OBSERVE_BODY = """
+local now = 0
+OBSERVE.clock = function() return now end
+local remote = newRemote("ReplicatedStorage/Remotes/Action")
+knownRemotes[remote] = true
+local fired = 0
+local function send(...) fire(remote.OnClientEvent, ...) end
+local function status() return OBSERVE.status() end
+local function lineCount() return select(2, string.gsub(fs[EVIDENCE.file] or "", "\\n", "")) end
+
+-- 1. no connection while nobody listens (connecting would drain the engine queue)
+local st = OBSERVE.setOn(true)
+assert(st.active and st.supported, "not active")
+OBSERVE.tick()
+assert(#remote.OnClientEvent.conns == 0, "connected to an unlistened remote")
+assert(status().observed == 0 and status().skippedNoListener == 1, "skipped count")
+assert(OBSERVE.check(remote) == "none", "check none")
+
+-- 2. connects once the game listens
+local gameConn = remote.OnClientEvent:Connect(function() end)
+assert(OBSERVE.check(remote) == "listening", "check listening")
+OBSERVE.tick()
+assert(#remote.OnClientEvent.conns == 2 and status().observed == 1 and status().skippedNoListener == 0, "no connect")
+assert(OBSERVE.check(remote) == "listening", "own connection must not count as a listener")
+send("a", 1); fired += 1
+assert(status().events == 1, "event count")
+
+-- 3. disconnects when the game listener goes away; reconnects when it returns
+gameConn:Disconnect()
+OBSERVE.tick()
+assert(#remote.OnClientEvent.conns == 0 and status().observed == 0, "did not disconnect")
+assert(OBSERVE.check(remote) == "none", "own connection counted after disconnect")
+gameConn = remote.OnClientEvent:Connect(function() end)
+OBSERVE.tick()
+assert(#remote.OnClientEvent.conns == 2 and status().observed == 1, "no reconnect")
+
+-- 4. flush rules (injected clock): new tag -> line; unchanged -> no line before 300 s; new tag/arity -> line
+send("a", 2); fired += 1
+now = 10; OBSERVE.tick()
+assert(lineCount() == 0, "flushed before 30 s")
+now = 31; OBSERVE.tick()
+assert(lineCount() == 1, "no line for a new tag")
+send("b", 3); fired += 1  -- same tags/arity as the line: nothing new
+now = 62; OBSERVE.tick()
+assert(lineCount() == 1, "unchanged remote rewritten before 300 s")
+send(true); fired += 1  -- new tag in slot 1 and a new arity
+now = 93; OBSERVE.tick()
+assert(lineCount() == 2, "no line for expanded types")
+send(true); fired += 1
+now = 130; OBSERVE.tick()
+assert(lineCount() == 2, "rewrote before 300 s")
+now = 400; OBSERVE.tick()
+assert(lineCount() == 3, "no 300 s re-line")
+now = 440; OBSERVE.tick()
+assert(lineCount() == 3, "idle remote rewritten")
+assert(status().linesWritten == 3 and status().lastFlush == 0, "status after flush")
+
+-- 5. cap: lines that do not fit are counted, not written
+send("c", 4); fired += 1
+local capBefore = EVIDENCE.capBytes
+EVIDENCE.capBytes = EVIDENCE.bytes + 5
+now = 500; OBSERVE.flush(true)
+assert(status().droppedByCap == 1 and lineCount() == 3, "cap not respected")
+EVIDENCE.capBytes = capBefore
+fired -= 1  -- that event was dropped by the cap, so it is not part of any line
+
+-- 6. final flush on off writes pending counts, disconnects everything
+send("d", 5); fired += 1
+local off = OBSERVE.setOn(false)
+assert(not off.active and lineCount() == 4, "final flush")
+assert(#remote.OnClientEvent.conns == 1, "observer connection left behind")
+
+-- 7. unsupported without getconnections: nothing connected
+getconnections = nil
+local un = OBSERVE.setOn(true)
+assert(un.supported == false and un.active == false and un.reason, "unsupported status")
+OBSERVE.tick()
+assert(#remote.OnClientEvent.conns == 1, "connected without getconnections")
+assert(OBSERVE.check(remote) == "unavailable")
+assert(OBSERVE.guardNote(0, true):find("guard unavailable"))
+getconnections = realGetconnections
+assert(OBSERVE.guardNote(3, false):find("skipped 3"))
+assert(OBSERVE.guardNote(0, false) == nil)
+
+-- 8. a watch connection does not hide a missing game listener from the observer's own count, and dead remotes are pruned
+gameConn:Disconnect()
+OBSERVE.setOn(true)
+OBSERVE.tick()
+assert(status().observed == 0)
+remote.Parent = nil
+OBSERVE.tick(); OBSERVE.flush(true)
+assert(status().skippedNoListener == 0, "dead remote still waiting")
+OBSERVE.setOn(false)
+
+print("FIRED " .. fired)
+for line in string.gmatch(fs[EVIDENCE.file], "[^\\n]+") do print("LINE " .. line) end
+print("OBSERVE_OK")
 """
 
 

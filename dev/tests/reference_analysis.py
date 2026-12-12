@@ -790,7 +790,7 @@ return {}
         proc = subprocess.run([sys.executable, str(query_script), "mcp", str(self.fixture.root)], input=stdin_jsonl, capture_output=True, text=True, check=True)
         responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
         self.assertEqual([r["id"] for r in responses], [1, 2, 3, 4, 5])
-        self.assertEqual(len(responses[1]["result"]["tools"]), 24)
+        self.assertEqual(len(responses[1]["result"]["tools"]), 25)
         self.assertIn("DoSwing", responses[2]["result"]["content"][0]["text"])
         self.assertIn("Game Brain", responses[4]["result"]["contents"][0]["text"])
 
@@ -1488,7 +1488,7 @@ return {}
         self.assertEqual(cls_res["count"], 1)
         # Still never needed to deserialize graph.json!
         self.assertFalse(fast_idx._full_loaded)
-        self.assertEqual(len(MCP_TOOLS), 24)
+        self.assertEqual(len(MCP_TOOLS), 25)
         if fast_idx._db:
             fast_idx._db.close()
 
@@ -2313,7 +2313,7 @@ return Sched
         old = {r["id"]: r for r in self._mcp_session(self.fixture.root, [], protocol="1999-01-01")}
         self.assertEqual(old[1]["result"]["protocolVersion"], "2025-11-25")
         tools = out[2]["result"]["tools"]
-        self.assertEqual(len(tools), 24)
+        self.assertEqual(len(tools), 25)
         self.assertTrue(all(t["annotations"]["readOnlyHint"] is True for t in tools))
         self.assertEqual([p["name"] for p in out[3]["result"]["prompts"]], ["audit-anticheat", "onboard-game", "patch-diff", "reverse-feature"])
         text = out[4]["result"]["messages"][0]["content"]["text"]

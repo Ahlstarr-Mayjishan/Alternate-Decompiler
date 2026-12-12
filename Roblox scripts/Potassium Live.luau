@@ -5,6 +5,7 @@
 -- Options: getgenv().__AHL_LIVE_OPTIONS = {Root="AHL Live/mygame", WebSocketUrl="ws://127.0.0.1:47831",
 --   PollSeconds=2, BudgetSeconds=1.5, DumpBytecodeOnFailure=true, Probes=true, ProbeBudgetSeconds=1.5}
 -- Probes  : read-only mailbox <Root>/probe (inspect/module/remotes/watch/refresh), see dev/LIVE-MODE.md
+-- Observe : Observe=true (or probe `observe {on}`) passively counts S->C remote arg TYPES while you play, see dev/LIVE-MODE.md
 -- Control : getgenv().__AHL_LIVE.Stop() / .Stats()
 local env = getfenv()
 if type(getgenv) == "function" then
@@ -88,6 +89,7 @@ local state = {
 local connections = {}
 local known = {} -- [Instance] = { id, rev, hash }
 local knownRemotes = {}
+local observeStatusFn = nil -- set by the observer block; read by writeStatus
 local queue, queued = {}, {}
 local buffer, remoteBuffer = {}, {}
 local nextIndex, nextRemoteIndex, nextLiveId = 0, 0, 0
@@ -198,6 +200,12 @@ local function writeStatus()
 		remotes = state.remotes,
 		queue = #queue,
 	}
+	if observeStatusFn then
+		local okObserve, observe = pcall(observeStatusFn)
+		if okObserve then
+			payload.observe = observe
+		end
+	end
 	pcall(writefile, root .. "/live-status.json", HttpService:JSONEncode(payload))
 	return payload
 end
@@ -829,6 +837,7 @@ end
 
 -- Persisted live evidence: per remote and direction, TYPES ONLY (never values), appended to <root>/evidence.partial.jsonl.
 -- The receiver compacts it into stage/live-evidence.json and the analyzer fuses it into the next generation's protocol.
+-- EVIDENCE-BEGIN
 local EVIDENCE = {
 	file = root .. "/evidence.partial.jsonl",
 	capBytes = 2 * 1024 * 1024,
@@ -969,6 +978,7 @@ function EVIDENCE.flush(records)
 	local ok, written = pcall(EVIDENCE.append, lines)
 	return ok and written or 0
 end
+-- EVIDENCE-END
 
 local function recordCall(record, packed)
 	record.count += 1
@@ -1278,6 +1288,495 @@ function OUTGOING.newRecord()
 end
 -- OUTGOING-HOOK-END
 
+-- Budgeted discovery of client-visible remotes (engine containers skipped, Workspace last). Shared by the watch sweep and
+-- the passive observer. Returns found, discovered (all matches seen), truncated.
+local function scanRemotes(b, includeFunctions, max)
+	local found, discovered, truncated = {}, 0, false
+	local function scan(container)
+		for _, candidate in ipairs(try(container.GetDescendants, container) or {}) do
+			if over(b) then
+				truncated = true
+				return
+			end
+			local class = candidate.ClassName
+			if
+				class == "RemoteEvent"
+				or class == "UnreliableRemoteEvent"
+				or (includeFunctions and class == "RemoteFunction")
+			then
+				discovered += 1
+				if #found >= max then
+					truncated = true
+					return
+				end
+				table.insert(found, candidate)
+			end
+		end
+	end
+	local services = {}
+	for _, service in ipairs(game:GetChildren()) do
+		if not CORE_ROOTS[service.Name] and service.Name ~= "RobloxReplicatedStorage" then
+			table.insert(services, service)
+		end
+	end
+	table.sort(services, function(x, y)
+		local xw, yw = x.ClassName == "Workspace", y.ClassName == "Workspace"
+		if xw ~= yw then
+			return yw
+		end
+		return x.Name < y.Name
+	end)
+	for _, service in ipairs(services) do
+		if truncated then
+			break
+		end
+		scan(service)
+	end
+	return found, discovered, truncated
+end
+
+-- OBSERVE-BEGIN
+-- Passive server->client observer (Observe=true, or probe `observe {on}`). TYPES ONLY, never values; never outgoing.
+-- Queue hazard: Roblox queues RemoteEvent.OnClientEvent events that arrive while the signal has no connection, and the
+-- first connection drains that queue. An observer that connects first would steal the game's queued events. So we
+-- connect ONLY to a remote that already has a listener that is not ours (getconnections), and disconnect again when
+-- ours is the only one left. Without getconnections nothing is connected (`supported=false`).
+local OBSERVE = {
+	maxRemotes = 400, -- connected at the same time
+	maxCandidates = 3000, -- tracked (connected or waiting for a game listener)
+	flushEvery = 30, -- seconds between flush passes
+	reflushAfter = 300, -- seconds before an unchanged remote gets another delta line
+	tickBudget = 0.5, -- compute seconds per tick (yields every 25 remotes)
+	rediscoverEvery = 600,
+	maxKnown = 200, -- cumulative tags/arities remembered per remote
+	interval = 1,
+	clock = os.clock,
+	active = false,
+	gen = 0,
+	ticking = false,
+	cursor = 0,
+	nextDiscover = 0,
+	flushAt = 0,
+	list = {},
+	byInstance = {}, -- [Instance] = record | false (not an event remote)
+	stats = { observed = 0, events = 0, linesWritten = 0, droppedByCap = 0 },
+}
+
+function OBSERVE.supported()
+	return type(getconnections) == "function"
+end
+
+-- Number of connections on a signal, or nil when it cannot be read.
+function OBSERVE.total(signal)
+	if type(getconnections) ~= "function" then
+		return nil
+	end
+	local ok, list = pcall(getconnections, signal)
+	if not ok or type(list) ~= "table" then
+		return nil
+	end
+	return #list
+end
+
+function OBSERVE.signalOf(instance)
+	local ok, signal = pcall(function()
+		return instance.OnClientEvent
+	end)
+	if ok and signal ~= nil then
+		return signal
+	end
+	return nil
+end
+
+function OBSERVE.ownConnections(instance)
+	local rec = OBSERVE.byInstance[instance]
+	if rec and rec.conn and rec.listed then
+		return 1
+	end
+	return 0
+end
+
+-- "listening" (a connection that is not ours exists), "none" (nobody listens: connecting would steal the queue) or
+-- "unavailable" (getconnections missing or failing).
+function OBSERVE.check(instance)
+	local signal = OBSERVE.signalOf(instance)
+	local total = signal ~= nil and OBSERVE.total(signal) or nil
+	if total == nil then
+		return "unavailable"
+	end
+	if total - OBSERVE.ownConnections(instance) >= 1 then
+		return "listening"
+	end
+	return "none"
+end
+
+function OBSERVE.guardNote(skipped, unavailable)
+	if unavailable then
+		return "queue guard unavailable (getconnections missing): connected without a listener check, queued events may have been consumed"
+	end
+	if skipped > 0 then
+		return "skipped " .. tostring(skipped) .. " remote(s) with no existing listener (queue guard)"
+	end
+	return nil
+end
+
+function OBSERVE.register(instance)
+	if OBSERVE.byInstance[instance] ~= nil then
+		return
+	end
+	local class = try(function()
+		return instance.ClassName
+	end)
+	if class ~= "RemoteEvent" and class ~= "UnreliableRemoteEvent" then
+		OBSERVE.byInstance[instance] = false
+		return
+	end
+	if #OBSERVE.list >= OBSERVE.maxCandidates then
+		return
+	end
+	local stats = OBSERVE.stats
+	local rec = {
+		instance = instance,
+		class = class,
+		path = maskedPath(instance),
+		ev = EVIDENCE.new(),
+		known = { n = 0, set = {} },
+		conn = nil,
+		listed = false,
+		lastLine = nil,
+		dead = false,
+	}
+	-- Signal handler: a counter plus the type tags, nothing else (no I/O, no yield, no decompile).
+	rec.handler = function(...)
+		stats.events += 1
+		pcall(EVIDENCE.note, rec.ev, table.pack(...))
+	end
+	OBSERVE.byInstance[instance] = rec
+	table.insert(OBSERVE.list, rec)
+end
+
+function OBSERVE.disconnect(rec)
+	local conn = rec.conn
+	if conn then
+		rec.conn = nil
+		rec.listed = false
+		OBSERVE.stats.observed = math.max(OBSERVE.stats.observed - 1, 0)
+		pcall(function()
+			conn:Disconnect()
+		end)
+	end
+end
+
+function OBSERVE.instanceAlive(instance)
+	local ok, parent = pcall(function()
+		return instance.Parent
+	end)
+	return ok and parent ~= nil
+end
+
+function OBSERVE.tryConnect(rec)
+	if rec.conn or rec.dead or OBSERVE.stats.observed >= OBSERVE.maxRemotes then
+		return false
+	end
+	local signal = OBSERVE.signalOf(rec.instance)
+	local before = signal ~= nil and OBSERVE.total(signal) or nil
+	if before == nil or before < 1 then
+		return false
+	end
+	local ok, conn = pcall(function()
+		return signal:Connect(rec.handler)
+	end)
+	if not ok or conn == nil then
+		return false
+	end
+	rec.conn = conn
+	OBSERVE.stats.observed += 1
+	-- Some executors do not list their own connections: learn it once, so recheck counts foreign ones correctly.
+	local after = OBSERVE.total(signal)
+	rec.listed = after ~= nil and after > before
+	return true
+end
+
+-- Disconnects when the game no longer listens (ours is the only connection left) or the remote is gone.
+function OBSERVE.recheck(rec)
+	if not OBSERVE.instanceAlive(rec.instance) then
+		rec.dead = true
+		OBSERVE.disconnect(rec)
+		return
+	end
+	local signal = OBSERVE.signalOf(rec.instance)
+	local total = signal ~= nil and OBSERVE.total(signal) or nil
+	if total == nil or total - (rec.listed and 1 or 0) < 1 then
+		OBSERVE.disconnect(rec)
+	end
+end
+
+function OBSERVE.expanded(rec)
+	local known, ev = rec.known, rec.ev
+	if known.n >= OBSERVE.maxKnown then
+		return false
+	end
+	for _, arity in ipairs(ev.arities) do
+		if not known.set["#" .. tostring(arity)] then
+			return true
+		end
+	end
+	for index, slot in pairs(ev.slots) do
+		for tag in pairs(slot.tags) do
+			if not known.set[tostring(index) .. ":" .. tag] then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+function OBSERVE.remember(rec)
+	local known, ev = rec.known, rec.ev
+	local function add(key)
+		if not known.set[key] and known.n < OBSERVE.maxKnown then
+			known.set[key] = true
+			known.n += 1
+		end
+	end
+	for _, arity in ipairs(ev.arities) do
+		add("#" .. tostring(arity))
+	end
+	for index, slot in pairs(ev.slots) do
+		for tag in pairs(slot.tags) do
+			add(tostring(index) .. ":" .. tag)
+		end
+	end
+end
+
+-- Writes delta lines through EVIDENCE.append (2 MB cap respected). A remote gets a line when its type info expanded
+-- since its last line, or when it has unflushed counts and reflushAfter seconds passed. force = write every pending count.
+function OBSERVE.flush(force)
+	local stats = OBSERVE.stats
+	local now = OBSERVE.clock()
+	if not force and now - OBSERVE.flushAt < OBSERVE.flushEvery then
+		return 0
+	end
+	OBSERVE.flushAt = now
+	stats.lastFlush = now
+	local picked, lines, masked, anyDead = {}, {}, false, false
+	for _, rec in ipairs(OBSERVE.list) do
+		anyDead = anyDead or rec.dead
+		if rec.ev.count > 0 then
+			local due = force
+				or rec.dead
+				or OBSERVE.expanded(rec)
+				or (rec.lastLine ~= nil and now - rec.lastLine >= OBSERVE.reflushAfter)
+			if due then
+				if not masked then
+					refreshPlayerNames()
+					masked = true
+				end
+				local ok, line = pcall(EVIDENCE.line, rec.path, rec.class, "S->C", rec.ev)
+				if ok then
+					table.insert(lines, line)
+					table.insert(picked, rec)
+				end
+			end
+		end
+	end
+	local written = 0
+	if #lines > 0 then
+		local ok, count = pcall(EVIDENCE.append, lines)
+		written = ok and count or 0
+		for index, rec in ipairs(picked) do
+			if index <= written then
+				OBSERVE.remember(rec)
+				rec.lastLine = now
+				stats.linesWritten += 1
+			else
+				stats.droppedByCap += 1
+			end
+			rec.ev = EVIDENCE.new() -- delta semantics: the receiver sums counts and unions types
+		end
+	end
+	if anyDead then
+		local keep = {}
+		for _, rec in ipairs(OBSERVE.list) do
+			if rec.dead then
+				OBSERVE.byInstance[rec.instance] = nil
+			else
+				table.insert(keep, rec)
+			end
+		end
+		OBSERVE.list = keep
+	end
+	return written
+end
+
+function OBSERVE.status()
+	local stats = OBSERVE.stats
+	local pending = 0
+	for _, rec in ipairs(OBSERVE.list) do
+		if not rec.conn and not rec.dead then
+			pending += 1
+		end
+	end
+	local out = {
+		active = OBSERVE.active,
+		supported = OBSERVE.supported(),
+		observed = stats.observed,
+		skippedNoListener = pending,
+		events = stats.events,
+		linesWritten = stats.linesWritten,
+		droppedByCap = stats.droppedByCap,
+		atCap = stats.observed >= OBSERVE.maxRemotes,
+	}
+	if stats.lastFlush then
+		out.lastFlush = math.max(math.floor(OBSERVE.clock() - stats.lastFlush), 0)
+	end
+	if not out.supported then
+		out.reason = "getconnections unavailable: nothing is connected (queue guard)"
+	end
+	return out
+end
+
+function OBSERVE.step()
+	local gen, started = OBSERVE.gen, OBSERVE.clock()
+	local function alive()
+		return OBSERVE.active and OBSERVE.gen == gen and not state.stopped
+	end
+	local function spent()
+		return OBSERVE.clock() - started >= OBSERVE.tickBudget
+	end
+	if not watchActive then
+		if OBSERVE.discover and started >= OBSERVE.nextDiscover then
+			OBSERVE.nextDiscover = started + OBSERVE.rediscoverEvery
+			local found = OBSERVE.discover()
+			if not alive() then
+				return
+			end
+			for _, instance in ipairs(found or {}) do
+				if OBSERVE.byInstance[instance] == nil then
+					refreshPlayerNames()
+					OBSERVE.register(instance)
+				end
+			end
+		end
+		local refreshed = false
+		for instance in pairs(knownRemotes) do
+			if OBSERVE.byInstance[instance] == nil then
+				if not refreshed then
+					refreshPlayerNames()
+					refreshed = true
+				end
+				OBSERVE.register(instance)
+			end
+		end
+		-- Connected remotes are always rechecked: a lingering connection after the game disconnected would eat events.
+		local list, visited = OBSERVE.list, 0
+		for _, rec in ipairs(list) do
+			if rec.conn and not rec.dead then
+				OBSERVE.recheck(rec)
+				visited += 1
+				if visited % 25 == 0 then
+					task.wait()
+					if not alive() then
+						return
+					end
+				end
+			end
+		end
+		-- Waiting remotes: round robin inside the remaining budget (a game listener may have appeared).
+		local count, cursor, checked = #list, OBSERVE.cursor, 0
+		while checked < count and not spent() do
+			cursor = cursor % count + 1
+			checked += 1
+			local rec = list[cursor]
+			if rec and not rec.conn and not rec.dead then
+				if OBSERVE.instanceAlive(rec.instance) then
+					OBSERVE.tryConnect(rec)
+				else
+					rec.dead = true
+				end
+				if checked % 25 == 0 then
+					task.wait()
+					if not alive() then
+						return
+					end
+				end
+			end
+		end
+		OBSERVE.cursor = cursor
+	end
+	if alive() then
+		OBSERVE.flush(false)
+	end
+end
+
+function OBSERVE.tick()
+	if OBSERVE.ticking or not OBSERVE.active or state.stopped then
+		return
+	end
+	OBSERVE.ticking = true
+	pcall(OBSERVE.step)
+	OBSERVE.ticking = false
+end
+
+function OBSERVE.setOn(on)
+	if on then
+		if OBSERVE.active or not OBSERVE.supported() then
+			return OBSERVE.status()
+		end
+		local stats = OBSERVE.stats
+		stats.observed, stats.events, stats.linesWritten, stats.droppedByCap, stats.lastFlush = 0, 0, 0, 0, nil
+		OBSERVE.list, OBSERVE.byInstance = {}, {}
+		OBSERVE.cursor, OBSERVE.nextDiscover = 0, 0
+		OBSERVE.flushAt = OBSERVE.clock()
+		OBSERVE.gen += 1
+		OBSERVE.active = true
+	elseif OBSERVE.active then
+		pcall(OBSERVE.flush, true) -- final flush while the records still exist
+		OBSERVE.active = false
+		OBSERVE.gen += 1
+		for _, rec in ipairs(OBSERVE.list) do
+			OBSERVE.disconnect(rec)
+		end
+		OBSERVE.list, OBSERVE.byInstance = {}, {}
+	end
+	return OBSERVE.status()
+end
+-- OBSERVE-END
+
+OBSERVE.discover = function()
+	local found = scanRemotes(newBudget(PROBE_BUDGET), false, OBSERVE.maxCandidates)
+	return found
+end
+observeStatusFn = OBSERVE.status
+
+PROBES.observe = function(args)
+	if args.on == true then
+		OBSERVE.setOn(true)
+		OBSERVE.tick()
+	elseif args.on == false then
+		OBSERVE.setOn(false)
+	end
+	return OBSERVE.status()
+end
+
+task.spawn(function()
+	while not state.stopped do
+		OBSERVE.tick()
+		local waited = 0
+		while waited < OBSERVE.interval and not state.stopped do
+			task.wait(0.25)
+			waited += 0.25
+		end
+	end
+end)
+
+if options.Observe == true then
+	local status = OBSERVE.setOn(true)
+	if not status.active then
+		print("[AHL Live] observe: unsupported (" .. tostring(status.reason) .. ")")
+	end
+end
+
 PROBES.watch = function(args, b)
 	if watchActive then
 		error("another watch is running", 0)
@@ -1296,6 +1795,7 @@ PROBES.watch = function(args, b)
 	local outgoing = args.outgoing == true
 	local sweepMax = clampInt(args.max, 1, 400, 400)
 	local discovered, sweepTruncated = 0, false
+	local skippedNoListener, guardUnavailable, connectedSignals = 0, false, 0
 	watchActive = true
 	local conns, records, outgoingByRemote = {}, {}, {}
 	local hookInstalled = false
@@ -1312,63 +1812,35 @@ PROBES.watch = function(args, b)
 	local ok, failure = pcall(function()
 		if sweep then
 			-- Budgeted discovery of every client-visible remote event (engine containers skipped, Workspace last).
-			local found = {}
-			local function scan(container)
-				for _, candidate in ipairs(try(container.GetDescendants, container) or {}) do
-					if over(b) then
-						sweepTruncated = true
-						return
-					end
-					local class = candidate.ClassName
-					if
-						class == "RemoteEvent"
-						or class == "UnreliableRemoteEvent"
-						or (outgoing and class == "RemoteFunction")
-					then
-						discovered += 1
-						if #found >= sweepMax then
-							sweepTruncated = true
-							return
-						end
-						table.insert(found, candidate)
-					end
-				end
-			end
-			local services = {}
-			for _, service in ipairs(game:GetChildren()) do
-				if not CORE_ROOTS[service.Name] and service.Name ~= "RobloxReplicatedStorage" then
-					table.insert(services, service)
-				end
-			end
-			table.sort(services, function(x, y)
-				local xw, yw = x.ClassName == "Workspace", y.ClassName == "Workspace"
-				if xw ~= yw then
-					return yw
-				end
-				return x.Name < y.Name
-			end)
-			for _, service in ipairs(services) do
-				if sweepTruncated then
-					break
-				end
-				scan(service)
-			end
+			local found
+			found, discovered, sweepTruncated = scanRemotes(b, outgoing, sweepMax)
 			for _, instance in ipairs(found) do
-				local record = newRecord()
-				record.kind = "event"
-				record.path = maskedPath(instance)
-				record.className = instance.ClassName
-				table.insert(records, record)
-				if instance.ClassName ~= "RemoteFunction" then
-					table.insert(
-						conns,
-						instance.OnClientEvent:Connect(function(...)
-							record.count += 1
-							pcall(EVIDENCE.note, record.ev, table.pack(...))
-						end)
-					)
+				-- Queue guard: connect only where the game already listens (see OBSERVE).
+				local isEvent = instance.ClassName ~= "RemoteFunction"
+				local verdict = isEvent and OBSERVE.check(instance) or "listening"
+				if verdict == "none" then
+					skippedNoListener += 1
+				elseif verdict == "unavailable" then
+					guardUnavailable = true
 				end
-				trackOutgoing(record, instance)
+				if verdict ~= "none" or outgoing then
+					local record = newRecord()
+					record.kind = "event"
+					record.path = maskedPath(instance)
+					record.className = instance.ClassName
+					table.insert(records, record)
+					if isEvent and verdict ~= "none" then
+						connectedSignals += 1
+						table.insert(
+							conns,
+							instance.OnClientEvent:Connect(function(...)
+								record.count += 1
+								pcall(EVIDENCE.note, record.ev, table.pack(...))
+							end)
+						)
+					end
+					trackOutgoing(record, instance)
+				end
 			end
 		end
 		for _, target in ipairs(targets) do
@@ -1396,6 +1868,15 @@ PROBES.watch = function(args, b)
 				if instance:IsA("RemoteEvent") or instance:IsA("UnreliableRemoteEvent") then
 					signal = instance.OnClientEvent
 					trackOutgoing(record, instance)
+					local verdict = OBSERVE.check(instance)
+					if verdict == "none" then
+						signal = nil
+						skippedNoListener += 1
+						record.skipped = true
+						record.note = "skipped: no existing listener on OnClientEvent (queue guard)"
+					elseif verdict == "unavailable" then
+						guardUnavailable = true
+					end
 				elseif outgoing and instance:IsA("RemoteFunction") then
 					trackOutgoing(record, instance)
 				elseif instance:IsA("BindableEvent") then
@@ -1403,6 +1884,8 @@ PROBES.watch = function(args, b)
 				end
 				if signal then
 					table.insert(conns, signal:Connect(onCall))
+				elseif record.skipped then
+					-- queue guard: nothing connected, the note says why
 				elseif not record.outgoing then
 					record.error = "not an event instance"
 				elseif instance:IsA("RemoteFunction") then
@@ -1507,7 +1990,9 @@ PROBES.watch = function(args, b)
 		return {
 			seconds = seconds,
 			discovered = discovered,
-			connected = #records,
+			connected = connectedSignals,
+			skippedNoListener = skippedNoListener,
+			note = OBSERVE.guardNote(skippedNoListener, guardUnavailable),
 			truncated = sweepTruncated,
 			evidenceLines = evidenceLines,
 			outgoingHook = outgoingHook,
@@ -1529,6 +2014,8 @@ PROBES.watch = function(args, b)
 		seconds = seconds,
 		outgoingHook = outgoingHook,
 		outgoingNote = outgoingNote,
+		skippedNoListener = skippedNoListener,
+		note = OBSERVE.guardNote(skippedNoListener, guardUnavailable),
 		evidenceLines = evidenceLines,
 		targets = records,
 	},
@@ -1581,6 +2068,7 @@ local function writeHeartbeat(seq)
 			enabled = probesEnabled,
 			reason = probeReason,
 			capabilities = probeCapabilities,
+			observe = OBSERVE.status(),
 		})
 	)
 end
@@ -1651,6 +2139,7 @@ end
 
 local api = {}
 function api.Stop()
+	pcall(OBSERVE.setOn, false) -- final evidence flush + disconnect before the agent goes quiet
 	state.stopped = true
 	probeShutdown()
 	if teleportQueue then
@@ -1672,7 +2161,9 @@ function api.Stop()
 	end
 end
 function api.Stats()
-	return writeStatus()
+	local stats = writeStatus()
+	stats.observe = OBSERVE.status()
+	return stats
 end
 api.Root = root
 api.Probes = { enabled = probesEnabled, reason = probeReason, dir = PROBE_DIR }
