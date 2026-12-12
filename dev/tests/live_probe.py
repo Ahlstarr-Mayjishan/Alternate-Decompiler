@@ -90,9 +90,11 @@ class FakeAgent(threading.Thread):
         (self.dir / "agent.json").write_text(json.dumps(doc), encoding="utf-8")
 
     def run(self):
+        next_beat = 0.0
         while not self.stop_event.is_set():
-            if self.heartbeat:
+            if self.heartbeat and time.monotonic() >= next_beat:
                 self.beat()
+                next_beat = time.monotonic() + 0.25  # realistic cadence, not a busy loop
             for path in sorted(self.dir.glob("req-*.json")):
                 try:
                     request = json.loads(path.read_text(encoding="utf-8"))
@@ -176,6 +178,28 @@ class ChannelTests(Base):
         self.assertFalse(stale["connected"])
         self.assertIn("not connected", stale["reason"])
         self.assertNotIn(str(self.agent_root), json.dumps(status))  # no paths in get_live_status
+
+    def test_agent_info_survives_torn_heartbeat_writes(self):
+        agent = self.start_agent({}, heartbeat=False)
+        text = (agent.dir / "agent.json").read_text(encoding="utf-8")
+        channel = live_probe.ProbeChannel(self.agent_root)
+        self.assertIsNotNone(channel.agent_info())  # the agent is already running: one good heartbeat is on record
+        stop = threading.Event()
+
+        def writer():
+            # Non-atomic rewrite, as the in-game writefile does: truncate, then write.
+            while not stop.is_set():
+                (agent.dir / "agent.json").write_text("", encoding="utf-8")
+                (agent.dir / "agent.json").write_text(text, encoding="utf-8")
+
+        thread = threading.Thread(target=writer, daemon=True)
+        thread.start()
+        try:
+            misses = sum(1 for _ in range(500) if channel.agent_info() is None)
+        finally:
+            stop.set()
+            thread.join(5)
+        self.assertEqual(misses, 0)
 
     def test_round_trip_and_cleanup(self):
         agent = self.start_agent({"inspect": lambda a: {"result": {"echo": a["path"], "depth": a["depth"]}}})

@@ -142,9 +142,20 @@ def run_exe(exe, args, log, capture=None):
     return result.returncode == 0
 
 
-def build_generation(live, out, exe, keep, log):
+ABORTED = "aborted"
+
+
+def build_generation(live, out, exe, keep, log, suppress_diff=False, session=None, place_id=None, resets=0, reason="update", expected_session=None, expected_size=None):
     stage = out / "_stage"
     scripts, remotes = stage_input(live, stage)
+    # The agent may have restarted between the caller's identity read and staging: never publish such a mixed generation.
+    meta = read_json(live / "manifest.json")
+    now_session = meta.get("session") if isinstance(meta.get("session"), str) else read_json(live / "live-status.json").get("session")
+    manifest = live / "manifest.partial.jsonl"
+    now_size = manifest.stat().st_size if manifest.is_file() else -1
+    if (expected_session is not None and now_session != expected_session) or (expected_size is not None and 0 <= now_size < expected_size):
+        log("agent restarted while staging; generation discarded")
+        return ABORTED
     if not scripts and not remotes:
         return None
     number = next_generation(out)
@@ -155,12 +166,22 @@ def build_generation(live, out, exe, keep, log):
         shutil.rmtree(target, ignore_errors=True)
         return None
     previous = out / f"gen-{number - 1:06d}"
-    if previous.is_dir():
+    if suppress_diff:
+        where = place_id if place_id is not None else "unknown"
+        write_atomic(out / "live-diff.md", f"New server session (reset); diff against the previous session suppressed. placeId: {where}.\n")
+    elif previous.is_dir():
         # convert-native already analysed this generation; a second full analysis (--reindex --previous)
         # roughly doubled build time, so only the cheap graph diff is computed here.
         run_exe(exe, ["--diff", previous, target, "--md"], log, capture=out / "live-diff.md")
     # agentRoot lets the MCP server find the agent's probe/ mailbox (see dev/LIVE-MODE.md "Live probes").
     status = {"generation": number, "workspace": name, "scripts": len(scripts), "remotes": len(remotes), "agentRoot": str(Path(live).resolve())}
+    # Deterministic session facts for the MCP / TUI (no timestamps): short session id, place, reset count, why this generation exists.
+    if session:
+        status["session"] = str(session)[:8]
+    if place_id is not None:
+        status["placeId"] = place_id
+    status["resets"] = resets
+    status["reason"] = reason
     write_atomic(out / "live-status.json", dumps(status) + "\n")
     for old in sorted(out.glob("gen-[0-9][0-9][0-9][0-9][0-9][0-9]"))[:-keep]:
         shutil.rmtree(old, ignore_errors=True)  # best effort: a reader may still hold a file open
@@ -173,6 +194,139 @@ def signature(live):
         path = live / name
         parts.append(path.stat().st_size if path.is_file() else -1)
     return tuple(parts)
+
+
+# ---------- session / place tracking ----------
+FALLBACK_CAP = 120.0  # agent without phase info: build after this long even if data still streams
+PHASE_CAP = 600.0  # agent stuck in phase "initial" (e.g. paused client): build anyway
+
+
+def read_json(path):
+    try:
+        value = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def resolve_follow(base):
+    """Folder named by `<base>/follow.json` if it is a sibling of `base` (same parent; name `base` or `base-*`), else None."""
+    root = read_json(base / "follow.json").get("root")
+    if not isinstance(root, str) or not root.strip():
+        return None
+    norm = root.replace("\\", "/")
+    segments = [seg for seg in norm.split("/") if seg]
+    if not segments or any(seg in (".", "..") or ":" in seg[1:] for seg in segments):
+        return None
+    name = segments[-1]
+    if name != base.name and not name.startswith(base.name + "-"):
+        return None
+    parent = base.parent
+    if norm.startswith("/") or (len(norm) > 1 and norm[1] == ":"):
+        try:
+            if Path(root).parent.resolve() != parent.resolve():
+                return None
+        except OSError:
+            return None
+    else:
+        tail = segments[:-1]
+        parts = list(parent.parts)
+        if tail and (len(tail) > len(parts) or parts[len(parts) - len(tail):] != tail):
+            return None
+    candidate = parent / name
+    return candidate if candidate.is_dir() else None
+
+
+class LiveReceiver:
+    """Polling state machine. `step(now)` does the bookkeeping and at most one build; tests drive it with a fake clock."""
+
+    def __init__(self, base, out, exe, keep, quiet, max_wait, log, once=False, build=None):
+        self.base, self.live, self.out, self.exe, self.keep = Path(base), Path(base), out, exe, keep
+        self.quiet, self.max_wait, self.log, self.once = quiet, max_wait, log, once
+        self.build = build or build_generation
+        self.built = None
+        self.seen = None
+        self.last_change = None
+        self.dirty_since = None
+        self.prev_size = None
+        self.session = None
+        self.place_id = None
+        self.resets = 0
+        self.waiting = True  # startup may land mid-initialScan: wait for "steady" like after a reset
+        self.wait_start = None
+        self.pending_reset = False
+
+    def _begin_reset(self, now, text):
+        self.resets += 1
+        self.pending_reset = True
+        self.waiting, self.wait_start = True, now
+        self.built = None
+        self.dirty_since = None
+        self.log(f"agent reset: {text}, waiting for initial scan")
+
+    def _identity(self):
+        meta = read_json(self.live / "manifest.json")
+        status = read_json(self.live / "live-status.json")
+        session = meta.get("session") if isinstance(meta.get("session"), str) else None
+        if session is None and isinstance(status.get("session"), str):
+            session = status["session"]
+        place = meta.get("placeId", status.get("placeId"))
+        phase = None
+        if session is not None:
+            # A status left by the previous session is not proof the new scan finished.
+            same = status.get("session") == session and isinstance(status.get("phase"), str)
+            phase = status["phase"] if same else "initial"
+        return session, place, phase
+
+    def step(self, now):
+        followed = resolve_follow(self.base)
+        if followed is not None and followed != self.live:
+            self.live = followed
+            self.session, self.prev_size, self.seen = None, None, None
+            self._begin_reset(now, f"following {followed.name}")
+        current = signature(self.live)
+        session, place, phase = self._identity()
+        if place is not None:
+            self.place_id = place
+        size = current[0]
+        shrank = self.prev_size is not None and size >= 0 and size < self.prev_size
+        changed_session = session is not None and self.session is not None and session != self.session
+        if changed_session or shrank:
+            self._begin_reset(now, f"new session {str(session)[:8]}" if changed_session else "manifest shrank")
+        if session is not None:
+            self.session = session
+        self.prev_size = size
+        if current != self.seen:
+            self.seen, self.last_change = current, now
+        if self.wait_start is None:
+            self.wait_start = now
+        dirty = current != self.built and current != (-1, -1)
+        self.dirty_since = (self.dirty_since or now) if dirty else None
+        if not dirty:
+            return None
+        quiet_for = now - self.last_change
+        if self.once:
+            ready = True
+        elif self.waiting:
+            if phase is not None:
+                ready = phase == "steady" or now - self.wait_start >= PHASE_CAP
+            else:
+                ready = quiet_for >= self.quiet or now - self.wait_start >= FALLBACK_CAP
+        else:
+            ready = quiet_for >= self.quiet or now - self.dirty_since >= self.max_wait
+        if not ready:
+            return None
+        self.dirty_since = None
+        status = self.build(self.live, self.out, self.exe, self.keep, self.log, suppress_diff=self.pending_reset, session=self.session,
+                            place_id=self.place_id, resets=self.resets, reason="reset" if self.pending_reset else "update",
+                            expected_session=self.session, expected_size=current[0])
+        if status == ABORTED:
+            return None  # stay dirty; the next step sees the new session/size and starts the reset normally
+        self.built = current
+        self.waiting = False
+        if status:
+            self.pending_reset = False
+        return status or False
 
 
 # ---------- minimal RFC 6455 server (wake-up channel only) ----------
@@ -298,22 +452,11 @@ def main(argv=None):
     wake, stop, clients = threading.Event(), threading.Event(), []
     if args.ws_port:
         serve_ws(args.ws_port, wake, stop, log, clients)
-    built = None
-    last_change = time.monotonic()
-    dirty_since = None
-    seen = None
+    receiver = LiveReceiver(args.live, args.out, args.exe, args.keep, args.quiet, args.max_wait, log, once=args.once)
     try:
         while True:
-            current = signature(args.live)
-            if current != seen:
-                seen, last_change = current, time.monotonic()
-            dirty = current != built and current != (-1, -1)
-            now = time.monotonic()
-            dirty_since = (dirty_since or now) if dirty else None
-            if dirty and (args.once or now - last_change >= args.quiet or now - dirty_since >= args.max_wait):
-                dirty_since = None
-                status = build_generation(args.live, args.out, args.exe, args.keep, log)
-                built = current
+            status = receiver.step(time.monotonic())
+            if status is not None:
                 if status:
                     log(f"generation {status['generation']}: {status['scripts']} scripts, {status['remotes']} remotes")
                     for conn in list(clients):
@@ -326,7 +469,8 @@ def main(argv=None):
             wake.wait(args.interval)
             if wake.is_set():
                 wake.clear()
-                last_change = min(last_change, time.monotonic() - args.quiet)
+                if receiver.last_change is not None:
+                    receiver.last_change = min(receiver.last_change, time.monotonic() - args.quiet)
     except KeyboardInterrupt:
         stop.set()
         return 130

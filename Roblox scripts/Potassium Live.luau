@@ -74,7 +74,17 @@ local function try(fn, ...)
 	return nil
 end
 
-local state = { stopped = false, seq = 0, flushes = 0, failed = 0, decompiled = 0, remotes = 0, changed = 0 }
+local state = {
+	stopped = false,
+	busy = false,
+	phase = "initial",
+	seq = 0,
+	flushes = 0,
+	failed = 0,
+	decompiled = 0,
+	remotes = 0,
+	changed = 0,
+}
 local connections = {}
 local known = {} -- [Instance] = { id, rev, hash }
 local knownRemotes = {}
@@ -84,6 +94,12 @@ local nextIndex, nextRemoteIndex, nextLiveId = 0, 0, 0
 local lastFlush = os.clock()
 
 local root = CONFIG.Root
+-- One id per agent run: the receiver tells a reset (teleport, server hop, restart) from an update by it.
+local session = select(2, pcall(HttpService.GenerateGUID, HttpService, false))
+if type(session) ~= "string" or session == "" then
+	session = string.format("s%08x", math.floor(os.clock() * 1000))
+end
+local baseRoot = type(options.BaseRoot) == "string" and options.BaseRoot or root
 do
 	local parts = {}
 	for segment in string.gmatch(root, "[^/\\]+") do
@@ -108,10 +124,33 @@ writefile(
 		live = true,
 		owner = "Ahlstarr Mayijshan",
 		placeId = safeJsonNumber(game.PlaceId),
+		session = session,
 	})
 )
 writefile(root .. "/manifest.partial.jsonl", "")
 writefile(root .. "/remotes.partial.jsonl", "")
+-- Place-change pointer: the receiver reads <BaseRoot>/follow.json (the folder it was started on) and watches `root`.
+-- Root == BaseRoot points to itself so returning to the original place switches the receiver back.
+do
+	local okBase = true
+	if baseRoot ~= root then
+		local parts = {}
+		for segment in string.gmatch(baseRoot, "[^/\\]+") do
+			table.insert(parts, segment)
+			local path = table.concat(parts, "/")
+			if not try(isfolder, path) then
+				okBase = pcall(makefolder, path) and okBase
+			end
+		end
+	end
+	if okBase then
+		pcall(
+			writefile,
+			baseRoot .. "/follow.json",
+			HttpService:JSONEncode({ root = root, session = session, placeId = safeJsonNumber(game.PlaceId) })
+		)
+	end
+end
 
 local socket
 if type(CONFIG.WebSocketUrl) == "string" and CONFIG.WebSocketUrl ~= "" and type(WebSocket) == "table" then
@@ -145,6 +184,9 @@ end
 
 local function writeStatus()
 	local payload = {
+		session = session,
+		placeId = safeJsonNumber(game.PlaceId),
+		phase = state.phase,
 		seq = state.seq,
 		scripts = nextIndex,
 		decompiled = state.decompiled,
@@ -395,7 +437,9 @@ local function worker()
 			while #queue > 0 and not state.stopped do
 				local instance = table.remove(queue, 1)
 				queued[instance] = nil
+				state.busy = true
 				local ok, big = pcall(processScript, instance)
+				state.busy = false
 				flush(false)
 				if (ok and big) or os.clock() - started > CONFIG.BudgetSeconds then
 					break
@@ -410,6 +454,16 @@ end
 task.spawn(worker)
 task.spawn(function()
 	initialScan()
+	if not state.stopped then
+		-- "steady" means the first full stream is on disk: the receiver builds its generation only now.
+		local deadline = os.clock() + 120
+		while (#queue > 0 or state.busy) and not state.stopped and os.clock() < deadline do
+			task.wait(0.25)
+		end
+		flush(true)
+		state.phase = "steady"
+		writeStatus()
+	end
 	while not state.stopped do
 		pcall(poll)
 		local waited = 0

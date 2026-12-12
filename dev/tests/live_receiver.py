@@ -75,5 +75,228 @@ class WebSocketTests(unittest.TestCase):
             stop.set()
 
 
+class FakeAgent:
+    """Writes what Potassium Live.luau writes: manifest.json, partial manifest, live-status.json, follow.json."""
+
+    def __init__(self, folder, place=1, session="aaaaaaaa-1111", with_session=True):
+        self.folder, self.place, self.session, self.with_session = Path(folder), place, session, with_session
+        self.count = 0
+        self.start(session)
+
+    def start(self, session):
+        self.session, self.count = session, 0
+        (self.folder / "sources").mkdir(parents=True, exist_ok=True)
+        meta = {"live": True, "placeId": self.place}
+        if self.with_session:
+            meta["session"] = session
+        (self.folder / "manifest.json").write_text(json.dumps(meta), encoding="utf-8")
+        (self.folder / "manifest.partial.jsonl").write_text("", encoding="utf-8")
+        (self.folder / "remotes.partial.jsonl").write_text("", encoding="utf-8")
+
+    def stream(self, n):
+        with open(self.folder / "manifest.partial.jsonl", "a", encoding="utf-8") as handle:
+            for _ in range(n):
+                self.count += 1
+                name = f"S{self.count}"
+                (self.folder / "sources" / f"{self.session}-{name}.luau").write_text("return 1\n", encoding="utf-8")
+                handle.write(json.dumps(script(self.count, 1, name, sourceFile=f"sources/{self.session}-{name}.luau")) + "\n")
+
+    def status(self, phase):
+        doc = {"seq": 1, "scripts": self.count}
+        if self.with_session:
+            doc.update(session=self.session, placeId=self.place, phase=phase)
+        (self.folder / "live-status.json").write_text(json.dumps(doc), encoding="utf-8")
+
+    def follow(self, base, root):
+        (Path(base) / "follow.json").write_text(json.dumps({"root": root, "session": self.session, "placeId": self.place}), encoding="utf-8")
+
+
+class ReceiverStateTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="liverx-")
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.base = self.root / "AHL Live" / "game"
+        self.base.mkdir(parents=True)
+        self.out = self.root / "out"
+        self.out.mkdir()
+        self.logs = []
+        self.builds = []
+        self.original = live.run_exe
+        self.addCleanup(lambda: setattr(live, "run_exe", self.original))
+        self.now = 100.0
+
+    def receiver(self, **kw):
+        def fake_exe(exe, args, log, capture=None):
+            if args[0] == "--convert-native":
+                Path(args[3]).mkdir(parents=True)
+                self.builds.append(Path(args[2]))
+            elif args[0] == "--diff" and capture is not None:
+                live.write_atomic(capture, "REAL DIFF\n")
+            return True
+
+        live.run_exe = fake_exe
+        return live.LiveReceiver(self.base, self.out, "exe", 5, 1.0, 15.0, self.logs.append, **kw)
+
+    def tick(self, rx, seconds=0.5):
+        self.now += seconds
+        return rx.step(self.now)
+
+    def run_for(self, rx, seconds):
+        results = []
+        for _ in range(int(seconds / 0.5)):
+            result = self.tick(rx)
+            if result:
+                results.append(result)
+        return results
+
+    def status_file(self):
+        return json.loads((self.out / "live-status.json").read_text(encoding="utf-8"))
+
+    def test_no_build_before_steady(self):
+        agent = FakeAgent(self.base)
+        rx = self.receiver()
+        agent.status("initial")
+        for _ in range(40):  # 20 s of streaming: beyond --max-wait 15 and --quiet 1
+            agent.stream(5)
+            self.assertIsNone(self.tick(rx))
+        self.assertEqual(self.builds, [])
+        self.run_for(rx, 5)  # data quiet, still initial
+        self.assertEqual(self.builds, [])
+        agent.status("steady")
+        built = self.tick(rx)
+        self.assertEqual(built["generation"], 1)
+        self.assertEqual(built["scripts"], 200)
+        self.assertEqual(built["resets"], 0)
+        self.assertEqual(built["reason"], "update")
+        self.assertEqual(built["session"], "aaaaaaaa")
+        # steady-state updates still use the normal quiet/max-wait rule
+        agent.stream(1)
+        self.assertEqual(len(self.run_for(rx, 2)), 1)
+
+    def test_reset_builds_once_with_suppressed_diff(self):
+        agent = FakeAgent(self.base, place=42)
+        rx = self.receiver()
+        agent.stream(3)
+        agent.status("steady")
+        self.assertEqual(self.tick(rx)["generation"], 1)
+        # server hop: new session, truncated files, restream
+        agent.start("bbbbbbbb-2222")
+        agent.status("initial")
+        self.assertIsNone(self.tick(rx))
+        self.assertTrue(any("agent reset: new session bbbbbbbb" in line for line in self.logs))
+        for _ in range(40):
+            agent.stream(4)
+            self.assertIsNone(self.tick(rx))
+        agent.status("steady")
+        built = self.tick(rx)
+        self.assertEqual(built["generation"], 2)
+        self.assertEqual(built["scripts"], 160)
+        self.assertEqual((built["resets"], built["reason"], built["session"], built["placeId"]), (1, "reset", "bbbbbbbb", 42))
+        diff = (self.out / "live-diff.md").read_text(encoding="utf-8")
+        self.assertEqual(diff, "New server session (reset); diff against the previous session suppressed. placeId: 42.\n")
+        self.assertEqual(len(self.run_for(rx, 10)), 0)  # exactly one generation
+        self.assertEqual(len(self.builds), 2)
+        # next update: real diff against the post-reset generation, reason back to update
+        agent.stream(1)
+        later = self.run_for(rx, 3)
+        self.assertEqual((later[0]["generation"], later[0]["reason"], later[0]["resets"]), (3, "update", 1))
+        self.assertEqual((self.out / "live-diff.md").read_text(encoding="utf-8"), "REAL DIFF\n")
+        self.assertNotIn("time", json.dumps(self.status_file()).lower())
+
+    def test_old_agent_shrink_and_quiet_fallback(self):
+        agent = FakeAgent(self.base, with_session=False)
+        rx = self.receiver()
+        for _ in range(10):
+            agent.stream(5)
+            self.assertIsNone(self.tick(rx))  # startup also waits for quiet, ignoring max-wait
+        self.assertEqual(len(self.run_for(rx, 2)), 1)
+        agent.stream(5)
+        self.tick(rx)
+        # agent restarted: file truncated then restreamed (smaller than before)
+        agent.start("ignored")
+        self.assertIsNone(self.tick(rx))
+        self.assertTrue(any("manifest shrank" in line for line in self.logs))
+        for _ in range(40):  # 20 s > max-wait while streaming; the reset wait must not build
+            agent.stream(1)
+            self.assertIsNone(self.tick(rx))
+        built = self.run_for(rx, 2)
+        self.assertEqual(len(built), 1)
+        self.assertEqual((built[0]["resets"], built[0]["reason"]), (1, "reset"))
+        self.assertIn("suppressed", (self.out / "live-diff.md").read_text(encoding="utf-8"))
+
+    def test_hard_cap_without_phase(self):
+        agent = FakeAgent(self.base, with_session=False)
+        rx = self.receiver()
+        built = None
+        for _ in range(int((live.FALLBACK_CAP + 5) / 0.5)):
+            agent.stream(1)
+            built = self.tick(rx) or built
+        self.assertIsNotNone(built)
+
+    def test_restart_during_staging_publishes_nothing(self):
+        agent = FakeAgent(self.base)
+        rx = self.receiver()
+        agent.stream(3)
+        agent.status("steady")
+        original, fired = live.stage_input, []
+
+        def racing(live_dir, stage):
+            if not fired:
+                fired.append(1)  # agent restarts after the step read its identity, before staging
+                agent.start("eeeeeeee-5555")
+                agent.stream(2)
+                agent.status("initial")
+            return original(live_dir, stage)
+
+        live.stage_input = racing
+        self.addCleanup(lambda: setattr(live, "stage_input", original))
+        self.assertIsNone(self.tick(rx))
+        self.assertEqual(self.builds, [])
+        self.assertFalse((self.out / "live-status.json").exists())
+        self.assertIsNone(self.tick(rx))  # reset detected, still initial
+        self.assertTrue(any("new session eeeeeeee" in line for line in self.logs))
+        agent.stream(3)
+        agent.status("steady")
+        built = self.tick(rx)
+        self.assertEqual((built["generation"], built["scripts"], built["resets"], built["reason"]), (1, 5, 1, "reset"))
+        self.assertEqual(len(self.run_for(rx, 5)), 0)
+        self.assertEqual(len(self.builds), 1)
+
+    def test_follow_switch_and_rejections(self):
+        agent = FakeAgent(self.base, place=1)
+        agent.stream(2)
+        agent.status("steady")
+        agent.follow(self.base, "AHL Live/game")  # points to itself
+        rx = self.receiver()
+        self.assertEqual(self.tick(rx)["agentRoot"], str(self.base.resolve()))
+        other = self.base.parent / "game-777"
+        agent2 = FakeAgent(other, place=777, session="cccccccc-3333")
+        agent2.stream(2)
+        agent2.status("steady")
+        # traversal / non-sibling / foreign names are rejected
+        for bad in ("AHL Live/../outside", "../game-777", "AHL Live/other-777", "Elsewhere/game-777", "AHL Live/game-999",
+                    str(self.root / "elsewhere" / "game-777"), 5, ""):
+            (self.base / "follow.json").write_text(json.dumps({"root": bad}), encoding="utf-8")
+            self.assertIsNone(self.tick(rx), bad)
+            self.assertEqual(rx.live, self.base, bad)
+        self.assertEqual(rx.resets, 0)
+        agent2.follow(self.base, "AHL Live/game-777")
+        built = self.tick(rx)
+        self.assertEqual(rx.live, other)
+        self.assertEqual(built["agentRoot"], str(other.resolve()))
+        self.assertEqual((built["resets"], built["reason"], built["placeId"]), (1, "reset", 777))
+        self.assertTrue(any("following game-777" in line for line in self.logs))
+        self.assertEqual(self.status_file()["agentRoot"], str(other.resolve()))
+        # back to the original place: follow.json points at the base again
+        agent.start("dddddddd-4444")
+        agent.stream(2)
+        agent.status("steady")
+        agent.follow(self.base, "AHL Live/game")
+        back = self.tick(rx)
+        self.assertEqual(rx.live, self.base)
+        self.assertEqual((back["agentRoot"], back["resets"], back["reason"]), (str(self.base.resolve()), 2, "reset"))
+
+
 if __name__ == "__main__":
     unittest.main()

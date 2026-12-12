@@ -38,6 +38,11 @@ _PLAYER_RE = re.compile(r"(?<![A-Za-z0-9_])Players/(?!<Account>|<LocalPlayer>)([
 _STRING_RE = re.compile(r"\"([^\"\\\r\n]{1,80})\"|'([^'\\\r\n]{1,80})'")
 
 
+HEARTBEAT_READ_TRIES = 6
+HEARTBEAT_RETRY_SECONDS = 0.02
+_LAST_HEARTBEAT: dict[str, dict] = {}  # last parsed agent.json per path; module-level because ProbeChannel is built per call
+
+
 class ProbeError(Exception):
     """Transport-level problem; the message is safe to show to the agent."""
 
@@ -77,16 +82,33 @@ class ProbeChannel:
         return FRESH_SECONDS if self._fresh is None else self._fresh
 
     def agent_info(self) -> dict | None:
-        """Heartbeat document when agent.json is fresh, else None."""
+        """Heartbeat document when agent.json is fresh, else None.
+
+        The agent rewrites agent.json in place, so a read can catch it empty or half written. Retry briefly, then fall back
+        to the last good heartbeat for this path while its mtime is still fresh."""
         path = self.dir / "agent.json"
-        try:
-            age = time.time() - path.stat().st_mtime
-            if age > self.fresh_seconds:
+        key = str(path)
+        for attempt in range(HEARTBEAT_READ_TRIES):
+            try:
+                if time.time() - path.stat().st_mtime > self.fresh_seconds:
+                    return None
+            except OSError:
                 return None
-            data = _read_json(path)
-        except (OSError, ValueError):
+            try:
+                data = _read_json(path)
+            except (OSError, ValueError):
+                data = None
+            if isinstance(data, dict):
+                _LAST_HEARTBEAT[key] = data
+                return data
+            if attempt + 1 < HEARTBEAT_READ_TRIES:
+                time.sleep(HEARTBEAT_RETRY_SECONDS)
+        try:
+            if time.time() - path.stat().st_mtime > self.fresh_seconds:
+                return None
+        except OSError:
             return None
-        return data if isinstance(data, dict) else None
+        return _LAST_HEARTBEAT.get(key)
 
     def _sweep_stale(self) -> None:
         now = time.time()
