@@ -69,6 +69,7 @@ fn main() {
              potassium-rojo-tui --query <converted-workspace> <overview|surface|clusters|graph|path|impact|uimap|diff|remote|callers|trace|symbol|table|mechanic|flows|statebus|classes|dossier|health|search|slice> [args...] [--compact]\n\
              potassium-rojo-tui --mcp <converted-workspace>\n\
              potassium-rojo-tui --setup-mcp <converted-workspace>\n\
+             potassium-rojo-tui --install-mcp <parent-folder> [<export-subfolder>]\n\
              potassium-rojo-tui --update-tovek [--check]"
         );
         return;
@@ -378,6 +379,45 @@ fn main() {
                     println!(
                         "\nReady-to-paste MCP snippet (also saved in mcp-snippet.json):\n{pretty}"
                     );
+                }
+                return;
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if raw_args.first().is_some_and(|a| a == "--install-mcp") {
+        if raw_args.len() < 2 || raw_args.len() > 3 {
+            eprintln!("--install-mcp requires <parent-folder> [<export-subfolder>]");
+            std::process::exit(2);
+        }
+        let parent = std::path::Path::new(&raw_args[1]);
+        let sub_arg = raw_args.get(2).map(|a| a.to_string_lossy().into_owned());
+        match mcp_setup::install_parent_mcp(parent, sub_arg.as_deref(), None) {
+            Ok(report) => {
+                let parent_str = mcp_setup::normalize_portable_path(parent);
+                println!(
+                    "Installed MCP client config in {parent_str} (server roblox-game-ref -> {}): {}",
+                    report.workspace_path,
+                    report.written_files.join(", ")
+                );
+                if report.written_files.is_empty() {
+                    println!(
+                        "No files written: existing config files were not valid JSON objects."
+                    );
+                }
+                let snippet = serde_json::json!({
+                    "mcpServers": {
+                        "roblox-game-ref": {
+                            "command": report.exe_path,
+                            "args": ["--mcp", report.workspace_path],
+                        }
+                    }
+                });
+                if let Ok(pretty) = serde_json::to_string_pretty(&snippet) {
+                    println!("\nEquivalent MCP snippet:\n{pretty}");
                 }
                 return;
             }

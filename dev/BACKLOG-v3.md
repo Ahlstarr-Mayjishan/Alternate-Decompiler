@@ -74,6 +74,22 @@ and a real DisplayName reached `WORLD-TREE` in a user export.
 | R7 | UI buttons without paths; no SurfaceGui/BillboardGui readouts | yes | `render.py` ~521 prints text only though `uiButtons[].path` exists; UI snapshot covers PlayerGui/StarterGui only | readouts | S paths, M readouts (text redacted) |
 | R8 | No animation event hooks table | yes | no `GetMarkerReachedSignal`/`KeyframeReached` handling | no | S table (user export 13 marker hooks, KL 2, BSS 0), M downstream links |
 
+## Wave 20 analyzer half (done)
+
+Account names are normalized once in `Export.__init__` (`privacy.py`: `<LocalPlayer>` / `<OtherPlayer>`) and scrubbed
+again on every text write; attribute previews are redacted (`redact_attr_*`); R1, R2, R5, R6, R7, P0-4 and P1-7 are
+implemented (P0-4 and P1-7 now **done**). Orphan root scripts live under `readable/_Unparented/` (their real service is unknown).
+
+## Wave 20 privacy: accepted residuals (2026-12-14)
+
+The exporter (`-- PRIVACY-BEGIN` block) and the analyzer (`potassium_ref_pkg/privacy.py`) replace account names, DisplayNames and known UserIds everywhere except in these cases, which were reviewed by Sonnet, GPT-6.2 Astra and Gemini 4 Neon (five rounds) and accepted:
+- Names or known UserIds used as code identifiers or numeric literals inside a script's own code (for example a hard-coded admin id). Source is scrubbed only in strings and comments, so code never changes meaning.
+- A name embedded with no boundary in an all-lowercase or ALL-CAPS word (`scorezorbak77bonus`), or directly followed by a lowercase letter (`Bobsled` rule).
+- A fullwidth name matches only fullwidth text; the exporter does not match a decomposed (NFD) DisplayName (the analyzer does).
+- A name directly after an unescaped backslash in source.
+- DisplayNames on the stoplist (Luau keywords, Roblox globals and services, common words, under 3 characters) are not scrubbed in text; they still rename the Player object and its character. The stoplist exists in both halves, and `test_display_stoplist_matches_the_exporter` keeps them equal.
+- Unknown digit runs (not a known UserId, not under an id-holder key or player-action prefix) are kept.
+
 ## Planned waves (after Wave 19)
 
 1. **Privacy and hygiene** (analyzer only, all small): account-name normalization everywhere

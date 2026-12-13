@@ -165,16 +165,18 @@ def run(directory, previous=None, watch=None, progress=None, spy_log=None, rende
     progress = progress or (lambda text: None)
     start = time.perf_counter()
     progress("Kiểm tra export và source...")
-    export = Export(directory)
+    spy_path = Path(os.path.abspath(spy_log)) if spy_log is not None else None
+    spy_events = load_spy_log(spy_path)  # read first: spy-log accounts must be learned before nodes are renamed and paths allocated
+    export = Export(directory, spy_events=spy_events)
     export.tui_exe = tui_exe
     watch_path = Path(os.path.abspath(watch)) if watch is not None else None
     if watch_path is not None and watch_path.is_relative_to(export.ref):
         raise RefError("Keep the editable watchlist outside _ref; --watch is read-only")
     watchlist = load_watch(watch_path)
-    spy_path = Path(os.path.abspath(spy_log)) if spy_log is not None else None
     if spy_path is not None and spy_path.is_relative_to(export.ref):
         raise RefError("Keep the remote spy log outside _ref; --spy-log is read-only")
-    spy_events = load_spy_log(spy_path)
+    export.privacy.learn_obj(spy_events)
+    spy_events = export.privacy.scrub_obj(spy_events)
     # A same-folder --previous must see the last complete generation after a crash.
     if export.ref.exists() and any((export.ref / name).exists() for name in (".journal.json", ".journal.json.tmp")):
         with reference_lock(export.ref):

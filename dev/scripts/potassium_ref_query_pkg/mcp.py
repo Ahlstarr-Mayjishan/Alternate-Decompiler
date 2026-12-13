@@ -1009,6 +1009,10 @@ def _resource_listing(holder: _IndexHolder) -> list[dict]:
         except OSError:
             pass
         entries.append(entry)
+    path_map = ref / "PATH-MAP.tsv"
+    if path_map.is_file() and not path_map.is_symlink():
+        entries.append({"uri": "ref:///PATH-MAP.tsv", "name": "PATH-MAP.tsv", "mimeType": "text/tab-separated-values",
+                        "description": "One row per script: roblox_path, readable_path, src_path, class, lines", "_path": path_map})
     if holder.is_live:
         if (holder.path / "live-diff.md").is_file():
             entries.append({"uri": "live:///live-diff.md", "name": "live-diff.md", "mimeType": "text/markdown", "_path": holder.path / "live-diff.md"})

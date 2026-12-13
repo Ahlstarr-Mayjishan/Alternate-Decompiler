@@ -21,6 +21,10 @@ const ANALYZER_PKG_FILES: &[(&str, &[u8])] = &[
         include_bytes!("../../../scripts/potassium_ref_pkg/__init__.py"),
     ),
     (
+        "potassium_ref_pkg/privacy.py",
+        include_bytes!("../../../scripts/potassium_ref_pkg/privacy.py"),
+    ),
+    (
         "potassium_ref_pkg/model.py",
         include_bytes!("../../../scripts/potassium_ref_pkg/model.py"),
     ),

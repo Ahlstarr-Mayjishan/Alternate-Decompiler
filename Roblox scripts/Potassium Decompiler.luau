@@ -192,10 +192,858 @@ local function property(instance, name)
 	end
 	return nil
 end
+-- PRIVACY-BEGIN
+-- Privacy rule (BACKLOG-v3): raw runtime values and account names never reach the .ahl.
+local privacy = {
+	labels = {},
+	userLabels = {},
+	entries = {},
+	playerInstances = {},
+	userIds = {},
+	nameList = {},
+	characters = {},
+	seen = {},
+	version = 0,
+	matcher = nil,
+	matcherVersion = -1,
+	conn = nil,
+	polling = false,
+	players = nil,
+	lastYield = os.clock(),
+}
+local function lowerCodepoint(cp)
+	if cp >= 65 and cp <= 90 then
+		return cp + 32
+	elseif (cp >= 0xC0 and cp <= 0xDE and cp ~= 0xD7) or (cp >= 0x391 and cp <= 0x3A9 and cp ~= 0x3A2) then
+		return cp + 32
+	elseif cp >= 0x410 and cp <= 0x42F then
+		return cp + 32
+	elseif cp >= 0x400 and cp <= 0x40F then
+		return cp + 80
+	elseif cp == 0x178 then
+		return 0xFF
+	elseif cp >= 0xFF21 and cp <= 0xFF3A then
+		return cp + 32 -- fullwidth capitals fold to fullwidth lowercase (same byte length)
+	elseif
+		(cp >= 0x100 and cp <= 0x137)
+		or (cp >= 0x14A and cp <= 0x177)
+		or (cp >= 0x1A0 and cp <= 0x1A5)
+		or (cp >= 0x1E00 and cp <= 0x1E95)
+		or (cp >= 0x1EA0 and cp <= 0x1EFF)
+	then
+		return if cp % 2 == 0 then cp + 1 else cp
+	elseif cp == 0x1AF then
+		return 0x1B0
+	elseif (cp >= 0x139 and cp <= 0x148) or (cp >= 0x179 and cp <= 0x17E) then
+		return if cp % 2 == 1 then cp + 1 else cp
+	end
+	return cp
+end
+local function foldRun(run)
+	local ok, out = pcall(function()
+		local parts = {}
+		for _, cp in utf8.codes(run) do
+			table.insert(parts, utf8.char(lowerCodepoint(cp)))
+		end
+		return table.concat(parts)
+	end)
+	if ok and type(out) == "string" and #out == #run then
+		return out
+	end
+	return run
+end
+-- One clock shared by every privacy call, so many small calls still yield under the budget.
+local function privacyMaybeYield()
+	if os.clock() - privacy.lastYield > 0.012 then
+		if task ~= nil and task.wait ~= nil then
+			task.wait()
+		end
+		privacy.lastYield = os.clock()
+	end
+end
+-- Lowercase that also folds Latin (incl. Vietnamese), Greek, Cyrillic and fullwidth capitals. Byte length
+-- never changes, so positions found in the lowered copy are valid in the original text. Large texts are
+-- folded in chunks with yields (never inside a gsub callback).
+local function lowerFull(text, state)
+	if #text <= 65536 then
+		local lowered = text:lower()
+		if lowered:find("[\128-\255]") then
+			lowered = lowered:gsub("[\128-\255]+", foldRun)
+		end
+		return lowered
+	end
+	local parts, pos = {}, 1
+	while pos <= #text do
+		local e = math.min(pos + 65535, #text)
+		while e < #text do
+			local b = text:byte(e + 1)
+			if b >= 128 and b < 192 then
+				e += 1
+			else
+				break
+			end
+		end
+		local chunk = text:sub(pos, e):lower()
+		if chunk:find("[\128-\255]") then
+			chunk = chunk:gsub("[\128-\255]+", foldRun)
+		end
+		table.insert(parts, chunk)
+		pos = e + 1
+		privacyMaybeYield()
+	end
+	return table.concat(parts)
+end
+local function privacyStop()
+	if privacy.conn ~= nil then
+		pcall(function()
+			privacy.conn:Disconnect()
+		end)
+		privacy.conn = nil
+	end
+end
+-- DisplayNames are free-form and not unique, so words that are Luau keywords, Roblox globals, service
+-- names or common member names (or shorter than 3 characters) are never treated as identities.
+-- Keep in sync with DISPLAY_STOPLIST (minimum length 3 too) in dev/scripts/potassium_ref_pkg/privacy.py.
+local displayNameSkip = {}
+for word in
+	([[and break do else elseif end false for function if in local nil not or repeat return then true until while
+	continue export type typeof game workspace script plugin shared require print warn error pcall xpcall spawn delay wait
+	tick time os math string table task enum instance vector vector2 vector3 cframe color3 udim udim2 brickcolor tweeninfo
+	random bit32 utf8 coroutine debug buffer next pairs ipairs select unpack tostring tonumber assert setmetatable
+	getmetatable rawget rawset players lighting replicatedstorage replicatedfirst serverstorage serverscriptservice
+	starterplayer startergui starterpack soundservice teams chat runservice httpservice tweenservice debris
+	userinputservice contextactionservice collectionservice marketplaceservice textchatservice physicsservice
+	player character humanoid health animate name value parent text title tool part model folder main data stats level
+	coins cash gold team new red blue green admin owner default none]]):gmatch("%S+")
+do
+	displayNameSkip[word] = true
+end
+local function privacyAddIdentity(value, label, isUser)
+	local key = lowerFull(value)
+	if not isUser then
+		local okLen, length = pcall(utf8.len, value)
+		if not okLen or length == nil or length < 3 or displayNameSkip[key] then
+			return
+		end
+	end
+	if label == "<LocalPlayer>" or privacy.labels[key] ~= "<LocalPlayer>" then
+		privacy.labels[key] = label
+	end
+	local entry = privacy.entries[key]
+	if entry == nil then
+		entry = { isUser = false }
+		privacy.entries[key] = entry
+		table.insert(privacy.nameList, key)
+		privacy.seen[key] = true
+		privacy.version += 1
+	end
+	if isUser then
+		if not entry.isUser then
+			entry.isUser = true
+			privacy.version += 1
+		end
+		if label == "<LocalPlayer>" or privacy.userLabels[key] ~= "<LocalPlayer>" then
+			privacy.userLabels[key] = label
+		end
+	end
+end
+local function privacyAddPlayer(p, isLocal)
+	local label = if isLocal then "<LocalPlayer>" else "<OtherPlayer>"
+	local userName = property(p, "Name")
+	if type(userName) == "string" and userName ~= "" then
+		privacyAddIdentity(userName, label, true)
+	end
+	local displayName = property(p, "DisplayName")
+	if type(displayName) == "string" and displayName ~= "" then
+		privacyAddIdentity(displayName, label, false)
+	end
+	local uid = property(p, "UserId")
+	if type(uid) == "number" and not privacy.userIds[uid] then
+		privacy.userIds[uid] = true
+		privacy.version += 1
+	end
+	privacy.playerInstances[p] = label
+	local character = property(p, "Character")
+	if character ~= nil then
+		privacy.characters[character] = label
+	end
+end
+-- Identities are accumulated for the whole export: PlayerAdded is connected before the first scan
+-- and nobody is forgotten when they leave.
+local function privacyReset(playersService)
+	privacyStop()
+	privacy.labels, privacy.userIds, privacy.nameList, privacy.characters = {}, {}, {}, {}
+	privacy.userLabels, privacy.entries, privacy.playerInstances = {}, {}, {}
+	privacy.seen, privacy.version, privacy.matcher, privacy.matcherVersion = {}, 0, nil, -1
+	privacy.polling, privacy.players = false, nil
+	privacy.lastYield = os.clock()
+	local players = playersService
+	if players == nil then
+		local okSvc, svc = pcall(game.GetService, game, "Players")
+		players = if okSvc then svc else nil
+	end
+	if players == nil then
+		return
+	end
+	privacy.players = players
+	local okConn, conn = pcall(function()
+		return players.PlayerAdded:Connect(function(p)
+			pcall(privacyAddPlayer, p, p == property(players, "LocalPlayer"))
+		end)
+	end)
+	if okConn and conn ~= nil then
+		privacy.conn = conn
+	else
+		privacy.polling = true
+	end
+	local localPlayer = property(players, "LocalPlayer")
+	local okList, list = pcall(function()
+		return players:GetPlayers()
+	end)
+	if okList and type(list) == "table" then
+		for _, p in ipairs(list) do
+			if p ~= localPlayer then
+				privacyAddPlayer(p, false)
+			end
+		end
+	end
+	if localPlayer ~= nil then
+		privacyAddPlayer(localPlayer, true)
+	end
+end
+-- Only used when PlayerAdded could not be connected: union in whoever is present now.
+local function privacyRefresh()
+	if not privacy.polling or privacy.players == nil then
+		return
+	end
+	local localPlayer = property(privacy.players, "LocalPlayer")
+	local okList, list = pcall(function()
+		return privacy.players:GetPlayers()
+	end)
+	if okList and type(list) == "table" then
+		for _, p in ipairs(list) do
+			privacyAddPlayer(p, p == localPlayer)
+		end
+	end
+end
+local function privacyYield()
+	task.wait()
+	privacy.lastYield = os.clock()
+	privacyRefresh()
+end
+-- A known player's UserId (ignoring tiny values that are far more likely game numbers).
+local function knownUserId(n)
+	return type(n) == "number" and n == math.floor(n) and n >= 100 and privacy.userIds[n] == true
+end
+local function knownUserIdDigits(digits)
+	if #digits > 15 then
+		return false
+	end
+	return knownUserId(tonumber(digits))
+end
+-- Matcher over lowered identities, longest first; rebuilt only when the identity set changes.
+local function privacyMatcher()
+	if privacy.matcher ~= nil and privacy.matcherVersion == privacy.version then
+		return privacy.matcher
+	end
+	local list = {}
+	for _, candidate in ipairs(privacy.nameList) do
+		table.insert(list, {
+			text = candidate,
+			short = #candidate < 3,
+			isLocal = privacy.labels[candidate] == "<LocalPlayer>",
+			isUser = privacy.entries[candidate].isUser,
+		})
+	end
+	table.sort(list, function(a, b)
+		if #a.text ~= #b.text then
+			return #a.text > #b.text
+		end
+		return a.text < b.text
+	end)
+	privacy.matcher, privacy.matcherVersion = list, privacy.version
+	return list
+end
+local function isLetterCodepoint(cp)
+	return (cp >= 65 and cp <= 90)
+		or (cp >= 97 and cp <= 122)
+		or (cp >= 0xC0 and cp <= 0x24F and cp ~= 0xD7 and cp ~= 0xF7)
+		or (cp >= 0x370 and cp <= 0x3FF)
+		or (cp >= 0x400 and cp <= 0x4FF)
+		or (cp >= 0x1E00 and cp <= 0x1EFF)
+		or (cp >= 0x3040 and cp <= 0x30FF)
+		or (cp >= 0x4E00 and cp <= 0x9FFF)
+		or (cp >= 0xAC00 and cp <= 0xD7AF)
+		or (cp >= 0xFF21 and cp <= 0xFF3A)
+		or (cp >= 0xFF41 and cp <= 0xFF5A)
+end
+local function codepointBefore(text, i)
+	if i <= 1 then
+		return nil
+	end
+	local k = i - 1
+	while k > 1 do
+		local b = text:byte(k)
+		if b >= 128 and b < 192 then
+			k -= 1
+		else
+			break
+		end
+	end
+	local ok, cp = pcall(utf8.codepoint, text, k)
+	return if ok then cp else nil
+end
+local function codepointAt(text, i)
+	if i > #text then
+		return nil
+	end
+	local ok, cp = pcall(utf8.codepoint, text, i)
+	return if ok then cp else nil
+end
+-- Number of consecutive backslashes ending right before position i.
+local function backslashesBefore(text, i)
+	local count, k = 0, i - 1
+	while k >= 1 and text:byte(k) == 92 do
+		count += 1
+		k -= 1
+	end
+	return count
+end
+local escapeLetters = { n = true, t = true, r = true, a = true, b = true, f = true, v = true, z = true }
+-- Token boundary: anything that is not a letter (digits, underscores, punctuation, symbols), or a
+-- camelCase transition (lower->Upper before, Upper after). Only a letter touching the name keeps it.
+-- A name right after an escape letter (`\n<name>`) still matches; a name that starts right after a
+-- backslash is left alone so a replacement can never turn a valid escape into an invalid one.
+local function tokenBoundary(text, i, j, short)
+	if i > 1 and text:byte(i - 1) == 92 and backslashesBefore(text, i) % 2 == 1 then
+		return false
+	end
+	local beforeCp, afterCp = codepointBefore(text, i), codepointAt(text, j + 1)
+	local beforeLetter = beforeCp ~= nil and isLetterCodepoint(beforeCp)
+	if
+		beforeLetter
+		and i > 2
+		and escapeLetters[text:sub(i - 1, i - 1)]
+		and text:byte(i - 2) == 92
+		and backslashesBefore(text, i - 1) % 2 == 1
+	then
+		beforeLetter = false
+	end
+	local afterLetter = afterCp ~= nil and isLetterCodepoint(afterCp)
+	if short then
+		return not beforeLetter and not afterLetter
+	end
+	local beforeOk = not beforeLetter or (beforeCp >= 97 and beforeCp <= 122 and text:sub(i, i):match("%u") ~= nil)
+	local afterOk = not afterLetter or (afterCp >= 65 and afterCp <= 90)
+	return beforeOk and afterOk
+end
+-- A KNOWN UserId run (always a maximal digit run) is replaced unless it is part of a number literal or
+-- escape: hex/binary digits, fraction digits, exponent digits, or directly after a backslash.
+local function userIdRunBounded(text, i, j)
+	local before = if i > 1 then text:sub(i - 1, i - 1) else ""
+	local after = text:sub(j + 1, j + 1)
+	if before == "\\" then
+		return false
+	end
+	-- Fraction digits only when the neighbouring digits form a whole-number token, not a path segment.
+	if before == "." and i > 2 and text:sub(i - 2, i - 2):match("%d") then
+		local k = i - 2
+		while k > 1 and text:sub(k - 1, k - 1):match("%d") do
+			k -= 1
+		end
+		if k == 1 or not text:sub(k - 1, k - 1):match("[%a_%.]") then
+			return false
+		end
+	end
+	if after == "." and text:sub(j + 2, j + 2):match("%d") and not before:match("[%a_%.]") then
+		return false
+	end
+	-- exponent: digit, e/E, optional sign, then the run
+	local k = i - 1
+	if k >= 1 and text:sub(k, k):match("[%+%-]") then
+		k -= 1
+	end
+	if k >= 2 and text:sub(k, k):match("[eE]") and text:sub(k - 1, k - 1):match("%d") then
+		return false
+	end
+	-- escape \u{...}
+	if text:sub(i - 3, i - 1) == "\\u{" then
+		return false
+	end
+	-- hex / binary literal: 0x or 0b followed by hex digits and underscores
+	local h = i - 1
+	local steps = 0
+	while h >= 1 and steps < 64 and text:sub(h, h):match("[%x_xX]") do
+		h -= 1
+		steps += 1
+	end
+	local region = text:sub(h + 1, i - 1):lower()
+	if region:match("^0[xb]") and (h < 1 or not text:sub(h, h):match("[%w_]")) then
+		return false
+	end
+	return true
+end
+-- Replaces known player names (token rule) first, then known UserIds. Labels differ per caller:
+-- display text uses <LocalPlayer>/<OtherPlayer>/<UserId>; script source uses identifier-safe words.
+local function privacyScrub(text, labelLocal, labelOther, labelId, usersOnly)
+	privacyMaybeYield()
+	local changed = false
+	local matcher = privacyMatcher()
+	if #matcher > 0 then
+		local lowered = lowerFull(text)
+		for _, m in ipairs(matcher) do
+			local pos, cursor, out = 1, 1, nil
+			while true and (m.isUser or not usersOnly) do
+				local i, j = lowered:find(m.text, pos, true)
+				if not i then
+					break
+				end
+				if tokenBoundary(text, i, j, m.short) then
+					out = out or {}
+					table.insert(out, text:sub(cursor, i - 1))
+					table.insert(out, if m.isLocal then "\1L\2" else "\1O\2")
+					cursor, pos = j + 1, j + 1
+				else
+					pos = i + 1
+				end
+				privacyMaybeYield()
+			end
+			if out ~= nil then
+				table.insert(out, text:sub(cursor))
+				text = table.concat(out)
+				lowered = lowerFull(text)
+				changed = true
+			end
+			privacyMaybeYield()
+		end
+	end
+	if next(privacy.userIds) ~= nil and text:find("%d") then
+		local pos, cursor, out = 1, 1, nil
+		while true do
+			local i, j = text:find("%d+", pos)
+			if not i then
+				break
+			end
+			if j - i < 15 and knownUserIdDigits(text:sub(i, j)) and userIdRunBounded(text, i, j) then
+				out = out or {}
+				table.insert(out, text:sub(cursor, i - 1))
+				table.insert(out, "\1U\2")
+				cursor = j + 1
+			end
+			pos = j + 1
+			privacyMaybeYield()
+		end
+		if out ~= nil then
+			table.insert(out, text:sub(cursor))
+			text = table.concat(out)
+			changed = true
+		end
+	end
+	if changed then
+		text = text:gsub("\1L\2", labelLocal):gsub("\1O\2", labelOther):gsub("\1U\2", labelId)
+	end
+	return text
+end
+local function instanceName(instance)
+	local name = tostring(property(instance, "Name") or "unnamed")
+	if #privacy.nameList == 0 and next(privacy.userIds) == nil then
+		return name
+	end
+	-- The Player object and its character are renamed; any other instance named exactly like a username
+	-- or a known UserId is renamed wherever it sits. DisplayNames are not unique, so they never rename
+	-- unrelated instances.
+	local label = privacy.playerInstances[instance] or privacy.characters[instance]
+	if label ~= nil then
+		return label
+	end
+	label = privacy.userLabels[lowerFull(name)]
+	if label ~= nil then
+		return label
+	end
+	if name:match("^%d+$") and knownUserIdDigits(name) then
+		return "<UserId>"
+	end
+	return privacyScrub(name, "<LocalPlayer>", "<OtherPlayer>", "<UserId>", true)
+end
 local function fullName(instance)
 	local ok, name = pcall(instance.GetFullName, instance)
-	return ok and name or tostring(property(instance, "Name") or "unnamed")
+	if not ok then
+		return instanceName(instance)
+	end
+	if #privacy.nameList == 0 and next(privacy.userIds) == nil then
+		return name
+	end
+	local lowered, hit = lowerFull(name), false
+	for _, candidate in ipairs(privacy.nameList) do
+		if lowered:find(candidate, 1, true) then
+			hit = true
+			break
+		end
+	end
+	if not hit and not name:find("%d%d%d") then
+		return name
+	end
+	local parts, current, guard = {}, instance, 0
+	while current ~= nil and current ~= game and guard < 128 do
+		table.insert(parts, 1, instanceName(current))
+		current = property(current, "Parent")
+		guard += 1
+	end
+	return table.concat(parts, ".")
 end
+local function sanitizeUtf8Text(text)
+	local okLen, length = pcall(utf8.len, text)
+	if not okLen or length == nil then
+		text = text:gsub("[^\32-\126\r\n\t]", "?")
+	end
+	return text
+end
+-- Attribute string VALUES: strict enum rule, any known name/UserId inside rejects the value.
+local function privacyString(value)
+	local text = tostring(value or "")
+	local okLen, length = pcall(utf8.len, text)
+	if not okLen or length == nil or length > 24 then
+		return "<string>"
+	end
+	local _, spaces = text:gsub(" ", "")
+	if spaces > 2 or text:find("[^%w_%-%.: ]") or (text:match("^%d+$") and #text >= 6) then
+		return "<string>"
+	end
+	local lowered = lowerFull(text)
+	if privacy.labels[lowered] ~= nil then
+		return "<string>"
+	end
+	for _, candidate in ipairs(privacy.nameList) do
+		if #candidate >= 3 and lowered:find(candidate, 1, true) then
+			return "<string>"
+		end
+	end
+	for digits in text:gmatch("%d+") do
+		if knownUserIdDigits(digits) then
+			return "<string>"
+		end
+	end
+	return text
+end
+-- Displayed text (UI, prompts, module snapshots): kept and truncated, but account names and
+-- UserIds are replaced (case-insensitive, token or camelCase-embedded, not inside longer words).
+local function privacyText(value, maxBytes)
+	local text = sanitizeUtf8Text(tostring(value or ""))
+	text = text:gsub("[\1\2]", "?")
+	text = privacyScrub(text, "<LocalPlayer>", "<OtherPlayer>", "<UserId>")
+	if maxBytes and #text > maxBytes then
+		local cut = maxBytes - 3
+		while cut > 0 and utf8.len(text:sub(1, cut)) == nil do
+			cut -= 1
+		end
+		text = text:sub(1, cut) .. "..."
+	end
+	return text
+end
+-- Path-like strings (chunknames, debug sources): same scrub, plus any account segment after Players.
+local function privacyPath(value)
+	local text = privacyText(value)
+	text = text:gsub("(Players[%./])([^%./%s\"']+)", function(prefix, segment)
+		if segment == "<LocalPlayer>" or segment == "<OtherPlayer>" then
+			return nil
+		end
+		return prefix .. "<OtherPlayer>"
+	end)
+	return text
+end
+-- Script source: identifier-safe replacements so the code still parses.
+local function longBracketLevel(text, pos)
+	local eq = text:match("^%[(=*)%[", pos)
+	if eq == nil then
+		return nil
+	end
+	return #eq
+end
+-- Collects the literal ranges (string contents and comments) of Luau source; code is never in a range.
+local function scanLiterals(text, pos, inInterp, ranges, depth)
+	local braceDepth = 0
+	while true do
+		local i = text:find("[%-\"'`%[{}]", pos)
+		if i == nil then
+			return #text + 1
+		end
+		local c = text:sub(i, i)
+		if c == "-" then
+			if text:sub(i + 1, i + 1) == "-" then
+				local level = longBracketLevel(text, i + 2)
+				if level ~= nil then
+					local startContent = i + 2 + level + 2
+					local closeStart, closeEnd = text:find("]" .. string.rep("=", level) .. "]", startContent, true)
+					table.insert(ranges, { startContent, if closeStart then closeStart - 1 else #text })
+					pos = if closeEnd then closeEnd + 1 else #text + 1
+				else
+					local newline = text:find("\n", i + 2, true)
+					table.insert(ranges, { i + 2, if newline then newline - 1 else #text })
+					pos = if newline then newline + 1 else #text + 1
+				end
+			else
+				pos = i + 1
+			end
+		elseif c == '"' or c == "'" then
+			local k, stop = i + 1, nil
+			while true do
+				local e = text:find("[\\\n" .. c .. "]", k)
+				if e == nil then
+					stop = #text + 1
+					break
+				end
+				if text:sub(e, e) == "\\" then
+					k = e + 2
+				else
+					stop = e
+					break
+				end
+			end
+			table.insert(ranges, { i + 1, stop - 1 })
+			pos = stop + 1
+		elseif c == "[" then
+			local level = longBracketLevel(text, i)
+			if level ~= nil then
+				local startContent = i + level + 2
+				local closeStart, closeEnd = text:find("]" .. string.rep("=", level) .. "]", startContent, true)
+				table.insert(ranges, { startContent, if closeStart then closeStart - 1 else #text })
+				pos = if closeEnd then closeEnd + 1 else #text + 1
+			else
+				pos = i + 1
+			end
+		elseif c == "`" then
+			local k, segStart = i + 1, i + 1
+			pos = #text + 1
+			while true do
+				local e = text:find("[\\`{]", k)
+				if e == nil then
+					table.insert(ranges, { segStart, #text })
+					break
+				end
+				local ch = text:sub(e, e)
+				if ch == "\\" then
+					k = e + 2
+				elseif ch == "`" then
+					table.insert(ranges, { segStart, e - 1 })
+					pos = e + 1
+					break
+				elseif depth >= 12 then
+					table.insert(ranges, { segStart, #text })
+					break
+				else
+					table.insert(ranges, { segStart, e - 1 })
+					k = scanLiterals(text, e + 1, true, ranges, depth + 1)
+					segStart = k
+				end
+			end
+		elseif c == "{" then
+			if inInterp then
+				braceDepth += 1
+			end
+			pos = i + 1
+		else
+			if inInterp then
+				if braceDepth == 0 then
+					return i + 1
+				end
+				braceDepth -= 1
+			end
+			pos = i + 1
+		end
+	end
+end
+local function sourceMayContainIdentity(text)
+	local lowered = lowerFull(text)
+	for _, m in ipairs(privacyMatcher()) do
+		if lowered:find(m.text, 1, true) then
+			return true
+		end
+	end
+	for id in pairs(privacy.userIds) do
+		if id >= 100 and text:find(string.format("%.0f", id), 1, true) then
+			return true
+		end
+	end
+	return false
+end
+-- Script source: names and known UserIds are replaced ONLY inside string literals and comments (plain,
+-- long-bracket and interpolated strings). Code identifiers and keywords are never touched, so the output
+-- parses wherever the input did; replacements are identifier-safe words.
+local function privacySource(text)
+	if type(text) ~= "string" or (#privacy.nameList == 0 and next(privacy.userIds) == nil) then
+		return text
+	end
+	if not sourceMayContainIdentity(text) then
+		return text
+	end
+	local ranges = {}
+	scanLiterals(text, 1, false, ranges, 0)
+	table.sort(ranges, function(a, b)
+		return a[1] < b[1]
+	end)
+	local out, cursor = {}, 1
+	for _, range in ipairs(ranges) do
+		local first, last = range[1], range[2]
+		if first >= cursor and last >= first then
+			table.insert(out, text:sub(cursor, first - 1))
+			table.insert(out, privacyScrub(text:sub(first, last), "LocalPlayer", "OtherPlayer", "UserId"))
+			cursor = last + 1
+		end
+	end
+	table.insert(out, text:sub(cursor))
+	return table.concat(out)
+end
+-- Table keys and similar identifiers: Player instances map to their label, strings go through privacyText.
+local function privacyKeyText(key, maxBytes)
+	if typeof(key) == "Instance" then
+		return privacyText(instanceName(key), maxBytes)
+	end
+	return privacyText(tostring(key), maxBytes)
+end
+local function privacyKeyDropped(key)
+	local lower = key:lower()
+	return lower == "displayname" or lower == "name" or lower:sub(1, 5) == "owner"
+end
+local idKeyPrefixes = { "emptied", "owned", "claimed", "killed", "target", "player", "user" }
+-- Returns the exported key name, or nil when the key must not be exported. A digit run is masked only when
+-- it is a known UserId or the key is a player-action prefix (any case, optional `_`/`-`) plus 6-12 digits.
+local function privacyKey(key)
+	if type(key) ~= "string" or privacyKeyDropped(key) then
+		return nil
+	end
+	-- Player names first, then known UserIds, then the unknown-id prefix rule.
+	local cleaned = privacyText(key)
+	local lowered = cleaned:lower()
+	for _, prefix in ipairs(idKeyPrefixes) do
+		local separator, digits = lowered:match("^" .. prefix .. "([_%-]?)(%d+)$")
+		if digits ~= nil and #digits >= 6 and #digits <= 12 then
+			cleaned = cleaned:sub(1, #prefix + #separator) .. "<UserId>"
+			break
+		end
+	end
+	return cleaned
+end
+local nonUserIdSuffixes = {
+	"placeid",
+	"gameid",
+	"assetid",
+	"productid",
+	"universeid",
+	"groupid",
+	"badgeid",
+	"passid",
+	"meshid",
+	"textureid",
+	"imageid",
+	"soundid",
+	"animationid",
+	"decalid",
+	"templateid",
+	"itemid",
+	"bundleid",
+	"jobid",
+	"serverid",
+}
+-- Id-holder keys: Owner*, *UserId, *PlayerId, *OwnerId. WeaponId, MusicId, a bare Id etc. are game ids.
+local function idLikeKey(key)
+	if type(key) ~= "string" then
+		return false
+	end
+	local lower = key:lower()
+	for _, suffix in ipairs(nonUserIdSuffixes) do
+		if lower:sub(-#suffix) == suffix then
+			return false
+		end
+	end
+	return lower:sub(1, 5) == "owner"
+		or lower:sub(-6) == "userid"
+		or lower:sub(-8) == "playerid"
+		or lower:sub(-7) == "ownerid"
+end
+local function privacyNumber(value, key)
+	if knownUserId(value) then
+		return "<UserId>"
+	end
+	if value == value and value ~= math.huge and value ~= -math.huge and value == math.floor(value) then
+		local digits = #string.format("%.0f", math.abs(value))
+		if digits >= 6 and digits <= 12 and idLikeKey(key) then
+			return "<UserId>"
+		end
+	end
+	if value ~= value or value == math.huge or value == -math.huge then
+		return tostring(value)
+	end
+	return value
+end
+local function privacyNum(n)
+	if knownUserId(n) then
+		return "<UserId>"
+	end
+	if n ~= n or n == math.huge or n == -math.huge then
+		return tostring(n)
+	end
+	if n == 0 then
+		return "0"
+	end
+	if math.abs(n) >= 10000 then
+		return string.format("%.0f", n)
+	end
+	return string.format("%.4g", n)
+end
+local function privacyStruct(value, kind)
+	local ok, text = pcall(function()
+		if kind == "Vector2" then
+			return ("Vector2(%s, %s)"):format(privacyNum(value.X), privacyNum(value.Y))
+		elseif kind == "Vector3" then
+			return ("Vector3(%s, %s, %s)"):format(privacyNum(value.X), privacyNum(value.Y), privacyNum(value.Z))
+		elseif kind == "NumberRange" then
+			return ("NumberRange(%s, %s)"):format(privacyNum(value.Min), privacyNum(value.Max))
+		elseif kind == "Color3" then
+			return ("Color3(%d, %d, %d)"):format(
+				math.floor(value.R * 255 + 0.5),
+				math.floor(value.G * 255 + 0.5),
+				math.floor(value.B * 255 + 0.5)
+			)
+		elseif kind == "UDim2" then
+			return ("UDim2(%s, %s, %s, %s)"):format(
+				privacyNum(value.X.Scale),
+				privacyNum(value.X.Offset),
+				privacyNum(value.Y.Scale),
+				privacyNum(value.Y.Offset)
+			)
+		elseif kind == "CFrame" then
+			local position = value.Position
+			local head = ("%s, %s, %s"):format(privacyNum(position.X), privacyNum(position.Y), privacyNum(position.Z))
+			local okRot, rx, ry, rz = pcall(function()
+				return value:ToEulerAnglesXYZ()
+			end)
+			if okRot and type(rx) == "number" and type(ry) == "number" and type(rz) == "number" then
+				return ("CFrame(%s, %s, %s, %s)"):format(head, privacyNum(rx), privacyNum(ry), privacyNum(rz))
+			end
+			return ("CFrame(%s)"):format(head)
+		elseif kind == "EnumItem" then
+			return tostring(value)
+		end
+		return nil
+	end)
+	if ok and type(text) == "string" then
+		return text
+	end
+	return nil
+end
+-- The single preview path for attribute values, ValueBase values and UI text.
+local function privacyPreview(value, key)
+	local kind = typeof(value)
+	if kind == "boolean" then
+		return value
+	elseif kind == "number" then
+		return privacyNumber(value, key)
+	elseif kind == "string" then
+		return privacyString(value)
+	end
+	return privacyStruct(value, kind) or kind
+end
+-- PRIVACY-END
 -- Identify Roblox-owned roots by reference, never by a game folder's name.
 -- CoreGui may also contain executor/game UI, so preserve its other branches.
 local systemRoots = {}
@@ -332,6 +1180,7 @@ local function status(message, ratio)
 	end
 end
 local function collect(outputDirectory)
+	privacyReset()
 	local scripts, remotes, seen = {}, {}, {}
 	local systemMemo, excludedScripts, excludedRemotes = {}, 0, 0
 	local rootSet = {}
@@ -390,7 +1239,7 @@ local function collect(outputDirectory)
 	for i, instance in ipairs(descendants) do
 		add(instance)
 		if i % 1000 == 0 then
-			task.wait()
+			privacyYield()
 		end
 	end
 	for _, name in ipairs({ "getscripts", "getnilinstances" }) do
@@ -406,13 +1255,13 @@ local function collect(outputDirectory)
 							for childIndex, child in ipairs(children) do
 								add(child)
 								if childIndex % 1000 == 0 then
-									task.wait()
+									privacyYield()
 								end
 							end
 						end
 					end
 					if index % 1000 == 0 then
-						task.wait()
+						privacyYield()
 					end
 				end
 			else
@@ -424,7 +1273,7 @@ local function collect(outputDirectory)
 	for index, instance in ipairs(scripts) do
 		sortNames[instance] = fullName(instance)
 		if index % 1000 == 0 then
-			task.wait()
+			privacyYield()
 		end
 	end
 	table.sort(scripts, function(a, b)
@@ -453,7 +1302,7 @@ local function collect(outputDirectory)
 			local node = {
 				id = ("n%06d"):format(#nodes + 1),
 				parentId = parent and parent.id or nil,
-				name = tostring(property(object, "Name") or "unnamed"),
+				name = instanceName(object),
 				className = tostring(property(object, "ClassName") or "Folder"),
 			}
 			table.insert(nodes, node)
@@ -754,7 +1603,7 @@ local function collect(outputDirectory)
 								recordNativeAttempt(true)
 							end
 						else
-							reason = tostring(result)
+							reason = privacyPath(tostring(result))
 							sourceStatus = "decompile_failed"
 							missingGroup = "decompile_error"
 							if degradeEnabled and hasBytecode then
@@ -867,6 +1716,7 @@ local function collect(outputDirectory)
 		end
 		local parseOk, parseError
 		if source then
+			source = privacySource(source)
 			local sourceId = sourceByText[source]
 			if sourceId then
 				stats.duplicate += 1
@@ -975,7 +1825,7 @@ local function collect(outputDirectory)
 			or (type(source) == "string" and #source > 32768)
 		then
 			local waitStart = clock()
-			task.wait()
+			privacyYield()
 			addStep("yieldWait", waitStart)
 			frameStart = clock()
 		end
@@ -998,17 +1848,7 @@ local function collect(outputDirectory)
 			)
 		end
 	end
-	local function safeAttributePreview(value)
-		local kind = typeof(value)
-		if kind == "boolean" then
-			return value
-		elseif kind == "number" then
-			return safeJsonNumber(value)
-		elseif kind == "string" then
-			return safeJsonString(value, 64)
-		end
-		return kind
-	end
+	local safeAttributePreview = privacyPreview
 	local function collectGameContext()
 		local ctx = {
 			placeVersion = 0,
@@ -1066,7 +1906,7 @@ local function collect(outputDirectory)
 					for _, c in ipairs(rawConsts) do
 						if type(c) == "string" and #c >= 2 and #c <= 48 and not seenC[c] and not c:find("[\r\n%z]") then
 							seenC[c] = true
-							table.insert(consts, c)
+							table.insert(consts, privacyText(c))
 							if #consts >= 6 then
 								break
 							end
@@ -1076,10 +1916,10 @@ local function collect(outputDirectory)
 			end
 			table.insert(ctx.runtimeConnections, {
 				remotePath = fullName(remoteInst),
-				remoteName = tostring(property(remoteInst, "Name") or ""),
+				remoteName = instanceName(remoteInst),
 				signal = signalName,
 				script = scriptPath,
-				source = src,
+				source = privacyPath(src),
 				funcName = funcName,
 				line = lineNum,
 				constants = if #consts > 0 then consts else nil,
@@ -1127,7 +1967,7 @@ local function collect(outputDirectory)
 					end
 				end
 				if idx % 100 == 0 then
-					task.wait()
+					privacyYield()
 				end
 			end
 		end
@@ -1156,7 +1996,7 @@ local function collect(outputDirectory)
 					table.insert(ctx.runtimeRemoteBindings, {
 						script = scriptPath,
 						remotePath = rPath,
-						remoteName = tostring(property(remInst, "Name") or ""),
+						remoteName = instanceName(remInst),
 						remoteClass = rCls,
 						funcName = funcName,
 						line = lineNum,
@@ -1204,7 +2044,7 @@ local function collect(outputDirectory)
 						break
 					end
 					if i % 1500 == 0 then
-						task.wait()
+						privacyYield()
 						if os.clock() - gcStart > 1.5 then
 							break
 						end
@@ -1261,7 +2101,7 @@ local function collect(outputDirectory)
 									end
 								end
 								if scanned % 2500 == 0 then
-									task.wait()
+									privacyYield()
 								end
 							end
 						end
@@ -1295,12 +2135,15 @@ local function collect(outputDirectory)
 		if CONFIG.SnapshotModules and available(api.getloadedmodules) then
 			-- Read-only runtime config snapshot: only modules the game already loaded (require returns the cached
 			-- table, it never re-runs module code). Tables are walked with next() so no __index/__pairs runs.
-			local function snapshotValue(value, depth, nodes)
+			local function snapshotValue(value, depth, nodes, key)
 				local kind = typeof(value)
 				if kind == "number" then
-					return safeJsonNumber(value)
+					return privacyNumber(value, key)
 				elseif kind == "string" then
-					return safeJsonString(value, 80)
+					if key ~= nil and idLikeKey(key) and value:match("^%d+$") and #value >= 6 and #value <= 12 then
+						return "<UserId>"
+					end
+					return privacyText(value, 80)
 				elseif kind == "boolean" then
 					return value
 				elseif kind == "function" then
@@ -1317,11 +2160,16 @@ local function collect(outputDirectory)
 							break
 						end
 						nodes.n += 1
-						out[safeJsonString(tostring(k), 48)] = snapshotValue(v, depth + 1, nodes)
+						local cleanKey = if type(k) == "string" then privacyKey(k) else privacyKeyText(k, 48)
+						if cleanKey == nil then
+							continue
+						end
+						out[safeJsonString(cleanKey, 48)] =
+							snapshotValue(v, depth + 1, nodes, if type(k) == "string" then k else key)
 					end
 					return out
 				end
-				return safeJsonString(tostring(value), 80)
+				return safeJsonString(privacyText(tostring(value), 80))
 			end
 			local okSnap, loaded = pcall(api.getloadedmodules)
 			if okSnap and type(loaded) == "table" then
@@ -1339,7 +2187,7 @@ local function collect(outputDirectory)
 						end)
 						local waitStart = os.clock()
 						while not done and os.clock() - waitStart < 0.25 do
-							task.wait()
+							privacyYield()
 						end
 						if done and okReq and type(result) == "table" then
 							table.insert(ctx.moduleSnapshots, {
@@ -1348,7 +2196,7 @@ local function collect(outputDirectory)
 							})
 							taken += 1
 						end
-						task.wait()
+						privacyYield()
 					end
 				end
 			end
@@ -1392,7 +2240,7 @@ local function collect(outputDirectory)
 			if okTags and type(allTags) == "table" then
 				local list = {}
 				for _, tag in ipairs(allTags) do
-					if type(tag) == "string" then
+					if type(tag) == "string" and privacyKey(tag) ~= nil then
 						local count = 0
 						local okTagged, tagged = pcall(function()
 							return cs:GetTagged(tag)
@@ -1400,7 +2248,7 @@ local function collect(outputDirectory)
 						if okTagged and type(tagged) == "table" then
 							count = #tagged
 						end
-						table.insert(list, { tag = tag, count = count })
+						table.insert(list, { tag = privacyKey(tag), count = count })
 					end
 				end
 				table.sort(list, function(a, b)
@@ -1436,10 +2284,13 @@ local function collect(outputDirectory)
 					for i = 1, math.min(#keys, 100) do
 						local k = keys[i]
 						local v = attrs[k]
-						ctx.playerAttributes[k] = {
-							type = typeof(v),
-							preview = safeAttributePreview(v),
-						}
+						local pk = privacyKey(k)
+						if pk then
+							ctx.playerAttributes[pk] = {
+								type = typeof(v),
+								preview = safeAttributePreview(v, k),
+							}
+						end
 					end
 				end
 				local okLs, ls = pcall(function()
@@ -1456,7 +2307,7 @@ local function collect(outputDirectory)
 								return child.Value
 							end)
 							table.insert(ctx.leaderstats, {
-								name = child.Name,
+								name = privacyText(instanceName(child), 48),
 								className = child.ClassName,
 								valueType = if okVal then typeof(val) else "unknown",
 							})
@@ -1482,7 +2333,7 @@ local function collect(outputDirectory)
 					entry.childCount = #children
 					local items = {}
 					for _, ch in ipairs(children) do
-						table.insert(items, { name = ch.Name, className = ch.ClassName })
+						table.insert(items, { name = instanceName(ch), className = ch.ClassName })
 					end
 					table.sort(items, function(a, b)
 						if a.name ~= b.name then
@@ -1507,7 +2358,10 @@ local function collect(outputDirectory)
 					table.sort(keys)
 					for i = 1, math.min(#keys, 50) do
 						local k = keys[i]
-						entry.attributes[k] = typeof(attrs[k])
+						local pk = privacyKey(k)
+						if pk then
+							entry.attributes[pk] = typeof(attrs[k])
+						end
 					end
 				end
 				ctx.services[serviceName] = entry
@@ -1535,23 +2389,33 @@ local function collect(outputDirectory)
 						local cls = property(inst, "ClassName")
 						if valueClasses[cls] then
 							local val = property(inst, "Value")
-							table.insert(ctx.configValues, {
-								path = fullName(inst),
-								className = cls,
-								value = safeAttributePreview(val),
-							})
+							if privacyKey(tostring(property(inst, "Name") or "")) ~= nil then
+								table.insert(ctx.configValues, {
+									path = fullName(inst),
+									className = cls,
+									value = safeAttributePreview(val, property(inst, "Name")),
+								})
+							end
 						elseif cls == "Configuration" then
 							local okA, attrs = pcall(inst.GetAttributes, inst)
 							if okA and type(attrs) == "table" and next(attrs) ~= nil then
 								local preview = {}
 								local cnt = 0
-								for k, v in pairs(attrs) do
+								local cKeys = {}
+								for k in pairs(attrs) do
 									if type(k) == "string" then
+										table.insert(cKeys, k)
+									end
+								end
+								table.sort(cKeys)
+								for _, k in ipairs(cKeys) do
+									local pk = privacyKey(k)
+									if pk then
 										cnt += 1
 										if cnt > 12 then
 											break
 										end
-										preview[k] = safeAttributePreview(v)
+										preview[pk] = safeAttributePreview(attrs[k], k)
 									end
 								end
 								table.insert(ctx.configValues, {
@@ -1562,7 +2426,7 @@ local function collect(outputDirectory)
 							end
 						end
 						if idx % 1000 == 0 then
-							task.wait()
+							privacyYield()
 						end
 					end
 				end
@@ -1576,13 +2440,21 @@ local function collect(outputDirectory)
 			local okA, attrs = pcall(inst.GetAttributes, inst)
 			if okA and type(attrs) == "table" then
 				local cnt = 0
-				for k, v in pairs(attrs) do
+				local keys = {}
+				for k in pairs(attrs) do
 					if type(k) == "string" then
+						table.insert(keys, k)
+					end
+				end
+				table.sort(keys)
+				for _, k in ipairs(keys) do
+					local pk = privacyKey(k)
+					if pk then
 						cnt += 1
 						if cnt > (limit or 64) then
 							break
 						end
-						out[k] = safeAttributePreview(v)
+						out[pk] = safeAttributePreview(attrs[k], k)
 					end
 				end
 			end
@@ -1618,8 +2490,8 @@ local function collect(outputDirectory)
 						local pAttrs = captureAttributes(inst, 12)
 						table.insert(ctx.proximityPrompts, {
 							path = safeJsonString(fullName(inst)),
-							actionText = safeJsonString(property(inst, "ActionText") or "", 80),
-							objectText = safeJsonString(property(inst, "ObjectText") or "", 80),
+							actionText = privacyText(property(inst, "ActionText"), 80),
+							objectText = privacyText(property(inst, "ObjectText"), 80),
 							holdDuration = safeJsonNumber(property(inst, "HoldDuration")),
 							maxDistance = safeJsonNumber(property(inst, "MaxActivationDistance")),
 							requiresLineOfSight = property(inst, "RequiresLineOfSight"),
@@ -1628,14 +2500,14 @@ local function collect(outputDirectory)
 						})
 					end
 					if idx % 1000 == 0 then
-						task.wait()
+						privacyYield()
 					end
 				end
 			end
 			-- Compact World Tree snapshot: top-level containers + 1 representative sample archetype per repeating group
 			local function snapshotArchetype(inst, depth, maxDepth)
 				local cls = tostring(property(inst, "ClassName") or "Instance")
-				local nm = tostring(property(inst, "Name") or "")
+				local nm = instanceName(inst)
 				local node = { name = nm, className = cls }
 				local attrs = captureAttributes(inst, 16)
 				if next(attrs) ~= nil then
@@ -1653,7 +2525,7 @@ local function collect(outputDirectory)
 				local order = {}
 				for _, child in ipairs(kids) do
 					local cCls = tostring(property(child, "ClassName") or "Instance")
-					local cNm = tostring(property(child, "Name") or "")
+					local cNm = instanceName(child)
 					-- Group repeating siblings by (className, stripped trailing number)
 					local stem = cNm:gsub("[_%-%s]*%d+$", "")
 					if stem == "" then
@@ -1747,14 +2619,14 @@ local function collect(outputDirectory)
 				if not uiClasses[cls] then
 					return nil
 				end
-				local node = { name = tostring(property(inst, "Name") or ""), className = cls }
+				local node = { name = instanceName(inst), className = cls }
 				if cls == "ScreenGui" then
 					node.enabled = property(inst, "Enabled")
 				else
 					node.visible = property(inst, "Visible")
 				end
 				if cls == "TextButton" or cls == "TextLabel" or cls == "TextBox" then
-					local txt = safeJsonString(property(inst, "Text") or "", 40)
+					local txt = privacyText(property(inst, "Text"), 40)
 					if txt ~= "" then
 						node.text = txt
 					end
@@ -1771,7 +2643,7 @@ local function collect(outputDirectory)
 				for _, child in ipairs(kids) do
 					local cCls = tostring(property(child, "ClassName") or "")
 					if uiClasses[cCls] then
-						local cNm = tostring(property(child, "Name") or "")
+						local cNm = instanceName(child)
 						local stem = cNm:gsub("[_%-%s]*%d+$", "")
 						if stem == "" then
 							stem = cNm
@@ -1827,7 +2699,7 @@ local function collect(outputDirectory)
 					end
 					local cls = property(inst, "ClassName")
 					if cls == "TextButton" or cls == "ImageButton" then
-						local txt = if cls == "TextButton" then safeJsonString(property(inst, "Text") or "", 48) else ""
+						local txt = if cls == "TextButton" then privacyText(property(inst, "Text"), 48) else ""
 						table.insert(ctx.uiButtons, {
 							path = safeJsonString(fullName(inst)),
 							className = cls,
@@ -1835,7 +2707,7 @@ local function collect(outputDirectory)
 						})
 					end
 					if idx % 1000 == 0 then
-						task.wait()
+						privacyYield()
 					end
 				end
 			end
@@ -1897,7 +2769,7 @@ local function collect(outputDirectory)
 							end
 							if not constSet[c] and #constList < 8 then
 								constSet[c] = true
-								table.insert(constList, c)
+								table.insert(constList, privacyText(c))
 							end
 						end
 					end
@@ -1968,7 +2840,7 @@ local function collect(outputDirectory)
 				end
 				checkedSignals += 1
 				if checkedSignals % 30 == 0 then
-					task.wait()
+					privacyYield()
 				end
 				local okConns, conns = pcall(api.getconnections, signal)
 				if not okConns or type(conns) ~= "table" then
@@ -2059,9 +2931,7 @@ local function collect(outputDirectory)
 						local cls = property(inst, "ClassName")
 						if cls == "TextButton" or cls == "ImageButton" then
 							scannedBtns += 1
-							local txt = if cls == "TextButton"
-								then safeJsonString(property(inst, "Text") or "", 28)
-								else ""
+							local txt = if cls == "TextButton" then privacyText(property(inst, "Text"), 28) else ""
 							local lbl = fullName(inst)
 							if txt ~= "" then
 								lbl = lbl .. " (" .. txt .. ")"
@@ -2070,7 +2940,7 @@ local function collect(outputDirectory)
 							pcall(inspectTriggerSignal, "UIButton", lbl, inst.Activated)
 						end
 						if idx % 400 == 0 then
-							task.wait()
+							privacyYield()
 						end
 					end
 				end
@@ -2080,7 +2950,7 @@ local function collect(outputDirectory)
 				if #ctx.verifiedLiveFlows >= 250 or (os.clock() - flowStart) > 2.0 then
 					break
 				end
-				local act = safeJsonString(property(prm, "ActionText") or "", 28)
+				local act = privacyText(property(prm, "ActionText"), 28)
 				local lbl = fullName(prm) .. (if act ~= "" then (" (" .. act .. ")") else "")
 				pcall(inspectTriggerSignal, "ProximityPrompt", lbl, prm.Triggered)
 			end
@@ -2267,7 +3137,9 @@ local function runExport(format)
 				outputDirectory = CONFIG.OutputRoot
 				CONFIG.OutputRoot ..= "/export"
 			else
-				packagingNote = "Folder packaging unavailable (" .. tostring(result) .. "); using flat files."
+				packagingNote = "Folder packaging unavailable ("
+					.. privacyPath(tostring(result))
+					.. "); using flat files."
 				warn("[AHL Exporter] " .. packagingNote)
 			end
 		end
@@ -2286,9 +3158,13 @@ local function runExport(format)
 			}
 		end
 		status("Roblox place save failed; preparing AHL fallback", 0)
-		local report = collect(outputDirectory)
+		local okCollect, report = pcall(collect, outputDirectory)
+		privacyStop()
+		if not okCollect then
+			error(report, 0)
+		end
 		report.outputDirectory, report.packagingNote = outputDirectory, packagingNote
-		report.fallbackReason = tostring(result)
+		report.fallbackReason = privacyPath(tostring(result))
 		writeAhl(report)
 		status("Roblox place save failed; saved " .. report.outputFile, 1)
 		if uiFallback then
@@ -2296,7 +3172,11 @@ local function runExport(format)
 		end
 		return report
 	end
-	local report = collect(outputDirectory)
+	local okCollect, report = pcall(collect, outputDirectory)
+	privacyStop()
+	if not okCollect then
+		error(report, 0)
+	end
 	report.outputDirectory, report.packagingNote = outputDirectory, packagingNote
 	if format == "rbxlx" or format == "roblox" then
 		report.fallbackReason = "Roblox place unavailable: " .. table.concat(capability.missingXml, ", ")

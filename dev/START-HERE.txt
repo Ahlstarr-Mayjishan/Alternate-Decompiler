@@ -69,6 +69,7 @@ payload schemas, handler signatures, and game mechanics into `_ref/`:
   - `potassium-rojo-tui.exe --diff <old-workspace> <new-workspace> [--compact | --md]` (semantic patch/balance diff)
   - `potassium-rojo-tui.exe --convert --polish [--annotate-types] <input> <output>` (auto-polish + Hex-Rays param hints)
   - `potassium-rojo-tui.exe --setup-mcp <converted-workspace>` (refresh MCP paths after moving a folder)
+  - `potassium-rojo-tui.exe --install-mcp <parent-folder> [<export-subfolder>]` (write MCP client config into your project root, pointing at an export subfolder by relative path)
   - `potassium-rojo-tui.exe --query <converted-workspace> <overview|clusters|graph|path|impact|uimap|diff|remote|callers|trace|symbol|table|mechanic|flows|statebus|classes|dossier|health|search|slice> [--compact]`
   - `potassium-rojo-tui.exe --reindex <converted-workspace> [--spy-log <spy.jsonl>] [--previous <old-ws>]`
 - `_ref/INDEX.md`, `_ref/REMOTES.md`, `_ref/CHANGES.md`, `_ref/UNRESOLVED.md`, `_ref/graph.json`.

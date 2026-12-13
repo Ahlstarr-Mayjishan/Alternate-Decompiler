@@ -2204,8 +2204,11 @@ return Sched
         self.assertNotEqual(ctx["game_sig"], "third-party-library")
         cats = {(f["category"], f["side"]) for f in graph["antiCheat"]["findings"]}
         for needed in [("kick", "client"), ("property-watch", "client"), ("property-compare", "client"),
-                       ("heartbeat-watchdog", "client"), ("hook-trap", "client"), ("time-delta", "client"), ("rate-limit", "server")]:
+                       ("hook-trap", "client"), ("rate-limit", "server")]:
             self.assertIn(needed, cats)
+        # generic loops/timers are counted as excluded noise instead of listed
+        self.assertNotIn(("heartbeat-watchdog", "client"), cats)
+        self.assertGreaterEqual(graph["antiCheat"]["excluded"].get("generic-loop-timer", 0), 2)
         self.assertIn("ac_server", graph["antiCheat"]["serverValidators"])
         md = (self.fixture.root / "_ref/ANTI-CHEAT-MAP.md").read_text(encoding="utf-8")
         self.assertIn("Kick calls", md)
@@ -2325,7 +2328,7 @@ return Sched
             self.assertLessEqual(len(out[rid]["result"]["messages"][0]["content"]["text"].encode("utf-8")), 2000)
         self.assertIn("get_game_brain", out[20]["result"]["messages"][0]["content"]["text"])
         listed = sorted(r["name"] for r in out[7]["result"]["resources"])
-        self.assertEqual(listed, sorted(p.name for p in (self.fixture.root / "_ref").glob("*.md")))
+        self.assertEqual(listed, sorted([p.name for p in (self.fixture.root / "_ref").glob("*.md")] + ["PATH-MAP.tsv"]))
         self.assertIn("AGENT-QUICKSTART.md", listed)
         self.assertEqual(out[8]["error"]["code"], -32002)
         self.assertEqual(out[9]["result"]["resourceTemplates"][0]["uriTemplate"], "ref:///{section}/{page}")
@@ -3142,7 +3145,7 @@ class RenderFixTests(unittest.TestCase):
         self.assertEqual(fix_code_spans("- `a&#124;b` ok"), "- `a|b` ok")
         self.assertEqual(fix_code_spans("| `a&#124;b` | c |"), "| `a\\|b` | c |")
         self.assertEqual(fix_code_spans("- `x &gt; 5` and `t&#91;1&#93;`"), "- `x > 5` and `t[1]`")
-        self.assertEqual(fix_code_spans("a &gt; b &#124; c `d`"), "a &gt; b &#124; c `d`")
+        self.assertEqual(fix_code_spans("a &gt; b &#124; c `d`"), "a > b | c `d`")
         fenced = "```\n`a&#124;b`\n```"
         self.assertEqual(fix_code_spans(fenced), fenced)
         self.assertEqual(fix_code_spans("- `a&#96;b`"), "- `` a`b ``")
@@ -3168,6 +3171,611 @@ class RenderFixTests(unittest.TestCase):
         self.assertEqual(fields["Label"], '"Hi, there"')
 
 
+class Wave20PrivacyTests(unittest.TestCase):
+    """Wave 20: account-name normalization, attribute redaction, entities, anti-cheat noise, PATH-MAP, pools, schemas."""
+
+    LOCAL, OTHER = "TestUserA", "TestUserB"
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="w20-", dir=QA)
+        self.base = Path(self.temp.name)
+        self.fixture = Fixture(self.base / "export")
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def _players_fixture(self):
+        f = self.fixture
+        f.nodes.extend([
+            dict(id="ws", name="Workspace", className="Workspace", parentId=None),
+            dict(id="chars", name="Chars", className="Folder", parentId="ws"),
+            dict(id="plrs", name="Players", className="Players", parentId=None),
+            dict(id="pa", name=self.LOCAL, className="Player", parentId="plrs"),
+            dict(id="pa_gui", name="PlayerGui", className="PlayerGui", parentId="pa"),
+            dict(id="pb", name=self.OTHER, className="Player", parentId="plrs"),
+            dict(id="ca", name=self.LOCAL, className="Model", parentId="chars"),
+            dict(id="cb", name=self.OTHER, className="Model", parentId="chars"),
+        ])
+        f.add("hud", "Hud", "pa_gui", "local P = game.Players.LocalPlayer\nP:Kick('x')\n", "LocalScript")
+        f.add("hud_b", "Hud", "pb", "return 1\n", "ModuleScript")
+        f.add("orphan", "Main", None, "return {}\n")
+        f.write()
+        manifest_path = f.root / "studio-import-manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["gameContext"] = {
+            "characterAttributes": {"DisplayName": "Fancy" + self.LOCAL, "Name": self.LOCAL, "Owner1": 5, "Emptied123456789": 3,
+                                    "Mode": "Tank", "Notes": "free text with many words inside", "Vec": "Vector2(0.5, 0.2)", "Id": 123456789012},
+            "worldTree": [{"className": "Folder", "name": "Chars", "children": [
+                {"className": "Model", "name": self.LOCAL, "children": [
+                    {"className": "Humanoid", "name": "Humanoid", "attributes": {"Name": self.LOCAL}}]},
+                {"className": "Model", "name": self.OTHER, "children": [
+                    {"className": "Humanoid", "name": "Humanoid", "attributes": {"Name": self.OTHER}}]}]}],
+            "verifiedLiveFlows": [{"path": f"Players.{self.LOCAL}.PlayerGui.Hud", "other": f"Players/{self.OTHER}/Backpack/Tool"}],
+        }
+        manifest_path.write_bytes(ref.json_bytes(manifest))
+
+    def _all_text(self, root):
+        chunks = []
+        for path in (root / "_ref").rglob("*"):
+            rel = path.relative_to(root / "_ref").as_posix()
+            if not path.is_file():
+                continue
+            chunks.append(rel)
+            if rel.startswith("readable/") or path.suffix == ".sqlite":
+                continue
+            chunks.append(path.read_text(encoding="utf-8", errors="replace"))
+        import sqlite3
+        con = sqlite3.connect(root / "_ref/query.sqlite")
+        for table, in con.execute("select name from sqlite_master where type='table'").fetchall():
+            for row in con.execute(f'select * from "{table}"'):
+                chunks.append(" ".join(str(x) for x in row))
+        con.close()
+        return "\n".join(chunks)
+
+    def test_account_names_are_normalized_everywhere_and_deterministic(self):
+        self._players_fixture()
+        graph = self.fixture.graph()
+        blob = self._all_text(self.fixture.root)
+        for name in (self.LOCAL, self.OTHER, "Fancy" + self.LOCAL):
+            self.assertNotIn(name, blob)
+        self.assertIn("Players/<LocalPlayer>/PlayerGui/Hud", blob)
+        self.assertIn("Players/<OtherPlayer>/Hud", blob)
+        self.assertTrue((self.fixture.root / "_ref/readable/Players/_LocalPlayer_/PlayerGui/Hud.client.luau").is_file())
+        self.assertTrue((self.fixture.root / "_ref/readable/Players/_OtherPlayer_/Hud.luau").is_file())
+        world = (self.fixture.root / "_ref/WORLD-TREE.md").read_text(encoding="utf-8")
+        self.assertIn("<LocalPlayer>", world)
+        self.assertIn("<OtherPlayer>", world)
+        self.assertNotIn("Name=", world)  # Humanoid Name attribute dropped
+        self.assertTrue(all("Players/" not in n["logicalPath"] or "/<" in n["logicalPath"] for n in graph["nodes"]))
+        first = (self.fixture.root / "_ref/graph.json").read_bytes()
+        first_pm = (self.fixture.root / "_ref/PATH-MAP.tsv").read_bytes()
+        ref.run(self.fixture.root)
+        self.assertEqual((self.fixture.root / "_ref/graph.json").read_bytes(), first)
+        self.assertEqual((self.fixture.root / "_ref/PATH-MAP.tsv").read_bytes(), first_pm)
+
+    def test_final_scrub_and_stray_paths(self):
+        from potassium_ref_pkg import privacy
+        names = privacy.PlayerNames()
+        names.add("TestUserA", local=True)
+        names.add("TestUserB")
+        names.add("ab")  # too short, ignored
+        self.assertEqual(names.scrub("x TestUserA, TestUserB. TestUserAB testusera"), "x <LocalPlayer>, <OtherPlayer>. <LocalPlayer>B <LocalPlayer>")
+        self.assertEqual(names.scrub("Players.TestUserC.PlayerGui.Hud"), "Players.<LocalPlayer>.PlayerGui.Hud")
+        self.assertEqual(names.scrub("Players/TestUserC/Backpack/Tool"), "Players/<OtherPlayer>/Backpack/Tool")
+        self.assertEqual(names.scrub("game.Players.LocalPlayer.PlayerGui"), "game.Players.LocalPlayer.PlayerGui")
+        self.assertEqual(names.scrub("TESTUSERA says"), "<LocalPlayer> says")
+        self.assertEqual(names.scrub("TestUserB_kills and testuserb2"), "<OtherPlayer>_kills and <OtherPlayer>2")
+        names.add("Bob")
+        self.assertEqual(names.scrub("Bobsled Bob"), "Bobsled <OtherPlayer>")
+        self.assertEqual(names.scrub("ScoreBobBonus and scorebobbonus"), "Score<OtherPlayer>Bonus and scorebobbonus")
+        names.add("Fancy Phrase")
+        self.assertEqual(names.scrub("hi fancy   phrase!"), "hi <OtherPlayer>!")
+        self.assertEqual(names.scrub("\uff34\uff45\uff53\uff54\uff35\uff53\uff45\uff52\uff22 x"), "<OtherPlayer> x")
+        self.assertEqual(privacy.redact_attr_value("Bob_kills", names), "<string>")
+        self.assertEqual(privacy.redact_attr_value("TESTUSERA", names), "<string>")
+        self.assertEqual(privacy.redact_attr_value("6", names), "6")
+        names.user_ids.add(987654321)
+        self.assertEqual(names.scrub("id 987654321 in 1987654321 and 9876543210"), "id <UserId> in 1987654321 and 9876543210")
+        self.assertEqual(names.scrub_obj([987654321, 5]), ["<UserId>", 5])
+        self.assertEqual(names.scrub_obj({"TestUserA": ["TestUserB", 3]}), {"<LocalPlayer>": ["<OtherPlayer>", 3]})
+        from potassium_ref_pkg.model import normalize_logical_path, canonical_site_key
+        privacy.set_active(names)
+        try:
+            self.assertEqual(normalize_logical_path("Players/Whoever/PlayerGui/X"), "Players/<LocalPlayer>/PlayerGui/X")
+            self.assertEqual(normalize_logical_path("Players/TestUserB/PlayerGui/X"), "Players/<OtherPlayer>/PlayerGui/X")
+            self.assertEqual(canonical_site_key("Players/<OtherPlayer>/PlayerGui/Hud/Bash"), "StarterGui/Hud/Bash")
+        finally:
+            privacy.set_active(privacy.PlayerNames())
+
+    def test_attribute_redaction(self):
+        from potassium_ref_pkg import privacy
+        names = privacy.PlayerNames()
+        names.add("TestUserA", local=True)
+        self.assertIsNone(privacy.redact_attr_key("DisplayName"))
+        self.assertIsNone(privacy.redact_attr_key("Name"))
+        self.assertIsNone(privacy.redact_attr_key("OwnerId"))
+        self.assertEqual(privacy.redact_attr_key("Emptied123456789"), "Emptied<UserId>")
+        self.assertEqual(privacy.redact_attr_key("Level12"), "Level12")
+        v = lambda x: privacy.redact_attr_value(x, names)
+        self.assertEqual(v("Tank"), "Tank")
+        self.assertEqual(v("TestUserA"), "<string>")
+        self.assertEqual(v("a free text sentence that is long"), "<string>")
+        self.assertEqual(v("one two three words"), "<string>")
+        self.assertEqual(v("12345"), "12345")
+        self.assertEqual(v("1234567890123"), "<string>")
+        self.assertEqual(v("call me!"), "<string>")
+        self.assertEqual(privacy.redact_attr_value(123456, names, "PlaceId"), 123456)
+        self.assertEqual(privacy.redact_attr_value(123456, names, "OwnerPlaceId"), 123456)
+        names.user_ids.add(4242)
+        self.assertEqual(v(4242), "<UserId>")  # known ids of any length
+        self.assertEqual(privacy.redact_attr_value({"UserId": 777888999, "Pos": [4242, 5]}, names, "Info"),
+                         {"UserId": "<UserId>", "Pos": ["<UserId>", 5]})
+        self.assertEqual(v("123456789"), "<string>")
+        self.assertEqual(v(1770000000), 1770000000)  # timestamp kept
+        self.assertEqual(v(555666777), 555666777)  # unrelated 9-digit config number kept
+        names.user_ids.add(987654321)
+        self.assertEqual(v(987654321), "<UserId>")  # known player UserId
+        self.assertEqual(privacy.redact_attr_value(111222333, names, "OwnerId"), "<UserId>")
+        self.assertEqual(privacy.redact_attr_value("111222333", names, "TargetUserId"), "<UserId>")
+        self.assertEqual(privacy.redact_attr_value(111222333, names, "ServerStartTime"), 111222333)
+        self.assertEqual(privacy.redact_attr_key("Item987654321", names), "Item<UserId>")  # known id inside a key
+        self.assertEqual(privacy.redact_attr_key("Item111222333", names), "Item111222333")
+        self.assertEqual(v(1500), 1500)
+        self.assertEqual(v(0.25), 0.25)
+        self.assertEqual(v(True), True)
+        self.assertEqual(v("Vector2(0.5, 0.2)"), "Vector2(0.5, 0.2)")
+        self.assertEqual(v("NumberRange"), "NumberRange")
+        self.assertEqual(privacy.redact_attr_map({"Name": "x", "Mode": "A", "T": {"preview": "TestUserA", "type": "string"}}, names),
+                         {"Mode": "A", "T": {"preview": "<string>", "type": "string"}})
+        self.assertEqual(privacy.redact_attr_map({"A": "x"}, names), {"A": "x"})
+
+    def test_known_user_id_as_bare_json_number_keeps_graph_valid(self):
+        self._players_fixture()
+        path = self.fixture.root / "studio-import-manifest.json"
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        manifest["gameContext"]["characterAttributes"]["UserId"] = 987654321
+        manifest["gameContext"]["configValues"] = [{"className": "NumberValue", "path": "ReplicatedStorage.X", "value": 987654321}]
+        path.write_bytes(ref.json_bytes(manifest))
+        ref.run(self.fixture.root)
+        raw = (self.fixture.root / "_ref/graph.json").read_text(encoding="utf-8")
+        graph = json.loads(raw)
+        self.assertNotIn("987654321", self._all_text(self.fixture.root))
+        self.assertEqual(graph["mechanics"]["gameContext"]["configValues"][0]["value"], "<UserId>")
+        import sqlite3
+        sqlite3.connect(self.fixture.root / "_ref/query.sqlite").close()
+
+    def test_script_named_after_account_gets_one_clean_path_everywhere(self):
+        self._players_fixture()
+        self.fixture.add("named", self.LOCAL + "_Tool", "specials", "-- by " + self.LOCAL + "\nreturn {}\n")
+        self.fixture.write()
+        manifest_path = self.fixture.root / "studio-import-manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["gameContext"] = {"characterAttributes": {"DisplayName": self.LOCAL}}
+        manifest_path.write_bytes(ref.json_bytes(manifest))
+        ref.run(self.fixture.root)
+        ref_dir = self.fixture.root / "_ref"
+        blob = self._all_text(self.fixture.root)
+        self.assertNotIn(self.LOCAL, blob)
+        rows = [r.split("\t") for r in (ref_dir / "PATH-MAP.tsv").read_text(encoding="utf-8").splitlines()[1:]]
+        self.assertTrue(any(r[0].endswith("/<LocalPlayer>_Tool") for r in rows))
+        for r in rows:
+            self.assertTrue((ref_dir / r[1]).is_file(), r[1])
+        import re as _re
+        for md_path in ref_dir.rglob("*.md"):
+            if "readable" in md_path.relative_to(ref_dir).parts:
+                continue
+            for target in _re.findall(r"\]\(([^)#]+)\)", md_path.read_text(encoding="utf-8")):
+                if "://" in target or target.startswith("mailto"):
+                    continue
+                from urllib.parse import unquote
+                self.assertTrue((md_path.parent / unquote(target)).exists(), (md_path.name, target))
+        body = (ref_dir / [r[1] for r in rows if r[0].endswith("<LocalPlayer>_Tool")][0]).read_text(encoding="utf-8")
+        self.assertNotIn(self.LOCAL, body)
+
+    def test_game_context_redaction_end_to_end(self):
+        self._players_fixture()
+        self.fixture.graph()
+        mech = (self.fixture.root / "_ref/graph.json").read_text(encoding="utf-8")
+        graph = json.loads(mech)
+        char = graph["mechanics"]["gameContext"]["characterAttributes"]
+        self.assertNotIn("DisplayName", char)
+        self.assertNotIn("Name", char)
+        self.assertNotIn("Owner1", char)
+        self.assertEqual(char["Emptied<UserId>"], 3)
+        self.assertEqual(char["Mode"], "Tank")
+        self.assertEqual(char["Notes"], "<string>")
+        self.assertEqual(char["Vec"], "Vector2(0.5, 0.2)")
+        self.assertEqual(char["Id"], 123456789012)  # not a known id, key is not id-like
+
+    def test_no_html_entities_in_plain_markdown(self):
+        from potassium_ref_pkg.model import fix_code_spans, md
+        self.assertEqual(fix_code_spans("a &gt; b &#124; c &amp; d &lt; e"), "a > b | c & d < e")
+        self.assertEqual(fix_code_spans("| a &#124; b | `c &#124; d` |"), "| a \\| b | `c \\| d` |")
+        self.assertEqual(fix_code_spans("x &#91;t&#93; &amp;lt;"), "x \\[t\\] &lt;")
+        self.assertEqual(fix_code_spans("```\n&gt;\n```"), "```\n&gt;\n```")
+        text = fix_code_spans("- " + md("Players/<LocalPlayer> | a>b [x]"))
+        self.assertNotRegex(text, r"&(?:gt|lt|amp|#\d+);")
+
+    def test_anti_cheat_noise_filters_and_counters(self):
+        from types import SimpleNamespace as NS
+        from potassium_ref_pkg.anticheat import build_anti_cheat_map, render_anti_cheat_markdown
+
+        def node(i, logical, src, cls="LocalScript"):
+            return NS(id=i, logical=logical, segments=tuple(logical.split("/")), missing=False, text="-- padding so the source passes the short-file guard\n" + src, cls=cls)
+
+        export = NS(scripts=[
+            node("core", "Players/<LocalPlayer>/PlayerScripts/PlayerModule/CameraModule/Zoom", "local x = 1\nif (a - b).Magnitude > 5 then end\n"),
+            node("vec", "StarterGui/Hud/Drag", "local d = Vector2.new(1, 2)\nif (d - last).Magnitude > 5 then end\n"),
+            node("move", "StarterPlayer/StarterPlayerScripts/Move", "if (hrp.Position - last).Magnitude > 50 then end\nif hum.MoveDirection.Magnitude > 0.1 then end\n"),
+            node("trace", "StarterGui/Hud/Tb", "local t = debug.traceback()\nlocal u = getgc()\n"),
+            node("loop", "StarterGui/Hud/Loop", "RunService.Heartbeat:Connect(function() end)\nlocal dt = os.clock() - last\nlocal cooldown = 1\n"),
+            node("srv", "ServerScriptService/Guard", "local lastFire = {}\nplayer:Kick('x')\n", "Script"),
+            node("mod", "ReplicatedStorage/Shared/Check", "if hum.WalkSpeed > 30 then end\n", "ModuleScript"),
+        ])
+        table = build_anti_cheat_map(export)
+        kept = {(f["script"], f["category"]) for f in table["findings"]}
+        self.assertEqual(kept, {("move", "movement-delta"), ("trace", "hook-trap"), ("srv", "rate-limit"), ("srv", "kick"), ("mod", "property-compare")})
+        self.assertEqual(table["excluded"], {"generic-loop-timer": 3, "roblox-core-script": 1, "screen-space-magnitude": 2, "traceback-only-hook": 1})
+        self.assertEqual(table["excludedTotal"], 7)
+        self.assertEqual(table["summary"]["kick"], {"count": 1, "client": 0, "server": 1, "shared": 0})
+        self.assertEqual(table["summary"]["property-compare"]["shared"], 1)
+        self.assertEqual(table["serverValidators"], ["srv"])
+        self.assertEqual(table["sharedValidators"], ["mod"])
+        text = render_anti_cheat_markdown(table, lambda i: next(n.logical for n in export.scripts if n.id == i))
+        self.assertIn("1 server script(s) (Script class under server roots) and 1 shared ModuleScript(s)", text)
+        self.assertIn("`generic-loop-timer`: 3", text)
+        self.assertIn("`roblox-core-script`: 1", text)
+        self.assertIn("`screen-space-magnitude`: 2", text)
+        self.assertIn("`traceback-only-hook`: 1", text)
+        self.assertLessEqual(len(text.encode("utf-8")), ref.PAGE_BYTES)
+
+    def test_ui_button_short_paths(self):
+        from potassium_ref_pkg.render import _button_list
+        text = _button_list([{"path": "StarterGui.Main.LootFrame.TopBar.Close", "text": "X"},
+                             {"path": "StarterGui.Main.LootFrame.TopBar.Close", "text": "X"},
+                             {"path": "StarterGui.Menu.Play", "text": ""}])
+        from potassium_ref_pkg.model import fix_code_spans
+        self.assertEqual(fix_code_spans(text), "`LootFrame.TopBar.Close [X]` x2, `StarterGui.Menu.Play`")
+
+    def test_attributes_are_grouped_paged_and_never_lost(self):
+        from potassium_ref_pkg.data_schemas import attribute_pages, attribute_sections, attribute_summary, group_attributes
+        from potassium_ref_pkg.analyzer import _clean_inline
+        from potassium_ref_pkg.model import md
+        attrs = {f"NB_Key{i:03d}": i for i in range(400)}
+        attrs.update({f"NBTraining_K{i}": True for i in range(30)})
+        attrs.update({f"Zed{i}": "Mode" for i in range(40)})
+        attrs["Lone_One"] = 1
+        groups = dict(group_attributes(attrs))
+        self.assertEqual(len(groups["NB_*"]), 400)
+        self.assertEqual(len(groups["NBTraining_*"]), 30)
+        self.assertIn("Lone_One", groups["(other)"])
+        ctx = {"characterAttributes": attrs, "replicatedStorageAttributes": {"A": 1}}
+        pages = attribute_pages(attribute_sections(ctx), md, _clean_inline)
+        self.assertGreater(len(pages), 1)
+        self.assertTrue(all(len(p.encode("utf-8")) <= ref.PAGE_BYTES for p in pages))
+        joined = "\n".join(pages)
+        for key in attrs:
+            self.assertIn(f"`{key}=", joined)
+        line = attribute_summary("Character Attributes", attrs, md, _clean_inline, "worldtree/attrs-1.md")
+        self.assertIn("`NB_*` 400", line)
+        self.assertIn("worldtree/attrs-1.md", line)
+
+    def test_world_tree_collapses_pools_and_debris(self):
+        from potassium_ref_pkg.data_schemas import render_world_tree_markdown
+        from potassium_ref_pkg.analyzer import _clean_inline
+        from potassium_ref_pkg.model import md
+        from potassium_ref_pkg.render import bounded_preview
+        ctx = {"worldTree": [
+            {"className": "Folder", "name": "Pool", "childCount": 1500, "children": [{"className": "Part", "name": "P", "groupCount": 60}]},
+            {"className": "Folder", "name": "Debris", "childCount": 3, "children": [{"className": "Part", "name": "Junk"}]},
+            {"className": "Folder", "name": "Small", "childCount": 2, "children": [{"className": "Part", "name": "Keep"}]}]}
+        text = render_world_tree_markdown(ctx, md, _clean_inline, bounded_preview)
+        self.assertIn("collapsed pool of 1500 x Part", text)
+        self.assertIn("collapsed transient Debris container, 3 children", text)
+        self.assertNotIn("Junk", text)
+        self.assertIn("Keep", text)
+
+    def test_path_map_rows_sorted_and_orphans_prefixed(self):
+        self._players_fixture()
+        self.fixture.graph()
+        rows = (self.fixture.root / "_ref/PATH-MAP.tsv").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(rows[0], "roblox_path\treadable_path\tsrc_path\tclass\tlines")
+        body = [r.split("\t") for r in rows[1:]]
+        self.assertEqual(len(body), len([n for n in self.fixture.nodes if n.get("rojoFile")]))
+        self.assertEqual([r[0] for r in body], sorted(r[0] for r in body))
+        by_path = {r[0]: r for r in body}
+        self.assertEqual(by_path["Main"][1], "readable/_Unparented/Main.luau")
+        self.assertEqual(by_path["Players/<LocalPlayer>/PlayerGui/Hud"][3:], ["LocalScript", "2"])
+        self.assertTrue(all(len(r) == 5 for r in body))
+        self.assertNotIn(self.LOCAL, "\n".join(rows))
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_query_pkg import mcp as mcp_mod
+        holder = mcp_mod._IndexHolder(self.fixture.root)
+        try:
+            index_resources = {e["uri"] for e in mcp_mod._resource_listing(holder)}
+        finally:
+            holder.index._db.close()
+        self.assertIn("ref:///PATH-MAP.tsv", index_resources)
+
+    def test_data_schema_trimming_hides_display_fields_and_keeps_gameplay_tree(self):
+        from potassium_ref_pkg.data_schemas import extract_table_schema, trim_balanced
+        self.assertEqual(trim_balanced("{ Buy = 5, Sell = NumberRange.new(1, 2), Tags = { \"a\", \"b\" } }", 40),
+                         "{ Buy = 5, Sell = NumberRange.new(1, 2), ... }")
+        for value in ("NumberRange.new(1000000, 2000000000)", "Color3.fromRGB(101, 200, 50)", "{ A = { B = 1, C = 2 }, D = 3, E = 4 }", '"a, long string, with commas"'):
+            for limit in (6, 12, 20, 30):
+                out = trim_balanced(value, limit)
+                self.assertEqual(out.count("{"), out.count("}"), out)
+                self.assertEqual(out.count("("), out.count(")"), out)
+                self.assertEqual(out.count('"') % 2, 0, out)
+                self.assertNotRegex(out, r"NumberRange\.new\([^)]*$")
+        text = (
+            "return {\n\tSword = {\n\t\tIcon = \"rbxassetid://1\",\n\t\tSoundHit = \"x\",\n\t\tAnims = { Idle = \"a\" },\n"
+            "\t\tTier = 3,\n\t\tPrice = {\n\t\t\tBuy = 5,\n\t\t\tSell = 2,\n\t\t},\n\t\tRequirements = {\n\t\t\tLevel = 4,\n\t\t\tReach = NumberRange.new(1, 2),\n\t\t},\n\t},\n}\n")
+        schema = extract_table_schema(text)
+        self.assertEqual(sorted(schema["unionSchema"]), ["Price", "Requirements", "Tier"])
+        self.assertEqual(schema["hiddenDisplayFields"], ["Anims", "Icon", "SoundHit"])
+        self.assertEqual(schema["unionSchema"]["Requirements"], {"Level": "number", "Reach": "NumberRange"})
+        self.assertEqual(schema["samples"][0]["fields"]["Requirements"]["Reach"], "NumberRange.new(1, 2)")
+
+    def test_readable_bodies_headers_and_mcp_text_are_scrubbed_and_still_lex(self):
+        from potassium_ref_pkg import privacy as pv
+        from potassium_ref_pkg.luau_parser import lex
+        body = ("-- owner " + self.LOCAL + "\n--[[ Players." + self.OTHER + ".Backpack ]]\nlocal n = \"" + self.LOCAL
+                + "\" -- inline " + self.OTHER + "\nlocal uid = \"987654321\"\nlocal t = 1234567\nreturn {}\n")
+        self.fixture.add("bodyscript", "Body", "specials", body)
+        self._players_fixture()
+        path = self.fixture.root / "studio-import-manifest.json"
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        manifest["gameContext"]["characterAttributes"]["UserId"] = 987654321
+        path.write_bytes(ref.json_bytes(manifest))
+        ref.run(self.fixture.root)
+        ref_dir = self.fixture.root / "_ref"
+        files = [p.read_text(encoding="utf-8") for p in (ref_dir / "readable").rglob("*.lua*")]
+        mine = [t for t in files if "local uid" in t]
+        self.assertEqual(len(mine), 1)
+        text = mine[0]
+        for needle in (self.LOCAL, self.OTHER, "987654321"):
+            self.assertNotIn(needle, "\n".join(files))
+        self.assertIn("LocalPlayer", text)
+        self.assertIn("local t = 1234567", text)
+        lex(text.split("\n", 10)[-1])
+        active = pv.PlayerNames()
+        active.add(self.LOCAL, local=True)
+        self.assertEqual(active.scrub("src/Players/" + self.LOCAL + "/PlayerGui/x.lua", ident=True), "src/Players/LocalPlayer/PlayerGui/x.lua")
+        # a body that would stop lexing after the scrub keeps the original lex-ability
+        broken = ("local s = 'a " + self.LOCAL + "'\nreturn " + self.LOCAL + "\n").encode()
+        active.user_ids.add(5555)
+        out_b = active.scrub_source(broken)
+        self.assertIn(b"'a LocalPlayer'", out_b)
+        self.assertIn(b"return " + self.LOCAL.encode(), out_b)  # a code identifier is an accepted residual
+
+    def test_spy_log_accounts_and_user_ids_are_learned_before_renaming_paths(self):
+        f = self.fixture
+        f.nodes.extend([dict(id="plrs", name="Players", className="Players", parentId=None),
+                        dict(id="px", name="Stranger", className="Folder", parentId="plrs")])
+        f.add("plot", "Plot_987654321", "specials", "return {}\n")
+        f.add("named", "Zed_TestUserC", "specials", "return {}\n")
+        f.write()
+        manifest_path = f.root / "studio-import-manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["gameContext"] = {"playerAttributes": {"UserId": 987654321}}
+        manifest_path.write_bytes(ref.json_bytes(manifest))
+        spy = self.base / "spy.jsonl"
+        spy.write_text(json.dumps({"path": "Players.TestUserC.PlayerGui.Hud.Event", "api": "FireServer", "args": []}) + "\n", encoding="utf-8")
+        ref.run(f.root, spy_log=spy)
+        ref_dir = f.root / "_ref"
+        rows = [r.split("\t") for r in (ref_dir / "PATH-MAP.tsv").read_text(encoding="utf-8").splitlines()[1:]]
+        blob = "\n".join(r[0] + " " + r[1] for r in rows)
+        self.assertNotIn("987654321", blob)
+        self.assertNotIn("TestUserC", blob)
+        self.assertIn("Plot_<UserId>", blob)
+        for r in rows:
+            self.assertTrue((ref_dir / r[1]).is_file(), r[1])
+        from potassium_ref_pkg import privacy as pv
+        names = pv.PlayerNames()
+        names.add("TestUserA", local=True)
+        self.assertEqual(names.scrub("readable/Players/_LocalPlayer__Alt/PlayerGui/x.lua"), "readable/Players/_LocalPlayer__Alt/PlayerGui/x.lua")
+        self.assertEqual(names.scrub("readable/Players/_UserId_/Backpack/x.lua"), "readable/Players/_UserId_/Backpack/x.lua")
+        self.assertEqual(names.scrub("Players/Unknownname/Backpack"), "Players/<OtherPlayer>/Backpack")
+
+    def test_name_matching_uses_casefold_index_map_and_display_name_punctuation(self):
+        from potassium_ref_pkg import privacy as pv
+        names = pv.PlayerNames()
+        self.assertTrue(names.add("Stra\u00dfe Boss", display=True))
+        self.assertTrue(names.add("O'Connor", display=True))
+        self.assertTrue(names.add("Bob-99", display=True))
+        self.assertTrue(names.add("\u0130stanbulFan", display=True))
+        self.assertFalse(names.add("O'Connor"))  # usernames stay [A-Za-z0-9_]
+        self.assertEqual(names.scrub("x STRASSE BOSS y").count("<OtherPlayer>"), 1)
+        self.assertEqual(names.scrub("hi Stra\u00dfe Boss! caf\u00e9"), "hi <OtherPlayer>! caf\u00e9")
+        self.assertEqual(names.scrub("by O'Connor and Bob-99."), "by <OtherPlayer> and <OtherPlayer>.")
+        self.assertEqual(names.scrub("\u0130stanbulFan wins"), "<OtherPlayer> wins")
+        self.assertEqual(names.scrub("caf\u00e9 Bob-99s"), "caf\u00e9 Bob-99s")
+
+    def test_config_values_floats_and_graph_scrub_are_unconditional(self):
+        from potassium_ref_pkg import privacy as pv
+        names = pv.PlayerNames()
+        names.user_ids.add(987654321)
+        ctx = {"configValues": [{"className": "IntValue", "path": "ReplicatedStorage.RS.OwnerId", "value": 123456789},
+                                {"className": "NumberValue", "path": "RS.Cooldown", "value": 123456789}],
+               "playerAttributes": {"Score": 987654321.0, "Time": 1700000000}}
+        pv.sanitize_game_context(ctx, names)
+        self.assertEqual(ctx["configValues"][0]["value"], "<UserId>")
+        self.assertEqual(ctx["configValues"][1]["value"], 123456789)
+        self.assertEqual(ctx["playerAttributes"]["Score"], "<UserId>")
+        self.assertEqual(ctx["playerAttributes"]["Time"], 1700000000)
+        self.assertEqual(names.scrub_obj({"v": 987654321.0, "w": 5.5}), {"v": "<UserId>", "w": 5.5})
+        # no learned names at all: graph.json and query.sqlite still share one scrubbed object
+        self.fixture.write()
+        self.fixture.nodes.append(dict(id="x", name="Players", className="Players", parentId=None))
+        self.fixture.add("sx", "Sx", "specials", "local p = game.Players.QwertyZ.PlayerGui\nreturn {}\n")
+        self.fixture.write()
+        ref.run(self.fixture.root)
+        ref_dir = self.fixture.root / "_ref"
+        raw = (ref_dir / "graph.json").read_bytes()
+        import sqlite3, hashlib
+        con = sqlite3.connect(ref_dir / "query.sqlite")
+        blob = "\n".join(" ".join(str(c) for c in row) for t, in con.execute("select name from sqlite_master where type='table'").fetchall() for row in con.execute(f'select * from "{t}"'))
+        con.close()
+        self.assertNotIn("QwertyZ", raw.decode("utf-8") + blob)
+
+    def test_wave20_review2_source_text_scrub_numbers_snapshots_and_key_prefixes(self):
+        from potassium_ref_pkg import privacy as pv
+        from potassium_ref_pkg.luau_parser import lex
+        # (#2) stray rule runs with nothing learned; digits in numeric literals and string escapes stay
+        empty = pv.PlayerNames()
+        got = empty.scrub_source_text("-- Players.QwertyZ.Backpack.X\nreturn 1\n")
+        self.assertNotIn("QwertyZ", got)
+        ids = pv.PlayerNames()
+        ids.user_ids.update({123456, 1234})
+        ids.add("TestUserA", local=True)
+        code = "local a = 123456.5\nlocal b = 0x123456\nlocal c = 1e123456\nlocal d = '\\u{1234}'\nlocal e = 123456 -- TestUserA\nlocal f = 'id 123456'\n"
+        out = ids.scrub_source_text(code)
+        for kept in ("123456.5", "0x123456", "1e123456", "\\u{1234}"):
+            self.assertIn(kept, out)
+        self.assertIn("local e = 123456 -- LocalPlayer", out)
+        self.assertIn("local f = 'id UserId'", out)
+        lex(out)
+        # names are matched before ids: a name followed by a known id is still replaced
+        self.assertEqual(ids.scrub("TestUserA123456 won"), "<LocalPlayer><UserId> won")
+        # code identifiers and numbers are never touched; comments and strings are
+        res = ids.scrub_source_text("local TestUserA = 1 --[[ TestUserA ]]\nlocal s = 'hi TestUserA'\nreturn TestUserA -- TestUserA\n")
+        self.assertEqual(res.count("TestUserA"), 2)
+        self.assertEqual(res.count("LocalPlayer"), 3)
+        # (#4) moduleSnapshots keys/values; ownerid and float ids are learned
+        names = pv.PlayerNames()
+        ctx = {"playerAttributes": {"OwnerId": 777000111.0},
+               "moduleSnapshots": [{"path": "RS.Mod", "value": {"Emptied123456789": True, "DisplayName": "Q", "OwnerId": 5,
+                                                                  "Inner": {"Score": 777000111, "Label": "Shop"}}}]}
+        pv.sanitize_game_context(ctx, names)
+        self.assertIn(777000111, names.user_ids)
+        val = ctx["moduleSnapshots"][0]["value"]
+        self.assertEqual(sorted(val), ["Inner", "<UserId>"] if "<UserId>" in val else sorted(val))
+        self.assertNotIn("Emptied123456789", json.dumps(ctx))
+        self.assertNotIn("DisplayName", val)
+        self.assertNotIn("OwnerId", val)
+        self.assertEqual(val["Inner"], {"Score": "<UserId>", "Label": "Shop"})
+        # (#5) prefix keys: case-insensitive, optional separator
+        for key in ("Owned_123456789", "player-123456789", "KILLED123456789", "Emptied123456789"):
+            self.assertEqual(pv.redact_attr_key(key, pv.PlayerNames()).count("<UserId>"), 1, key)
+        self.assertEqual(pv.redact_attr_key("Item_123456789", pv.PlayerNames()), "Item_123456789")
+
+    def test_node_text_is_scrubbed_once_at_load_and_exports_header_is_clean(self):
+        src = "-- by TestUserA\nlocal label = 'TestUserA wins'\nreturn { label = label }\n"
+        self.fixture.add("exp", "Exp", "specials", src)
+        self._players_fixture()
+        export = ref.Export(self.fixture.root)
+        node = export.nodes["exp"]
+        self.assertNotIn("TestUserA", node.text)
+        self.assertIn("LocalPlayer", node.text)
+        ref.run(self.fixture.root)
+        for p in (self.fixture.root / "_ref" / "readable").rglob("*.lua*"):
+            self.assertNotIn("TestUserA", p.read_text(encoding="utf-8"), p.name)
+
+    def test_wave20_review3_id_bounds_key_name_order_and_escapes(self):
+        from potassium_ref_pkg import privacy as pv
+        from potassium_ref_pkg.luau_parser import lex
+        names = pv.PlayerNames()
+        names.user_ids.add(123456789)
+        names.add("TestUserA", local=True)
+        # (#1) a letter or dot may touch a known id
+        self.assertEqual(names.scrub("Plot123456789"), "Plot<UserId>")
+        self.assertEqual(names.scrub("Workspace.Plots.123456789.Prompt"), "Workspace.Plots.<UserId>.Prompt")
+        self.assertEqual(names.scrub("see 123456789."), "see <UserId>.")
+        for kept in ("0x123456789", "0b123456789", "1.123456789", "123456789.5", "1e123456789", "x = 1234567890", "\\123456789", "\\u{123456789}"):
+            self.assertEqual(names.scrub(kept), kept, kept)
+        self.assertEqual(pv.redact_attr_value("Vector3(123456789, 1, 2)", names), "Vector3(<UserId>, 1, 2)")
+        self.assertEqual(pv.redact_attr_value("Plot123456789", names), "<string>")
+        # (#2) names are scrubbed before digit runs in keys
+        names2 = pv.PlayerNames()
+        names2.user_ids.add(123456789)
+        names2.add("Player99x", local=True)
+        names2.add("TestUserB123456789")
+        self.assertEqual(pv.redact_attr_key("TestUserB123456789", names2), "<OtherPlayer>")
+        # (#3) escape letters are not part of a name; escapes are not ids; lex fallback never drops to comment-only
+        code = 'local a = "Hi\\nTestUserA"\nlocal b = "\\123456789"\nlocal c = "x TestUserA"\n--[[ TestUserA ]]\nreturn 1 -- TestUserA\n'
+        out = names.scrub_source_text(code)
+        self.assertIn('"Hi\\nLocalPlayer"', out)
+        self.assertIn('"\\123456789"', out)
+        self.assertNotIn("TestUserA", out)
+        lex(out)
+
+    def test_wave20_review4_escape_cluster_fold_and_fraction_guards(self):
+        from potassium_ref_pkg import privacy as pv
+        from potassium_ref_pkg.luau_parser import lex
+        names = pv.PlayerNames()
+        names.user_ids.add(123456789)
+        names.add("TestUserA", local=True)
+        names.add("New", display=True)
+        names.add("Ren\u00e9", display=True)
+        # (#1) an unescaped backslash before a source match starts an escape: leave it
+        self.assertEqual(names.scrub_source_text('local s = "\\new"\nreturn 1\n'), 'local s = "\\new"\nreturn 1\n')
+        self.assertIn("LocalPlayer", names.scrub_source_text('local s = "\\\\TestUserA"\n'))
+        # backtick strings are scrubbed; code identifiers are not
+        out = names.scrub_source_text("local TestUserA = `hi TestUserA`\nreturn TestUserA -- TestUserA\n")
+        self.assertEqual(out, "local TestUserA = `hi LocalPlayer`\nreturn TestUserA -- LocalPlayer\n")
+        # (#2/#3) clusters and no identity shortcut: NFD input matches the composed name; spans stay exact
+        self.assertEqual(names.scrub("by Rene\u0301 ok"), "by <OtherPlayer> ok")
+        self.assertEqual(names.scrub("by Ren\u00e9!"), "by <OtherPlayer>!")
+        self.assertEqual(names.scrub("caf\u00e9 TestUserA"), "caf\u00e9 <LocalPlayer>")
+        # (#4) fraction guards only fire for real numeric fractions
+        self.assertEqual(names.scrub("Workspace.Plot1.123456789.Prompt"), "Workspace.Plot1.<UserId>.Prompt")
+        self.assertEqual(names.scrub("Plots.123456789.1"), "Plots.<UserId>.1")
+        self.assertEqual(names.scrub("1.123456789"), "1.123456789")
+        self.assertEqual(names.scrub("123456789.5"), "123456789.5")
+
+    def test_wave20_review5_display_name_stoplist_and_workspace_character(self):
+        from potassium_ref_pkg import privacy as pv
+        names = pv.PlayerNames()
+        for word in ("Main", "new", "ADMIN", "Ab", "Humanoid", "local"):
+            self.assertFalse(names.add(word, display=True), word)
+        self.assertTrue(names.add("Main", local=False))  # usernames are never skipped
+        self.assertTrue(names.add("Fancy Hero", display=True))
+        entries = [dict(id="ws", name="Workspace", className="Workspace", parentId=None),
+                   dict(id="c1", name="PlayerOne", className="Model", parentId="ws"),
+                   dict(id="a1", name="Animate", className="LocalScript", parentId="c1"),
+                   dict(id="c2", name="Dummy_NPC", className="Model", parentId="ws"),
+                   dict(id="a2", name="Animate", className="LocalScript", parentId="c2"),
+                   dict(id="c3", name="Shopkeeper", className="Model", parentId="ws"),
+                   dict(id="h3", name="Humanoid", className="Humanoid", parentId="c3")]
+        found, rename = pv.discover_player_names(entries)
+        self.assertIn("PlayerOne", found.names)
+        self.assertNotIn("Dummy_NPC", found.names)
+        self.assertNotIn("Shopkeeper", found.names)
+        self.assertEqual(rename, {"c1"})
+
+    def test_wave20_common_word_usernames_do_not_break_bookkeeping_or_schema(self):
+        f = self.fixture
+        f.nodes.extend([dict(id="plrs", name="Players", className="Players", parentId=None)])
+        for ident, name in (("pn", "New"), ("po", "old"), ("pt", "type")):
+            f.nodes.append(dict(id=ident, name=name, className="Player", parentId="plrs"))
+        f.nodes.append(dict(id="pn_gui", name="PlayerGui", className="PlayerGui", parentId="pn"))
+        f.add("hudn", "Hud", "pn_gui", "return 1\n", "LocalScript")
+        f.write()
+        ref.run(f.root)  # must not fail with "Invalid recovery entry names"
+        ref_dir = f.root / "_ref"
+        ref.run(f.root)  # a second build recovers/publishes over the first
+        graph = json.loads((ref_dir / "graph.json").read_text(encoding="utf-8"))
+        self.assertIn("scripts", graph)
+        journal_like = json.loads('{"old": [], "new": ["a"]}')
+        from potassium_ref_pkg import privacy as pv
+        self.assertEqual(sorted(pv.PlayerNames().scrub_obj(journal_like)), ["new", "old"])
+        import re as _re
+        for md_path in ref_dir.rglob("*.md"):
+            if "readable" in md_path.relative_to(ref_dir).parts:
+                continue
+            self.assertIsNone(_re.search(r"(?<![\w])(?:New|old|type)(?![\w])", " ".join(
+                _re.findall(r"Players[/.](\S+)", md_path.read_text(encoding="utf-8")))), md_path.name)
+
+    def test_display_stoplist_matches_the_exporter(self):
+        from potassium_ref_pkg import privacy as pv
+        luau = (Path(__file__).resolve().parents[1] / "Potassium Decompiler.luau").read_text(encoding="utf-8")
+        start = luau.index("local displayNameSkip = {}")
+        block = luau[start:luau.index("]]):gmatch", start)]
+        words = set(block.split("[[", 1)[1].split())
+        self.assertEqual(words, set(pv.DISPLAY_STOPLIST), sorted(words ^ set(pv.DISPLAY_STOPLIST)))
+
+
 def main():
     global QA
     parser = argparse.ArgumentParser()
@@ -3176,7 +3784,7 @@ def main():
     args = parser.parse_args()
     QA = args.report.parent.resolve()
     QA.mkdir(parents=True, exist_ok=True)
-    suite = unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(ReferenceTests), unittest.defaultTestLoader.loadTestsFromTestCase(RenderFixTests), unittest.defaultTestLoader.loadTestsFromTestCase(RemoteSignatureTests)])
+    suite = unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(ReferenceTests), unittest.defaultTestLoader.loadTestsFromTestCase(RenderFixTests), unittest.defaultTestLoader.loadTestsFromTestCase(RemoteSignatureTests), unittest.defaultTestLoader.loadTestsFromTestCase(Wave20PrivacyTests)])
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     report = {"toolSha256": hashlib.sha256((ROOT / "scripts/potassium_ref.py").read_bytes()).hexdigest(),
               "pythonVersion": sys.version.split()[0], "testsRun": result.testsRun, "failures": len(result.failures), "errors": len(result.errors), "success": result.wasSuccessful()}

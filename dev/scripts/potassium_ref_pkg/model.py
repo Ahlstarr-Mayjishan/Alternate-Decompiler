@@ -10,6 +10,8 @@ import re
 import stat
 import unicodedata
 
+from . import privacy
+
 VERSION = "1.0.0"
 FORMAT = "potassium-reference"
 SCRIPTS = {"Script": ".server.luau", "LocalScript": ".client.luau", "ModuleScript": ".luau"}
@@ -167,9 +169,9 @@ def is_roblox_core_segments(segments):
 
 
 def normalize_player_segments(segments):
-    """Normalize account-specific `Players/<AccountName>/...` to `Players/<LocalPlayer>/...`."""
-    if len(segments) >= 2 and segments[0] == "Players" and segments[1] != "<LocalPlayer>":
-        return ("Players", "<LocalPlayer>", *segments[2:])
+    """Normalize account-specific `Players/<AccountName>/...`: known others -> `<OtherPlayer>`, anything else -> `<LocalPlayer>`."""
+    if len(segments) >= 2 and segments[0] == "Players" and segments[1] not in privacy.PLAYER_TOKENS:
+        return ("Players", privacy.normalize_account_segment(segments[1]), *segments[2:])
     return tuple(segments)
 
 
@@ -178,8 +180,8 @@ def normalize_logical_path(path):
     if not path or not path.startswith("Players/"):
         return path
     parts = path.split("/")
-    if len(parts) >= 2 and parts[1] != "<LocalPlayer>":
-        parts[1] = "<LocalPlayer>"
+    if len(parts) >= 2 and parts[1] not in privacy.PLAYER_TOKENS:
+        parts[1] = privacy.normalize_account_segment(parts[1])
         return "/".join(parts)
     return path
 
@@ -190,7 +192,7 @@ def canonical_site_key(logical_path):
     if not norm:
         return norm
     parts = norm.split("/")
-    if len(parts) > 3 and parts[0] == "Players" and parts[1] == "<LocalPlayer>":
+    if len(parts) > 3 and parts[0] == "Players" and parts[1] in privacy.PLAYER_TOKENS:
         root = {
             "PlayerGui": ("StarterGui",),
             "PlayerScripts": ("StarterPlayer", "StarterPlayerScripts"),
@@ -257,10 +259,27 @@ def dedupe_sites(items, path_of, line_of, extra_of=None, source_key_of=None):
 
 
 _CODE_SPAN_RE = re.compile(r"(?<!`)`([^`\n]+)`(?!`)")
+_ENTITY_RE = re.compile(r"&(?:amp|lt|gt|quot|#39|#x27|#124|#91|#93|#96);")
+_PLAIN_ENTITIES = {"&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'", "&#x27;": "'", "&#91;": "\\[", "&#93;": "\\]", "&#96;": "\\`"}
+
+
+def _plain_entities(segment, in_table):
+    """Replace the entities `md()` produces by plain characters in prose; `|` is escaped only inside table rows."""
+    if "&" not in segment:
+        return segment
+
+    def repl(match):
+        entity = match.group(0)
+        if entity == "&#124;":
+            return "\\|" if in_table else "|"
+        return _PLAIN_ENTITIES[entity]
+
+    return _ENTITY_RE.sub(repl, segment)
 
 
 def fix_code_spans(text):
-    """Undo entity escaping inside single-line inline code spans of a rendered Markdown page."""
+    """Undo entity escaping in a rendered Markdown page: fully inside single-line code spans, and as plain
+    characters in prose (no `&gt;`/`&#124;` anywhere; `|` is escaped as `\\|` only inside table rows)."""
     out = []
     fenced = False
     for line in text.split("\n"):
@@ -268,20 +287,21 @@ def fix_code_spans(text):
             fenced = not fenced
             out.append(line)
             continue
-        if fenced or "`" not in line:
+        if fenced or "&" not in line and "`" not in line:
             out.append(line)
             continue
         in_table = line.lstrip().startswith("|")
-
-        def repl(m):
-            inner = html.unescape(m.group(1))
+        pieces = []
+        last = 0
+        for match in _CODE_SPAN_RE.finditer(line):
+            pieces.append(_plain_entities(line[last:match.start()], in_table))
+            inner = html.unescape(match.group(1))
             if in_table:
                 inner = inner.replace("|", "\\|")
-            if "`" in inner:
-                return f"`` {inner} ``"
-            return f"`{inner}`"
-
-        out.append(_CODE_SPAN_RE.sub(repl, line))
+            pieces.append(f"`` {inner} ``" if "`" in inner else f"`{inner}`")
+            last = match.end()
+        pieces.append(_plain_entities(line[last:], in_table))
+        out.append("".join(pieces))
     return "\n".join(out)
 
 
@@ -343,6 +363,9 @@ class Node:
 LIVE_EVIDENCE_MAX_BYTES = 2 * 1024 * 1024
 
 
+ORPHAN_DIR = "_Unparented"
+
+
 class Export:
     def _merge_live_evidence(self):
         """Fold Live Mode `live-evidence.json` (type-only remote payload shapes) into `gameContext["liveArgShapes"]`.
@@ -384,7 +407,7 @@ class Export:
                 self.manifest["gameContext"]["liveTiming"] = timing
             return
 
-    def __init__(self, directory):
+    def __init__(self, directory, spy_events=()):
         raw_root = Path(os.path.abspath(directory))
         no_links(raw_root)
         self.root = raw_root.resolve(strict=True)
@@ -424,6 +447,17 @@ class Export:
                     raise RefError(f"Invalid {field} in {ident}")
             self.nodes[ident] = Node(ident, parent, entry["name"], entry["className"], rojo, entry.get("status"), entry.get("error"),
                                      missing=entry["className"] in SCRIPTS and rojo is None)
+        # Account names are learned and rewritten here, once, before names fan out into paths, graph, pages and MCP.
+        game_context = self.manifest.get("gameContext")
+        self.privacy, rename = privacy.discover_player_names(
+            entries, game_context if isinstance(game_context, dict) else None, extra_text_sources=(spy_events,))
+        privacy.set_active(self.privacy)
+        for node in self.nodes.values():  # every node, scripts included: one clean name feeds paths, headers, links and ids
+            clean = self.privacy.scrub(node.name)
+            if clean != node.name:
+                node.name = clean
+        if isinstance(game_context, dict):
+            privacy.sanitize_game_context(game_context, self.privacy)
         self.children = collections.defaultdict(list)
         self.by_name = collections.defaultdict(list)
         for node in self.nodes.values():
@@ -469,6 +503,7 @@ class Export:
                         text = raw.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
                     except UnicodeError as error:
                         raise RefError(f"Non-UTF-8 source: {node.rojo}") from error
+                    text = self.privacy.scrub_source_text(text)  # once per unique file: every analyzer sees clean text
                     entry = (raw, text, sha)
                     by_sha[sha] = entry
                     loaded[path] = entry
@@ -487,23 +522,27 @@ class Export:
         outputs = set()
         while pending:
             parent = pending.popleft()
-            occupied = {"_p"} if parent is None else set()
+            occupied = {"_p", ORPHAN_DIR.casefold()} if parent is None else set()
+            orphans = set()
             for ident in self.children[parent]:
                 node = self.nodes[ident]
                 base = safe_name(node.name)
+                # A script with no service ancestor would otherwise sit loose at the root of readable/.
+                orphan = parent is None and node.rojo is not None
+                taken = orphans if orphan else occupied
                 number = 1
                 while True:
                     name = base if number == 1 else f"{base}~{number}"
                     names = {name.casefold()}
                     if node.rojo is not None:
                         names.add((name + SCRIPTS[node.cls]).casefold())
-                    if not occupied.intersection(names):
-                        occupied.update(names)
+                    if not taken.intersection(names):
+                        taken.update(names)
                         break
                     number += 1
                 directories[ident] = directories[parent] + (name,)
                 if node.rojo is not None:
-                    relative = Path("readable", *directories[parent], name + SCRIPTS[node.cls])
+                    relative = Path("readable", *((ORPHAN_DIR,) if orphan else directories[parent]), name + SCRIPTS[node.cls])
                     if utf16_len(self.ref / relative) > PATH_BUDGET:
                         relative = Path("readable", "_p", digest(json_bytes([node.segments, node.ancestry, node.id]))[:16] + SCRIPTS[node.cls])
                     key = relative.as_posix().casefold()
