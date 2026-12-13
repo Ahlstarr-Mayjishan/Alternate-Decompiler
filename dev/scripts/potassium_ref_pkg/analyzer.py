@@ -2,6 +2,7 @@
 import json
 import re
 from .argtypes import make_arg_type_inferer, make_listener_usage_inferer, static_arg_slots
+from .pacing import make_pacer
 from .luau_parser import Expr, Parser, SyntaxIssue
 from .model import CALLBACK_APIS, EVENT_APIS, REMOTES, SEND_APIS, is_roblox_core_segments, shorten
 from .resolver import FAMILY_BINDABLE, FAMILY_DIRECT, FAMILY_DISPATCHER, FAMILY_UNATTRIBUTED, SHARED_EVIDENCE, SHARED_GLOBALS, Resolved, Resolver, _ensure_inferred_remote
@@ -524,7 +525,24 @@ def analyze_script(export, node, parse_cache=None):
 
     consumed_events = set()
     called_members = {call.data[0] for call in parser.calls if call.data[0].kind == "member"}
+    pacer = None
+    pace_call, pace_mark = None, 0
+
+    def tag_pacing():
+        # Client send sites get the pace that provably governs them (pacing.py); other events are untouched.
+        nonlocal pacer
+        for ev in proto_events[pace_mark:]:
+            if ev.get("mode") == "send" and ev.get("direction") == "client->server" and "pacing" not in ev:
+                if pacer is None:
+                    pacer = make_pacer(parser)
+                found = pacer.pace(pace_call)
+                if found is not None:
+                    ev["pacing"] = found
+
     for call in sorted(parser.calls, key=lambda expr: expr.token.start):
+        if pace_call is not None and len(proto_events) > pace_mark:
+            tag_pacing()
+        pace_call, pace_mark = call, len(proto_events)
         callee, args, method = call.data
         value = resolver.resolve(callee)
         # Family #5A: Knit / Service-Proxy RPC call (`ShopService:BuyItem(a, b)` -> Services/ShopService/RF/BuyItem)
@@ -802,6 +820,8 @@ def analyze_script(export, node, parse_cache=None):
                     mech["triggers"].append((f"UIS.{ev_name}", call.token.line))
                 elif ev_name in _TRIGGER_EVENTS:
                     mech["triggers"].append((ev_name, call.token.line))
+    if pace_call is not None and len(proto_events) > pace_mark:
+        tag_pacing()
     for left, right in parser.assignments:
         owner, api = left.data
         if api in _GAMEPLAY_SIGNALS:

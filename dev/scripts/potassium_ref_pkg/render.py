@@ -15,6 +15,7 @@ from .packets import render_packets_markdown
 from .anticheat import render_anti_cheat_markdown
 from .model import dedupe_sites, fix_code_spans, source_key_fn, FORMAT, HEADER_LINES, PAGE_BYTES, VERSION, RefError, digest, json_bytes, md, normalize_logical_path, safe_name, shorten, shorten_path, utf16_len
 from .argtypes import payload_compact
+from .pacing import pacing_label
 from .surface import merge_remote_signature, render_interaction_surface_md
 from .ui_map import render_ui_map_markdown
 
@@ -249,6 +250,17 @@ def render(directory, export, graph, hashes):
         if pitem["commands"]:
             cmds = ", ".join(f"`{_clean_inline(c, 48)}`" for c in pitem["commands"][:24])
             entry += f"Detected literal commands/actions ({len(pitem['commands'])}): {cmds}\n\n"
+        if pitem.get("clientPacing"):
+            entry += "Client pacing (how fast the game's own client sends this; a known-safe pace, NOT the server's limit):\n\n"
+            for cmd, rec in list(pitem["clientPacing"].items())[:8]:
+                interval = f">={rec['minInterval']:g}s" if rec.get("minInterval") is not None else "interval from config"
+                ex = rec.get("example") or {}
+                ex_node = export.nodes.get(ex.get("script"))
+                where = f", e.g. {md(ex_node.logical)}:{ex.get('line')}" if ex_node is not None else ""
+                entry += f"- `{_clean_inline(cmd, 40)}`: {interval} via {', '.join(rec['via'])} ({rec['pacedSites']}/{rec['totalSites']} sites){where}\n"
+            if len(pitem["clientPacing"]) > 8 or pitem.get("clientPacingTruncated"):
+                entry += "- ... more commands are paced; see graph.json `clientPacing`.\n"
+            entry += "\n"
         if pitem["sends"]:
             entry += "Senders & static payload shapes:\n\n"
             for s in pitem["sends"][:40]:
@@ -301,6 +313,12 @@ def render(directory, export, graph, hashes):
         "[Game Brain](GAME-BRAIN.md) · [Flows](FLOWS.md) · [Mechanics](MECHANICS.md) · [Remotes](REMOTES.md).\n\n"
         "## Top Active Remotes & Detected Commands\n\n"
     )
+    pacing_stats = (graph.get("stats") or {}).get("pacing") or {}
+    if pacing_stats.get("pacedRemotes"):
+        proto_doc = proto_doc.replace(
+            "## Top Active Remotes",
+            f"`pace` = how fast the game's own client sends a remote ({pacing_stats['pacedRemotes']}/{pacing_stats['remotes']} remotes, "
+            f"{pacing_stats['pacedSites']} sites): a known-safe pace, NOT the server's limit; going faster is unverified.\n\n## Top Active Remotes", 1)
     proto_preview = []
     for pitem in graph["protocol"][:25]:
         msig = merge_remote_signature(pitem)
@@ -322,9 +340,11 @@ def render(directory, export, graph, hashes):
             s_str = _clean_inline(lspy.get("sampleArgs") or "", 48)
             detail = ": " + md(s_str) if s_str else ""
             spy_note = f" `[LIVE-VERIFIED x{lspy['count']}{detail}]`"
+        pace_label = pacing_label(pitem.get("clientPacing"))
+        pace_note = f" · pace `{md(pace_label)}`" if pace_label else ""
         proto_preview.append(
             f"- **{md(shorten_path(pitem['logicalPath'], 85))}** ({md(pitem['className'])}, "
-            f"{len(pitem['sends'])}S/{len(pitem['listeners'])}L){dir_note}{cmd_note}{spy_note}"
+            f"{len(pitem['sends'])}S/{len(pitem['listeners'])}L){dir_note}{cmd_note}{pace_note}{spy_note}"
         )
     if not proto_preview:
         proto_preview.append("- No statically linked remote protocol contracts detected in this export.")

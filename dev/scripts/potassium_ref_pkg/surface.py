@@ -278,6 +278,92 @@ def fuse_live_listener(entry, listener):
     return entry
 
 
+# Passive client->server timing (opt-in outgoing capture): histogram buckets are fixed log-scale upper edges in ms (the last
+# bucket is open-ended). Keep these edges identical to OUTGOING.gapEdgesMs in dev/scripts/Potassium Live.luau and TIMING_EDGES_MS in
+# potassium_live.py; tests/live_evidence.py pins them.
+TIMING_EDGES_MS = (1, 2, 5, 10, 20, 35, 50, 75, 100, 150, 250, 400, 600, 1000, 3000)
+TIMING_CLIENT_TOLERANCE = 0.9
+
+
+def _timing_int(value, default=0):
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else default
+
+
+def _timing_hist(raw):
+    out = [0] * (len(TIMING_EDGES_MS) + 1)
+    for i, v in enumerate(raw[:len(out)] if isinstance(raw, list) else []):
+        out[i] = min(_timing_int(v), 1 << 40)
+    return out
+
+
+def timing_percentile_ms(hist, q):
+    """q-quantile (0..1) of a bucket histogram in ms, interpolated linearly inside its bucket; the open last bucket reports its lower edge."""
+    total = sum(hist)
+    if total <= 0:
+        return None
+    target, cum = q * total, 0
+    for i, n in enumerate(hist):
+        if n and cum + n >= target:
+            lo = TIMING_EDGES_MS[i - 1] if i else 0
+            if i >= len(TIMING_EDGES_MS):
+                return float(lo)
+            return round(lo + (TIMING_EDGES_MS[i] - lo) * (target - cum) / n, 1)
+        cum += n
+    return float(TIMING_EDGES_MS[-1])
+
+
+def live_timing_map(raw, by_path, by_name):
+    """Match persisted timing rows (C->S) to remote ids and sum rows that land on one remote.
+    Returns {id: {"sends", "minGapMs", "gaps", "maxPerSecond", "starts", "done", "rtt"}}."""
+    out = {}
+    for rec in (raw if isinstance(raw, list) else [])[:400]:
+        if not isinstance(rec, dict) or rec.get("direction") != "C->S":
+            continue
+        spath = str(rec.get("path") or "").replace(".", "/").strip("/")
+        matched = by_path.get(spath.lower())
+        if matched is None and spath:
+            cands = by_name.get(spath.split("/")[-1].lower(), [])
+            if len(cands) == 1:
+                matched = cands[0]
+        sends = _timing_int(rec.get("sends"))
+        if matched is None or sends <= 0:
+            continue
+        gap = rec.get("minGapMs")
+        gap = round(float(gap), 3) if isinstance(gap, (int, float)) and not isinstance(gap, bool) and gap >= 0 else None
+        cur = out.get(matched)
+        if cur is None:
+            cur = out[matched] = {"sends": 0, "minGapMs": None, "gaps": [0] * (len(TIMING_EDGES_MS) + 1), "maxPerSecond": 0,
+                                  "starts": 0, "done": 0, "rtt": [0] * (len(TIMING_EDGES_MS) + 1)}
+        cur["sends"] += sends
+        if gap is not None and (cur["minGapMs"] is None or gap < cur["minGapMs"]):
+            cur["minGapMs"] = gap
+        cur["gaps"] = [a + b for a, b in zip(cur["gaps"], _timing_hist(rec.get("gaps")))]
+        cur["maxPerSecond"] = max(cur["maxPerSecond"], _timing_int(rec.get("maxPerSec", rec.get("maxPerSecond"))))
+        cur["starts"] += _timing_int(rec.get("starts"))
+        cur["done"] += _timing_int(rec.get("done"))
+        cur["rtt"] = [a + b for a, b in zip(cur["rtt"], _timing_hist(rec.get("rtt")))]
+    return out
+
+
+def fuse_live_timing(entry, timing):
+    """Attach `liveTiming` (and `observedVsClient` when the remote also has a literal client pace) to a protocol entry (in place; private copy)."""
+    live = {"sends": timing["sends"], "minGapMs": timing["minGapMs"], "p50GapMs": timing_percentile_ms(timing["gaps"], 0.5),
+            "maxPerSecond": timing["maxPerSecond"]}
+    if timing["starts"] > 0:
+        live["invokeRtt"] = {"p50Ms": timing_percentile_ms(timing["rtt"], 0.5), "p95Ms": timing_percentile_ms(timing["rtt"], 0.95),
+                             "incomplete": max(0, timing["starts"] - timing["done"])}
+    entry["liveTiming"] = live
+    mins = [v["minInterval"] for v in (entry.get("clientPacing") or {}).values() if isinstance(v, dict) and v.get("minInterval") is not None]
+    if mins and live["minGapMs"] is not None:
+        client_ms = min(mins) * 1000.0
+        entry["observedVsClient"] = {
+            "clientMinIntervalMs": round(client_ms, 1), "observedMinGapMs": live["minGapMs"],
+            "verdict": "faster-than-client" if live["minGapMs"] < client_ms * TIMING_CLIENT_TOLERANCE else "within-client-pace",
+            "scope": "remote-wide: every command of the remote is mixed in the observed gaps",
+        }
+    return entry
+
+
 def _classify_domain(name: str, logical_path: str) -> str:
     hay = f"{name} {logical_path}".lower()
     for domain, keywords in _DOMAIN_RULES:

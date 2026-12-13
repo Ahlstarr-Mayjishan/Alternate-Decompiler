@@ -3,6 +3,7 @@ No executor, game or network. Run: python -I -B dev/tests/live_evidence.py"""
 import importlib.util
 import inspect
 import json
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -128,7 +129,7 @@ class ReceiverEvidenceTests(unittest.TestCase):
                 (base / "manifest.json").write_text(json.dumps({"live": True, "placeId": 7, "session": "bbbb2222"}), encoding="utf-8")
                 (base / "live-status.json").write_text(json.dumps({"seq": 1, "session": "bbbb2222", "placeId": 7, "phase": "steady"}), encoding="utf-8")
                 (base / "manifest.partial.jsonl").write_text(json.dumps(record) + "\n" + json.dumps(dict(record, liveId=2, index=2)) + "\n", encoding="utf-8")
-                (base / "evidence.partial.jsonl").write_text(json.dumps(shape(ACTION, "S->C", 1, [2], ["number", "number"])) + "\n", encoding="utf-8")
+                (base / "evidence.partial.jsonl").write_text(json.dumps(dict(shape(ACTION, "S->C", 1, [2], ["number", "number"]), session="s2")) + "\n", encoding="utf-8")
                 for _ in range(40):
                     now += 0.5
                     rx.step(now)
@@ -984,6 +985,246 @@ print("OBSERVE_OK")
 
 def mcp_status(holder):
     return probe_tests.mcp._live_status(holder)
+
+
+
+# ---------------- Wave 19: passive outgoing timing + client pacing comparison ----------------
+PACED_SENDER = ('local Reg = require(script.Parent.GrappleReplicator)\nReg.get("Lazy"):FireServer(1)\n'
+                'local R = game:GetService("ReplicatedStorage").Remotes.Action\nlocal last = 0\n'
+                'local function fire()\n\tif tick() - last < 0.5 then return end\n\tlast = tick()\n\tR:FireServer("buy", 3)\nend\nreturn {}')
+
+
+def timing_row(path=ACTION, sends=6, gaps=None, min_gap=3.0, per_sec=4, starts=0, done=0, rtt=None):
+    hist = [0] * 16
+    for index, value in (gaps or {0: sends - 1}).items():
+        hist[index] = value
+    row = {"kind": "timing", "path": path, "className": "RemoteEvent", "direction": "C->S", "sends": sends, "gaps": hist,
+           "maxPerSec": per_sec, "starts": starts, "done": done, "rtt": [0] * 16}
+    if min_gap is not None:
+        row["minGapMs"] = min_gap
+    for index, value in (rtt or {}).items():
+        row["rtt"][index] = value
+    return row
+
+
+class TimingMathTests(unittest.TestCase):
+    def helpers(self):
+        from potassium_ref_pkg import surface
+        from potassium_ref_query_pkg import index as index_mod
+        return surface, index_mod
+
+    def test_percentiles_from_buckets(self):
+        surface, index_mod = self.helpers()
+        for mod in (surface, index_mod):
+            hist = [0] * 16
+            self.assertIsNone(mod.timing_percentile_ms(hist, 0.5))
+            hist[10] = 10  # (150, 250] ms
+            self.assertEqual((mod.timing_percentile_ms(hist, 0.5), mod.timing_percentile_ms(hist, 0.95)), (200.0, 245.0))
+            two = [5, 0, 5] + [0] * 13  # (0, 1] and (2, 5]
+            self.assertEqual((mod.timing_percentile_ms(two, 0.5), mod.timing_percentile_ms(two, 0.95)), (1.0, 4.7))
+            tail = [0] * 15 + [4]  # open-ended last bucket reports its lower edge
+            self.assertEqual(mod.timing_percentile_ms(tail, 0.5), 3000.0)
+
+    def test_edges_are_pinned_across_agent_receiver_and_query_side(self):
+        surface, index_mod = self.helpers()
+        text = LUAU.read_text(encoding="utf-8")
+        match = re.search(r"OUTGOING\.gapEdgesMs = \{([^}]*)\}", text)
+        edges = tuple(int(x) for x in match.group(1).split(",") if x.strip())
+        self.assertEqual(len(edges) + 1, 16)
+        self.assertEqual(edges, live.TIMING_EDGES_MS)
+        self.assertEqual(edges, surface.TIMING_EDGES_MS)
+        self.assertEqual(edges, index_mod.TIMING_EDGES_MS)
+        for name in ("_timing_int", "_timing_hist", "timing_percentile_ms", "live_timing_map", "fuse_live_timing"):
+            self.assertEqual(inspect.getsource(getattr(surface, name)), inspect.getsource(getattr(index_mod, name)), name)
+
+    def test_live_timing_map_sums_rows_per_remote(self):
+        surface, _ = self.helpers()
+        by_path, by_name = surface.live_remote_lookup([("r1", ACTION, "Action")])
+        rows = [timing_row(sends=3, min_gap=9.0, per_sec=2, starts=2, done=1), timing_row(path="Remotes.Action", sends=2, min_gap=4.0, per_sec=5),
+                timing_row(path="Nowhere/Else", sends=7), dict(timing_row(), direction="S->C")]
+        mapped = surface.live_timing_map(rows, by_path, by_name)
+        self.assertEqual(list(mapped), ["r1"])
+        self.assertEqual({k: mapped["r1"][k] for k in ("sends", "minGapMs", "maxPerSecond", "starts", "done")}, {"sends": 5, "minGapMs": 4.0, "maxPerSecond": 5, "starts": 2, "done": 1})
+
+
+class TimingAgentTests(unittest.TestCase):
+    """Runs the real OUTGOING-HOOK block (and the real evidence flush) under the luau CLI with a fake clock."""
+    HEAD = HARNESS_HEAD + "local now = 0\nlocal os = { clock = function() return now end, time = function() return 1 end }\n"
+
+    def luau(self, script):
+        luau = shutil.which("luau")
+        if not luau:
+            self.skipTest("luau CLI not installed")
+        with tempfile.TemporaryDirectory(prefix="timing-") as d:
+            path = Path(d) / "t.luau"
+            path.write_text(script, encoding="utf-8")
+            r = subprocess.run([luau, str(path)], capture_output=True, text=True, encoding="utf-8", timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout
+
+    def test_hook_aggregates_gaps_window_and_invoke_round_trips(self):
+        block = LUAU.read_text(encoding="utf-8").split("-- OUTGOING-HOOK-BEGIN")[1].split("-- OUTGOING-HOOK-END")[0]
+        body = """
+local remote = {}
+local rec = OUTGOING.newRecord()
+local ctx = { active = true, byRemote = { [remote] = rec } }
+ctx.original = function(self, ...) return "r", nil, "z", nil end
+local hook = OUTGOING.makeHook(ctx)
+for _, t in ipairs({ 1.0, 1.0005, 1.6, 2.0 }) do now = t; hook(remote, 1) end
+local t = rec.timing
+assert(t.sends == 4 and rec.count == 4, "sends")
+assert(math.abs(t.minGap - 0.5) < 1e-6, "min gap " .. tostring(t.minGap))
+assert(t.gaps[1] == 1 and t.gaps[13] == 1 and t.gaps[12] == 1, "buckets")  -- 0.5 ms, 599.5 ms, 400 ms
+assert(t.maxPerSec == 3, "max per second " .. t.maxPerSec)
+local total = 0
+for _, n in ipairs(t.gaps) do total += n end
+assert(total == 3 and #t.gaps == 16, "histogram size")
+assert(t.starts == 0, "FireServer never counts an invoke")
+-- InvokeServer: the round trip is measured around the unmodified original call; returns pass through with nil holes
+currentMethod = "InvokeServer"
+ctx.original = function(self, ...) now += 0.3; return "a", nil, "c", nil end
+now = 5.0
+local a, b, c, d = hook(remote, 1)
+assert(a == "a" and b == nil and c == "c" and d == nil, "invoke returns altered")
+assert(t.starts == 1 and t.done == 1 and t.rtt[12] == 1, "invoke timing")  -- 300 ms
+-- an error in the original propagates unchanged and counts as incomplete
+ctx.original = function() error("orig", 0) end
+now = 6.0
+local ok, err = pcall(hook, remote, 2)
+assert(not ok and err == "orig", "original error altered")
+assert(t.starts == 2 and t.done == 1, "incomplete invoke")
+-- own calls are not timed; an inactive hook is a pure pass-through
+ctx.original = function() return 1 end
+callerIsOurs = true
+hook(remote, 3)
+callerIsOurs = false
+ctx.active = false
+hook(remote, 4)
+assert(t.sends == 6 and t.starts == 2, "own or inactive calls timed")
+print("TIMING_OK")
+"""
+        self.assertIn("TIMING_OK", self.luau(self.HEAD + block + body))
+
+    def test_flush_writes_values_free_timing_lines_the_receiver_sums(self):
+        text = LUAU.read_text(encoding="utf-8")
+        evidence = text.split("-- EVIDENCE-BEGIN")[1].split("-- EVIDENCE-END")[0]
+        block = text.split("-- OUTGOING-HOOK-BEGIN")[1].split("-- OUTGOING-HOOK-END")[0]
+        head = OBSERVE_HEAD + "local now = 0\nlocal os = { clock = function() return now end, time = function() return 1 end }\n" + (
+            "function getnamecallmethod() return \"InvokeServer\" end\nfunction checkcaller() return false end\n")
+        body = """
+local remote = {}
+local rec = OUTGOING.newRecord()
+local ctx = { active = true, byRemote = { [remote] = rec }, original = function() now += 0.02 return 1 end }
+local hook = OUTGOING.makeHook(ctx)
+local unused = OUTGOING.newRecord()
+for _, t in ipairs({ 1.0, 1.01, 1.5 }) do now = t; hook(remote, "SECRET-VALUE", 5) end
+local records = {
+	{ path = "ReplicatedStorage/Remotes/Action", className = "RemoteFunction", count = 0, ev = EVIDENCE.new(), outgoing = rec },
+	{ path = "ReplicatedStorage/Remotes/Idle", className = "RemoteEvent", count = 0, ev = EVIDENCE.new(), outgoing = unused },
+}
+EVIDENCE.flush(records)
+for line in string.gmatch(fs[EVIDENCE.file] or "", "[^\\n]+") do print("LINE " .. line) end
+print("FLUSH_OK")
+"""
+        out = self.luau(head + evidence + block + body)
+        self.assertIn("FLUSH_OK", out)
+        self.assertNotIn("SECRET-VALUE", out)
+        lines = [json.loads(l[5:]) for l in out.splitlines() if l.startswith("LINE ")]
+        timing = [l for l in lines if l["kind"] == "timing"]
+        self.assertEqual(len(timing), 1)  # the idle remote writes nothing
+        row = timing[0]
+        self.assertEqual(set(row), {"kind", "path", "className", "direction", "sends", "gaps", "maxPerSec", "session", "minGapMs", "starts", "done", "rtt"})
+        self.assertEqual((row["sends"], row["direction"], row["starts"], row["done"], row["maxPerSec"]), (3, "C->S", 3, 3, 3))
+        compact = live.compact_timing(lines)
+        self.assertEqual((compact[0]["sends"], compact[0]["minGapMs"], sum(compact[0]["gaps"]), sum(compact[0]["rtt"])), (3, 10.0, 2, 3))
+        self.assertEqual(live.compact_evidence(lines), [x for x in live.compact_evidence(lines) if x["count"] > 0])  # timing lines never leak into argShapes
+        self.assertEqual(sum(1 for l in lines if l["kind"] == "argShape"), 1)
+
+
+class TimingOverlayTests(OverlayBase, unittest.TestCase):
+    """Timing reaches get_protocol through the overlay without a rebuild and equals what a rebuild fuses; clientPacing is compared."""
+    SENDER_PATCH = PACED_SENDER
+
+    def make_paced(self, tmp, **status):
+        original = probe_tests.SENDER
+        probe_tests.SENDER = PACED_SENDER
+        try:
+            return self.make(tmp, **status)
+        finally:
+            probe_tests.SENDER = original
+
+    @staticmethod
+    def write_timing(out, rev, rows, place=1):
+        (out / "live-evidence.json").write_text(json.dumps({"rev": rev, "at": 1000.5, "placeId": place, "argShapes": [], "timing": rows}), encoding="utf-8")
+        status = json.loads((out / "live-status.json").read_text(encoding="utf-8"))
+        status.update(evidenceRev=rev, evidenceAt=1000.5)
+        (out / "live-status.json").write_text(json.dumps(status), encoding="utf-8")
+
+    def test_static_pacing_then_timing_overlay_without_rebuild(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = self.make_paced(tmp)
+            holder = self.mcp._IndexHolder(out)
+            try:
+                index, before = self.action(holder)
+                item = before["remotes"][0]
+                self.assertEqual(item["clientPacing"]["buy"]["minInterval"], 0.5)
+                self.assertEqual(item["clientPacing"]["buy"]["via"], ["time-guard"])
+                self.assertEqual(item["pacing"], ">=0.5s time-guard")
+                self.assertIn("NOT the server's limit", before["pacingHint"])
+                self.assertNotIn("liveTiming", item)
+                self.assertIn("NOT the server limit", index.get_game_brain()["clientPacing"])
+                self.assertEqual(index.get_game_brain()["stats"]["pacing"], {"remotes": 1, "pacedRemotes": 1, "pacedSites": 1})
+                # a script that ran faster than the game's own pace
+                self.write_timing(out, 1, [timing_row(sends=30, gaps={0: 29}, min_gap=0.4, per_sec=30, starts=3, done=2, rtt={9: 2})])
+                index, after = self.action(holder)
+                item = after["remotes"][0]
+                self.assertEqual(item["liveTiming"]["sends"], 30)
+                self.assertEqual((item["liveTiming"]["minGapMs"], item["liveTiming"]["maxPerSecond"], item["liveTiming"]["p50GapMs"]), (0.4, 30, 0.5))
+                self.assertEqual(item["liveTiming"]["invokeRtt"], {"p50Ms": 125.0, "p95Ms": 147.5, "incomplete": 1})
+                self.assertEqual(item["observedVsClient"]["verdict"], "faster-than-client")
+                self.assertEqual(item["observedVsClient"]["clientMinIntervalMs"], 500.0)
+                self.assertEqual(after["evidenceOverlay"]["timing"], 1)
+                self.assertEqual(holder.reloads, 0)
+                status = self.mcp._live_status(holder)
+                self.assertEqual(status["liveTiming"], {"remotes": 1, "sends": 30, "fasterThanClient": 1})
+                # a newer revision replaces (totals), and a slow caller is within the client pace
+                self.write_timing(out, 2, [timing_row(sends=4, gaps={13: 3}, min_gap=900.0, per_sec=1)])
+                index, again = self.action(holder)
+                self.assertEqual(again["remotes"][0]["liveTiming"]["sends"], 4)
+                self.assertEqual(again["remotes"][0]["observedVsClient"]["verdict"], "within-client-pace")
+                self.assertNotIn("invokeRtt", again["remotes"][0]["liveTiming"])
+                self.assertEqual(self.mcp._live_status(holder)["liveTiming"]["fasterThanClient"], 0)
+            finally:
+                close_index(holder.index)
+
+    def test_rebuild_fuses_timing_like_the_overlay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            original = probe_tests.SENDER
+            probe_tests.SENDER = PACED_SENDER
+            try:
+                plain = build_fixture(Path(tmp) / "plain")
+            finally:
+                probe_tests.SENDER = original
+            gen = Path(tmp) / "out" / "gen-000001"
+            gen.parent.mkdir()
+            shutil.copytree(plain, gen)
+            shutil.rmtree(gen / "_ref")
+            (gen.parent / "_stage").mkdir()
+            rows = [timing_row(sends=30, gaps={0: 29}, min_gap=0.4, per_sec=30, starts=3, done=2, rtt={9: 2}), timing_row(path="Nowhere/Else", sends=5)]
+            (gen.parent / "_stage" / "live-evidence.json").write_text(json.dumps({"argShapes": [], "timing": rows}), encoding="utf-8")
+            ref.run(gen)
+            built = json.loads((gen / "_ref" / "graph.json").read_text(encoding="utf-8"))
+            self.assertEqual(built["stats"]["liveTiming"], 1)  # unmatched row ignored
+            expected = next(p for p in built["protocol"] if p["logicalPath"].endswith("Remotes/Action"))
+            base = GameRefIndex(plain, fast=True)
+            try:
+                base.set_overlay({"rev": 1, "at": 1.0, "shapes": [], "timing": rows})
+                got = next(p for p in base.protocol if p["logicalPath"].endswith("Remotes/Action"))
+            finally:
+                close_index(base)
+            self.assertEqual((got["liveTiming"], got["observedVsClient"]), (expected["liveTiming"], expected["observedVsClient"]))
+            self.assertEqual(built["mechanics"]["gameContext"]["liveTiming"], rows)  # same rows, no timestamps
+            self.assertNotIn('"at"', json.dumps(expected["liveTiming"]))
 
 
 if __name__ == "__main__":

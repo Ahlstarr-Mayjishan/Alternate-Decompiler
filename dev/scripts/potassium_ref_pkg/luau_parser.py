@@ -306,6 +306,23 @@ class Parser:
         self.function_depth = 0
         # Operator info for non-structural expressions: expr -> (op, left, right). Used only by static type inference.
         self.expr_ops = {}
+        # Control-flow facts for client pacing (pacing.py): O(N) bookkeeping done in the same pass.
+        self.cur_fn = None
+        self.fn_list = []  # function Exprs in start order
+        self.fn_parent = {}  # function Expr -> enclosing function Expr (None at chunk level)
+        self.fn_body_blk = {}  # function Expr -> body block id
+        self.blk_start, self.blk_end, self.blk_parent, self.blk_fn = [], [], [], []  # per block id
+        self.blk_cond = {}  # block id -> condition Expr of the if/elseif whose `then` branch this block is
+        self.blk_guards = {}  # block id -> [(cond Expr, if-statement end)] single-branch ifs whose branch ends in return/break/continue
+        self.blk_calls = {}  # block id -> [call Expr] expression-statement calls, in order
+        self.blk_loop = {}  # block id -> (kind, cond Expr | None) for loop bodies
+        self.exits = []  # (position, function Expr) of every return/break/continue statement, in source order
+        self.writes = []  # (target Expr, value Expr, position, function Expr) for every plain assignment
+        self._blk_stack = []
+        self._block_exit = False
+        self._pending_cond = None
+        self._pending_loop = None
+        self.last_blk = -1
 
     def take(self):
         token = self.current
@@ -369,12 +386,31 @@ class Parser:
         self.depth += 1
         if self.depth > 120:
             raise SyntaxIssue("Syntax nesting exceeds 120 levels", self.current)
+        bid = len(self.blk_start)
+        self.blk_start.append(self.current.start)
+        self.blk_end.append(self.current.start)
+        self.blk_parent.append(self._blk_stack[-1] if self._blk_stack else -1)
+        self.blk_fn.append(self.cur_fn)
+        if self._pending_cond is not None:
+            self.blk_cond[bid] = self._pending_cond
+            self._pending_cond = None
+        if self._pending_loop is not None:
+            self.blk_loop[bid] = self._pending_loop
+            self._pending_loop = None
+        self._blk_stack.append(bid)
+        exits = False
         while self.current.kind != "eof" and self.current.syntax not in stops:
             before = self.pos
+            first = self.current.syntax
             self.statement()
             self.accept(";")
             if self.pos == before:
                 raise SyntaxIssue("Unsupported statement", self.current)
+            exits = first in {"return", "break", "continue"}
+        self._blk_stack.pop()
+        self.blk_end[bid] = self.current.start
+        self._block_exit = exits
+        self.last_blk = bid
         self.depth -= 1
 
     def scoped_block(self, stops):
@@ -438,11 +474,17 @@ class Parser:
             self.skip_type({"return", "local", "if", "for", "while", "do", "repeat", "end", "function"}, newline=True)
         self.scopes.append(params)
         self.function_depth += 1
+        fn_expr = Expr("function", param_names, token, token.end)
+        self.fn_list.append(fn_expr)
+        self.fn_parent[fn_expr] = self.cur_fn
+        outer_fn, self.cur_fn = self.cur_fn, fn_expr
         self.block({"end"})
+        self.fn_body_blk[fn_expr] = self.last_blk
+        self.cur_fn = outer_fn
         end = self.expect("end")
         self.function_depth -= 1
         self.scopes.pop()
-        fn_expr = Expr("function", param_names, token, end.end)
+        fn_expr.end = end.end
         for pb in param_bindings:
             pb.owner_fn = fn_expr
         self.fn_param_bindings[fn_expr] = param_bindings
@@ -466,6 +508,8 @@ class Parser:
         return False
 
     def assigned(self, left, right, compound=False):
+        if not compound:
+            self.writes.append((left, right, left.token.start, self.cur_fn))
         if left.kind == "binding":
             binding = left.data
             if (not compound and not binding.mutated and binding.value is not None
@@ -581,6 +625,7 @@ class Parser:
                 self.global_writes.add(owner.data)
             return
         if self.accept("return"):
+            self.exits.append((self.tokens[self.pos - 1].start, self.cur_fn))
             values = [] if self.current.syntax in {"end", "else", "elseif", "until", ";", "<eof>"} else self.exprlist()
             if self.function_depth == 0:
                 self.returns.append(values)
@@ -589,29 +634,40 @@ class Parser:
             cond = self.expression()
             then_tok = self.expect("then")
             then_start = then_tok.end
+            self._pending_cond = cond
             self.scoped_block({"elseif", "else", "end"})
+            exits = self._block_exit
+            single = True
             self._record_name_guards(cond, then_start, self.current.start)
             while self.accept("elseif"):
+                single = False
                 econd = self.expression()
                 ethen = self.expect("then")
                 ethen_start = ethen.end
+                self._pending_cond = econd
                 self.scoped_block({"elseif", "else", "end"})
                 self._record_name_guards(econd, ethen_start, self.current.start)
             if self.accept("else"):
+                single = False
                 self.scoped_block({"end"})
-            self.expect("end")
+            if_end = self.expect("end").end
+            if single and exits:
+                self.blk_guards.setdefault(self._blk_stack[-1], []).append((cond, if_end))
             return
         if self.accept("while"):
-            self.expression()
+            wcond = self.expression()
             self.expect("do")
+            self._pending_loop = ("while", wcond)
             self.scoped_block({"end"})
             self.expect("end")
             return
         if self.accept("repeat"):
             self.scopes.append({})
+            self._pending_loop = ("repeat", None)
             self.block({"until"})
+            body_blk = self.last_blk
             self.expect("until")
-            self.expression()
+            self.blk_loop[body_blk] = ("repeat", self.expression())
             self.scopes.pop()
             return
         if self.accept("for"):
@@ -635,6 +691,7 @@ class Parser:
                 kind = "num" if numeric else "ipairs-index" if ipairs_loop and index == 0 else "other"
                 loop_bindings[name.value] = Binding(name.value, loop_kind=kind)
             self.scopes.append(loop_bindings)
+            self._pending_loop = ("for", None)
             self.block({"end"})
             self.expect("end")
             self.scopes.pop()
@@ -644,6 +701,7 @@ class Parser:
             self.expect("end")
             return
         if self.accept("break") or self.accept("continue"):
+            self.exits.append((self.tokens[self.pos - 1].start, self.cur_fn))
             return
         if self.current.syntax == "export" and self.tokens[self.pos + 1].syntax == "type":
             self.take()
@@ -669,6 +727,8 @@ class Parser:
             self.assigned(left[0], self.expression(), True)
         elif len(left) != 1 or left[0].kind != "call":
             raise SyntaxIssue("Expected a call or assignment", token)
+        else:
+            self.blk_calls.setdefault(self._blk_stack[-1], []).append(left[0])
 
     def exprlist(self):
         result = [self.expression()]

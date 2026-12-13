@@ -23,7 +23,7 @@
 
 ## Build, CLI & Release Pipeline
 
-- Run `Release.ps1` with `-SourceRoot "d:\Roblox Site\Scripting\Potassium Rojo TUI\dev"` and **never edit source or test files while `Release.ps1` is running** (it verifies input hash stability).
+- Run `Release.ps1` with `-SourceRoot "D:\Roblox Site\Scripting\Alternative Decompile\dev"` (run from the main checkout on master, not from a worktree) and **never edit source or test files while `Release.ps1` is running** (it verifies input hash stability).
 - CLI `--convert` takes **positional** arguments: `potassium-rojo-tui.exe --convert <input> <empty-output-dir> [--polish] [--annotate-types]` (do not pass `--output`).
 - After a passing `Release.ps1`, sync `potassium-rojo-tui.exe`, `SHA256SUMS.txt`, and `current-release.json` to the repo root and delete `dev/.build/` and `dev/target/`.
 

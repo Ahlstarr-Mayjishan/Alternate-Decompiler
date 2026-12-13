@@ -134,9 +134,71 @@ def compact_evidence(records, cap=EVIDENCE_CAP):
     return rows
 
 
-def evidence_doc(shapes, listeners):
-    """live-evidence.json body of a generation snapshot; `listenerState` only when there is any."""
-    return {"argShapes": shapes, "listenerState": listeners} if listeners else {"argShapes": shapes}
+TIMING_EDGES_MS = (1, 2, 5, 10, 20, 35, 50, 75, 100, 150, 250, 400, 600, 1000, 3000)  # == OUTGOING.gapEdgesMs in Potassium Live.luau
+TIMING_BUCKETS = len(TIMING_EDGES_MS) + 1
+TIMING_CAP = 400
+
+
+def _tcount(value):
+    return min(value, 1 << 40) if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def _thist(raw):
+    out = [0] * TIMING_BUCKETS
+    for i, v in enumerate(raw[:TIMING_BUCKETS] if isinstance(raw, list) else []):
+        out[i] = _tcount(v)
+    return out
+
+
+def compact_timing(records, cap=TIMING_CAP):
+    """Merge `timing` lines per remote (C->S): SUM sends, histograms, invoke starts/done; MIN gap; MAX sends in one second. Counts and
+    bucket histograms only (never values). Idempotent for one list; a total across sessions is built with session_totals."""
+    merged = {}
+    for record in records:
+        if record.get("kind") != "timing":
+            continue
+        path = record.get("path")
+        if not isinstance(path, str) or not path or len(path.encode("utf-8", "replace")) > 500 or record.get("direction") != "C->S":
+            continue
+        if any(ord(ch) < 32 for ch in path):
+            continue
+        sends = _tcount(record.get("sends"))
+        if sends <= 0:
+            continue
+        entry = merged.setdefault(path, {"className": None, "sends": 0, "minGap": None, "gaps": [0] * TIMING_BUCKETS, "maxPerSec": 0,
+                                         "starts": 0, "done": 0, "rtt": [0] * TIMING_BUCKETS})
+        if isinstance(record.get("className"), str) and _clean_type(record["className"]):
+            entry["className"] = record["className"]
+        entry["sends"] += sends
+        gap = record.get("minGapMs")
+        if isinstance(gap, (int, float)) and not isinstance(gap, bool) and gap >= 0 and gap == gap and gap != float("inf"):
+            entry["minGap"] = gap if entry["minGap"] is None else min(entry["minGap"], gap)
+        entry["gaps"] = [a + b for a, b in zip(entry["gaps"], _thist(record.get("gaps")))]
+        entry["maxPerSec"] = max(entry["maxPerSec"], _tcount(record.get("maxPerSec")))
+        entry["starts"] += _tcount(record.get("starts"))
+        entry["done"] += _tcount(record.get("done"))
+        entry["rtt"] = [a + b for a, b in zip(entry["rtt"], _thist(record.get("rtt")))]
+    rows = []
+    for path, entry in merged.items():
+        row = {"kind": "timing", "path": path, "direction": "C->S", "className": entry["className"] or "RemoteEvent", "sends": entry["sends"],
+               "gaps": entry["gaps"], "maxPerSec": entry["maxPerSec"], "starts": entry["starts"], "done": entry["done"], "rtt": entry["rtt"]}
+        if entry["minGap"] is not None:
+            row["minGapMs"] = round(float(entry["minGap"]), 3)
+        rows.append(row)
+    rows.sort(key=lambda r: r["path"])
+    if len(rows) > cap:  # keep the busiest
+        rows = sorted(sorted(rows, key=lambda r: (-r["sends"], r["path"]))[:cap], key=lambda r: r["path"])
+    return rows
+
+
+def evidence_doc(shapes, listeners, timing=None):
+    """live-evidence.json body of a generation snapshot; `listenerState` / `timing` only when there is any."""
+    doc = {"argShapes": shapes}
+    if listeners:
+        doc["listenerState"] = listeners
+    if timing:
+        doc["timing"] = timing
+    return doc
 
 
 LISTENER_CAP = 1000
@@ -216,7 +278,7 @@ def stage_input(live, stage):
     write_atomic(stage / "manifest.partial.jsonl", "".join(dumps(r) + "\n" for r in kept))
     write_atomic(stage / "remotes.partial.jsonl", "".join(dumps(r) + "\n" for r in remotes))
     stream = read_jsonl(live / "evidence.partial.jsonl")
-    write_atomic(stage / "live-evidence.json", dumps(evidence_doc(compact_evidence(stream), compact_listeners(stream))) + "\n")
+    write_atomic(stage / "live-evidence.json", dumps(evidence_doc(compact_evidence(stream), compact_listeners(stream), compact_timing(stream))) + "\n")
     return kept, remotes
 
 
@@ -239,16 +301,63 @@ ABORTED = "aborted"
 OVERLAY_INTERVAL = 5.0  # seconds between evidence-overlay writes (evidence-only changes never rebuild)
 
 
-def evidence_base(out, place_id, session):
-    """Evidence from before the current agent session (same place only). The carry file keeps `argShapes` (everything up to its
-    last write) and `base` (the part that did not come from the session that wrote it), so re-reading the still-growing
-    evidence.partial.jsonl of the same session never counts a record twice."""
+SESSION_CAP = 32  # per-session totals kept in the carry; older ones fold into one "older" bucket
+
+
+def _by_session(stream, session):
+    """Group stream lines by the agent session that wrote them (lines without one belong to the current session)."""
+    groups = {}
+    for record in stream:
+        sid = record.get("session")
+        sid = sid if isinstance(sid, str) and sid else (session or "")
+        groups.setdefault(sid, []).append(record)
+    return groups
+
+
+def session_totals(carried, stream, session, compactor, legacy_total=None, folded=None):
+    """Counts are SUMMED, so a carried total must never be added to lines it already contains. The carry keeps one compacted total
+    per agent session (`carried`: {session: rows}); every session present in the stream is recomputed from THAT session's lines
+    only (the agent appends to the same evidence.partial.jsonl after a restart, so older sessions' lines are still in it), and
+    carried sessions that are no longer in the stream come from the carry. Returns (per_session, total). Re-reading the stream,
+    restarting the receiver or the agent, and rebuilding all give the same total."""
+    per = {}
+    if isinstance(carried, dict):
+        for sid, rows in carried.items():
+            if isinstance(sid, str) and isinstance(rows, list):
+                per[sid] = rows
+    elif isinstance(legacy_total, list) and legacy_total:
+        per["legacy"] = legacy_total
+    gone = set(folded) if isinstance(folded, list) else set()  # sessions already folded into "older": never count their lines again
+    for sid, records in _by_session(stream, session).items():
+        if sid in gone:
+            continue
+        rows = compactor(records)
+        per.pop(sid, None)
+        if rows:
+            per[sid] = rows  # re-inserted last: insertion order is age
+    while len([k for k in per if k != "older"]) > SESSION_CAP:
+        oldest = next(k for k in per if k != "older")
+        per["older"] = compactor(per.get("older", []) + per.pop(oldest))
+        gone.add(oldest)
+    total = compactor([row for rows in per.values() for row in rows])
+    return per, total, sorted(gone)
+
+
+def _carry_for(out, place_id):
     carried = read_json(out / "live-evidence-carry.json")
-    if place_id is None or carried.get("placeId") != place_id:
-        return []
-    same = session is not None and carried.get("session") == session and isinstance(carried.get("base"), list)
-    base = carried["base"] if same else carried.get("argShapes")
-    return base if isinstance(base, list) else []
+    return carried if place_id is not None and carried.get("placeId") == place_id else {}
+
+
+def carry_totals(out, place_id, session, stream):
+    """(shape_sessions, shapes, timing_sessions, timing) of earlier sessions of the same place plus the stream, each session once."""
+    carried = _carry_for(out, place_id)
+    legacy_s = None
+    if "shapesBySession" not in carried:  # carry written before per-session totals: the old base/total rule, once
+        same = session is not None and carried.get("session") == session and isinstance(carried.get("base"), list)
+        legacy_s = carried["base"] if same else carried.get("argShapes")
+    shape_per, shapes, shape_gone = session_totals(carried.get("shapesBySession"), stream, session, compact_evidence, legacy_s, carried.get("shapesFolded"))
+    time_per, timing, time_gone = session_totals(carried.get("timingBySession"), stream, session, compact_timing, None, carried.get("timingFolded"))
+    return shape_per, shapes, time_per, timing, (shape_gone, time_gone)
 
 
 def listener_base(out, place_id):
@@ -261,8 +370,10 @@ def listener_base(out, place_id):
     return rows if isinstance(rows, list) else []
 
 
-def write_carry(out, place_id, session, base, total, listeners=None):
-    write_atomic(out / "live-evidence-carry.json", dumps({"placeId": place_id, "session": session, "argShapes": total, "base": base, "listenerState": listeners or []}) + "\n")
+def write_carry(out, place_id, session, shape_per, shapes, listeners, time_per, timing, folded=((), ())):
+    write_atomic(out / "live-evidence-carry.json", dumps({"placeId": place_id, "session": session, "argShapes": shapes, "shapesBySession": shape_per,
+                                                          "listenerState": listeners or [], "timing": timing or [], "timingBySession": time_per,
+                                                          "shapesFolded": list(folded[0]), "timingFolded": list(folded[1])}) + "\n")
 
 
 def write_evidence_overlay(live, out, place_id, session, log=None):
@@ -271,10 +382,8 @@ def write_evidence_overlay(live, out, place_id, session, log=None):
     status = read_json(out / "live-status.json")
     if not isinstance(status.get("workspace"), str):
         return None  # no generation to overlay yet
-    base = evidence_base(out, place_id, session)
     stream = read_jsonl(live / "evidence.partial.jsonl")
-    partial = compact_evidence(stream)
-    total = compact_evidence(base + partial) if base else partial
+    shape_per, total, time_per, timing, folded = carry_totals(out, place_id, session, stream)
     listeners = compact_listeners(listener_base(out, place_id) + stream)
     meta = read_json(live / "manifest.json")
     now_session = meta.get("session") if isinstance(meta.get("session"), str) else read_json(live / "live-status.json").get("session")
@@ -283,25 +392,22 @@ def write_evidence_overlay(live, out, place_id, session, log=None):
     last = read_json(out / "live-evidence.json").get("rev")
     prev = max((v for v in (status.get("evidenceRev"), last) if isinstance(v, int) and not isinstance(v, bool)), default=0)
     rev, at = prev + 1, round(time.time(), 3)
-    write_atomic(out / "live-evidence.json", dumps({"rev": rev, "at": at, "placeId": place_id, "session": session, "argShapes": total, "listenerState": listeners}) + "\n")
-    status.update({"liveEvidence": len(total), "liveListeners": len(listeners), "evidenceRev": rev, "evidenceAt": at})
+    write_atomic(out / "live-evidence.json", dumps({"rev": rev, "at": at, "placeId": place_id, "session": session, "argShapes": total, "listenerState": listeners,
+                                                    "timing": timing}) + "\n")
+    status.update({"liveEvidence": len(total), "liveListeners": len(listeners), "liveTiming": len(timing), "evidenceRev": rev, "evidenceAt": at})
     write_atomic(out / "live-status.json", dumps(status) + "\n")
     if place_id is not None:
-        write_carry(out, place_id, session, base, total, listeners)  # a reset before the next build must not lose this
+        write_carry(out, place_id, session, shape_per, total, listeners, time_per, timing, folded)  # a reset before the next build must not lose this
     return rev
 
 
 def build_generation(live, out, exe, keep, log, suppress_diff=False, session=None, place_id=None, resets=0, reason="update", expected_session=None, expected_size=None):
     stage = out / "_stage"
-    base = evidence_base(out, place_id, session)
     scripts, remotes = stage_input(live, stage)
-    carried_listeners = listener_base(out, place_id)
-    if base or carried_listeners:
-        staged_json = read_json(stage / "live-evidence.json")
-        staged_now, staged_listeners = staged_json.get("argShapes"), staged_json.get("listenerState")
-        merged = compact_evidence(base + (staged_now if isinstance(staged_now, list) else [])) if base else (staged_now if isinstance(staged_now, list) else [])
-        merged_listeners = compact_listeners(carried_listeners + (staged_listeners if isinstance(staged_listeners, list) else []))
-        write_atomic(stage / "live-evidence.json", dumps(evidence_doc(merged, merged_listeners)) + "\n")
+    stream = read_jsonl(live / "evidence.partial.jsonl")
+    shape_per, merged, time_per, merged_time, folded = carry_totals(out, place_id, session, stream)
+    merged_listeners = compact_listeners(listener_base(out, place_id) + stream)
+    write_atomic(stage / "live-evidence.json", dumps(evidence_doc(merged, merged_listeners, merged_time)) + "\n")
     # The agent may have restarted between the caller's identity read and staging: never publish such a mixed generation.
     meta = read_json(live / "manifest.json")
     now_session = meta.get("session") if isinstance(meta.get("session"), str) else read_json(live / "live-status.json").get("session")
@@ -345,9 +451,11 @@ def build_generation(live, out, exe, keep, log, suppress_diff=False, session=Non
     staged_json = read_json(stage / "live-evidence.json")
     staged = staged_json.get("argShapes")
     staged_listeners = staged_json.get("listenerState") if isinstance(staged_json.get("listenerState"), list) else []
+    staged_timing = staged_json.get("timing") if isinstance(staged_json.get("timing"), list) else []
     if isinstance(staged, list):
         status["liveEvidence"] = len(staged)
         status["liveListeners"] = len(staged_listeners)
+        status["liveTiming"] = len(staged_timing)
     # This generation's snapshot already holds every overlay up to this revision; the MCP ignores an overlay that is not newer.
     rev = read_json(out / "live-status.json").get("evidenceRev")
     rev = rev if isinstance(rev, int) and not isinstance(rev, bool) and rev >= 0 else 0
@@ -355,7 +463,7 @@ def build_generation(live, out, exe, keep, log, suppress_diff=False, session=Non
     write_atomic(out / "live-status.json", dumps(status) + "\n")
     if place_id is not None and isinstance(staged, list):
         # Evidence survives agent resets for the same place; analyzer matches it by path.
-        write_carry(out, place_id, session, base, staged, staged_listeners)
+        write_carry(out, place_id, session, shape_per, staged, staged_listeners, time_per, staged_timing, folded)
     for old in sorted(out.glob("gen-[0-9][0-9][0-9][0-9][0-9][0-9]"))[:-keep]:
         shutil.rmtree(old, ignore_errors=True)  # best effort: a reader may still hold a file open
     return status

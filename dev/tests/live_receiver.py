@@ -472,6 +472,193 @@ class ReceiverStateTests(unittest.TestCase):
         self.run_for(rx, 3)
         self.assertEqual(json.loads((self.builds[-1] / "live-evidence.json").read_text(encoding="utf-8")), {"argShapes": []})
 
+    # ---- passive outgoing timing (Wave 19): SUMMED, so the carry must not count a line twice ----
+    def add_timing(self, agent, sends, gaps, min_gap=None, per_sec=1, starts=0, done=0, rtt=None, path="ReplicatedStorage/Remotes/Action"):
+        line = {"kind": "timing", "path": path, "className": "RemoteEvent", "direction": "C->S", "sends": sends, "gaps": gaps,
+                "maxPerSec": per_sec, "session": agent.session}
+        if min_gap is not None:
+            line["minGapMs"] = min_gap
+        if starts:
+            line.update(starts=starts, done=done, rtt=rtt or [0] * 16)
+        with open(self.base / "evidence.partial.jsonl", "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(line) + "\n")
+
+    @staticmethod
+    def hist(**at):
+        out = [0] * 16
+        for index, value in at.items():
+            out[int(index[1:])] = value
+        return out
+
+    def test_timing_only_change_goes_through_overlay_and_sums_once_across_rebuild_and_sessions(self):
+        agent = FakeAgent(self.base, place=5)
+        rx = self.receiver()
+        self.first_build(agent, rx)
+        self.add_timing(agent, 5, self.hist(b0=3, b11=1), min_gap=0.4, per_sec=4)
+        self.assertEqual(self.run_for(rx, 4), [])  # a timing-only change never rebuilds
+        self.assertEqual(len(self.builds), 1)
+        overlay = self.overlay_file()
+        self.assertEqual((overlay["rev"], overlay["argShapes"]), (1, []))
+        row = overlay["timing"][0]
+        self.assertEqual((row["sends"], row["minGapMs"], row["maxPerSec"], sum(row["gaps"])), (5, 0.4, 4, 4))
+        self.assertEqual(self.status_file()["liveTiming"], 1)
+        # a second flush of the same session adds; the overlay is recomputed from the whole file, not accumulated
+        self.add_timing(agent, 3, self.hist(b0=1, b11=1), min_gap=0.2, per_sec=2, starts=2, done=1, rtt=self.hist(b4=1))
+        self.run_for(rx, 7)
+        row = self.overlay_file()["timing"][0]
+        self.assertEqual((row["sends"], row["minGapMs"], row["maxPerSec"], row["gaps"][0], row["gaps"][11], row["starts"], row["done"]), (8, 0.2, 4, 4, 2, 2, 1))
+        self.assertEqual(len(self.builds), 1)
+        # a manifest change rebuilds: the snapshot folds the partial once, then the overlay is carry (base) + the whole partial
+        agent.stream(1)
+        self.assertEqual(len(self.run_for(rx, 3)), 1)
+        snap = json.loads((self.builds[-1] / "live-evidence.json").read_text(encoding="utf-8"))
+        self.assertEqual(snap["timing"][0]["sends"], 8)
+        self.add_timing(agent, 2, self.hist(b2=1), min_gap=9.0)
+        self.run_for(rx, 7)
+        self.assertEqual((self.overlay_file()["timing"][0]["sends"], self.overlay_file()["timing"][0]["minGapMs"]), (10, 0.2))
+        agent.stream(1)
+        self.run_for(rx, 3)
+        self.assertEqual(json.loads((self.builds[-1] / "live-evidence.json").read_text(encoding="utf-8"))["timing"][0]["sends"], 10)  # folded once
+        # a new session of the same place carries the total once and sums the new session on top
+        agent.start("bbbbbbbb-2222")
+        (self.base / "evidence.partial.jsonl").write_text("", encoding="utf-8")
+        self.add_timing(agent, 4, self.hist(b5=3), min_gap=30.0, per_sec=6)
+        agent.stream(2)
+        agent.status("steady")
+        self.run_for(rx, 3)
+        row = json.loads((self.builds[-1] / "live-evidence.json").read_text(encoding="utf-8"))["timing"][0]
+        self.assertEqual((row["sends"], row["minGapMs"], row["maxPerSec"], sum(row["gaps"])), (14, 0.2, 6, 10))
+        self.add_timing(agent, 1, self.hist(), per_sec=1)
+        self.run_for(rx, 7)
+        self.assertEqual(self.overlay_file()["timing"][0]["sends"], 15)  # 10 carried + 4 + 1, each once
+        # another place: nothing is carried
+        agent.place = 6
+        agent.start("cccccccc-3333")
+        (self.base / "evidence.partial.jsonl").write_text("", encoding="utf-8")
+        agent.stream(3)
+        agent.status("steady")
+        self.run_for(rx, 3)
+        self.assertEqual(json.loads((self.builds[-1] / "live-evidence.json").read_text(encoding="utf-8")), {"argShapes": []})
+
+    def totals(self):
+        doc = self.overlay_file()
+        timing = doc["timing"][0]["sends"] if doc.get("timing") else 0
+        shapes = next((r["count"] for r in doc["argShapes"] if r["direction"] == "C->S"), 0)
+        return timing, shapes
+
+    def test_counts_are_idempotent_across_reread_receiver_restart_agent_restart_with_file_kept_and_rebuild(self):
+        """The agent appends to the SAME evidence.partial.jsonl after a restart, so older sessions' lines are re-read: every session
+        must be counted once, whatever mix of re-reads, restarts and rebuilds happens."""
+        agent = FakeAgent(self.base, place=5)
+        rx = self.receiver()
+        self.first_build(agent, rx)
+        self.add_timing(agent, 10, self.hist(b5=9), per_sec=3)
+        self.add_evidence(agent, 10, direction="C->S")
+        self.run_for(rx, 6)
+        self.assertEqual(self.totals(), (10, 10))
+        self.add_timing(agent, 5, self.hist(b5=4), per_sec=3)
+        self.add_evidence(agent, 5, direction="C->S")
+        self.run_for(rx, 6)
+        self.assertEqual(self.totals(), (15, 15))  # same session, appended
+        self.run_for(rx, 6)
+        self.assertEqual(self.totals(), (15, 15))  # re-read of unchanged lines
+        # agent restarts, file KEPT (the agent only creates it when missing): new session, old lines still in the file
+        agent.start("bbbbbbbb-2222")
+        self.add_timing(agent, 7, self.hist(b5=6), per_sec=5)
+        self.add_evidence(agent, 7, direction="C->S")
+        agent.stream(2)
+        agent.status("steady")
+        self.run_for(rx, 4)  # a rebuild folds the snapshot
+        snap = json.loads((self.builds[-1] / "live-evidence.json").read_text(encoding="utf-8"))
+        self.assertEqual((snap["timing"][0]["sends"], snap["argShapes"][0]["count"]), (22, 22))
+        # receiver restart: a fresh receiver over the same out/ folder
+        rx2 = self.receiver()
+        self.run_for(rx2, 8)
+        self.add_timing(agent, 1, self.hist(), per_sec=1)
+        self.add_evidence(agent, 1, direction="C->S")
+        self.run_for(rx2, 8)
+        self.assertEqual(self.totals(), (23, 23))
+        # agent restarts again, file TRUNCATED: earlier sessions come from the carry, once
+        agent.start("cccccccc-3333")
+        (self.base / "evidence.partial.jsonl").write_text("", encoding="utf-8")
+        self.add_timing(agent, 2, self.hist(b1=1), per_sec=2)
+        self.add_evidence(agent, 2, direction="C->S")
+        agent.stream(2)
+        agent.status("steady")
+        self.run_for(rx2, 8)
+        agent.stream(1)  # one more rebuild
+        self.run_for(rx2, 4)
+        snap = json.loads((self.builds[-1] / "live-evidence.json").read_text(encoding="utf-8"))
+        self.assertEqual((snap["timing"][0]["sends"], snap["argShapes"][0]["count"]), (25, 25))
+        self.add_timing(agent, 1, self.hist(), per_sec=1)
+        self.add_evidence(agent, 1, direction="C->S")
+        self.run_for(rx2, 8)
+        self.assertEqual(self.totals(), (26, 26))
+
+    def test_sessions_folded_past_the_cap_are_never_counted_again(self):
+        """45 agent sessions share one kept evidence file: the 32-session cap folds the oldest into `older`; their lines stay in the
+        file and must not be recomputed as fresh sessions (re-read and rebuild give the same total)."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            livedir, out = Path(tmp) / "live", Path(tmp) / "out"
+            livedir.mkdir()
+            out.mkdir()
+            (out / "live-status.json").write_text(json.dumps({"workspace": "w"}), encoding="utf-8")
+            (livedir / "evidence.partial.jsonl").write_text("", encoding="utf-8")
+
+            def append(sid):
+                hist = [0] * 16
+                lines = [{"kind": "timing", "path": "Game.R", "className": "RemoteEvent", "direction": "C->S", "sends": 1, "gaps": hist,
+                          "maxPerSec": 1, "session": sid},
+                         {"kind": "argShape", "path": "Game.R", "className": "RemoteEvent", "direction": "C->S", "count": 1, "arities": [1],
+                          "types": ["number"], "session": sid}]
+                with open(livedir / "evidence.partial.jsonl", "a", encoding="utf-8") as handle:
+                    for line in lines:
+                        handle.write(json.dumps(line) + "\n")
+
+            def flush(sid):
+                (livedir / "manifest.json").write_text(json.dumps({"session": sid, "placeId": 1}), encoding="utf-8")
+                live.write_evidence_overlay(livedir, out, 1, sid)
+                doc = json.loads((out / "live-evidence.json").read_text(encoding="utf-8"))
+                return doc["timing"][0]["sends"], doc["argShapes"][0]["count"]
+
+            for number in range(45):
+                sid = f"S{number}"
+                append(sid)
+                self.assertEqual(flush(sid), (number + 1, number + 1))
+            carry = json.loads((out / "live-evidence-carry.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(carry["timingBySession"]), 33)  # 32 sessions + "older"
+            self.assertEqual(carry["timingFolded"], sorted(f"S{n}" for n in range(13)))
+            self.assertEqual(flush("S44"), (45, 45))  # re-read
+            stream = live.read_jsonl(livedir / "evidence.partial.jsonl")
+            got = live.carry_totals(out, 1, "S44", stream)  # the rebuild path
+            self.assertEqual((got[3][0]["sends"], got[1][0]["count"]), (45, 45))
+            live.write_carry(out, 1, "S44", got[0], got[1], [], got[2], got[3], got[4])
+            self.assertEqual(live.carry_totals(out, 1, "S44", stream)[3][0]["sends"], 45)  # and again after the carry was rewritten
+
+    def test_compact_timing_rules(self):
+        base = {"kind": "timing", "direction": "C->S", "className": "RemoteEvent", "path": "A/B"}
+        rows = live.compact_timing([
+            dict(base, sends=3, minGapMs=5.5, gaps=self.hist(b3=2), maxPerSec=2, starts=2, done=1, rtt=self.hist(b6=1)),
+            dict(base, sends=2, minGapMs=2.25, gaps=self.hist(b3=1, b15=1), maxPerSec=5),
+            dict(base, sends=0, gaps=self.hist(b1=9)),  # no sends: ignored
+            dict(base, path="", sends=4, gaps=self.hist()),  # no path
+            dict(base, direction="S->C", sends=4, gaps=self.hist()),
+            dict(base, path="A/C", sends=1, gaps=[7, "x", -3, True] + [0] * 20),  # junk entries read as 0, extra buckets cut
+            {"kind": "argShape", "path": "A/B", "direction": "C->S", "count": 9},
+        ])
+        self.assertEqual([r["path"] for r in rows], ["A/B", "A/C"])
+        first = rows[0]
+        self.assertEqual((first["sends"], first["minGapMs"], first["maxPerSec"], first["starts"], first["done"]), (5, 2.25, 5, 2, 1))
+        self.assertEqual((first["gaps"][3], first["gaps"][15], first["rtt"][6], len(first["gaps"])), (3, 1, 1, 16))
+        self.assertEqual(rows[1]["gaps"], [7] + [0] * 15)
+        self.assertNotIn("minGapMs", rows[1])
+        self.assertEqual(rows, live.compact_timing(rows))  # idempotent for one list
+        self.assertEqual(rows, live.compact_timing(list(reversed(rows))))
+        many = [dict(base, path=f"R/{i:03d}", sends=i + 1, gaps=self.hist()) for i in range(450)]
+        kept = live.compact_timing(many)
+        self.assertEqual((len(kept), kept[0]["path"], kept[-1]["path"]), (400, "R/050", "R/449"))  # busiest 400, sorted by path
+
     def test_compact_listeners_rules(self):
         base = {"kind": "listener", "direction": "S->C", "className": "RemoteEvent"}
         rows = live.compact_listeners([

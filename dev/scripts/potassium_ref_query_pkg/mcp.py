@@ -20,12 +20,12 @@ SERVER_INSTRUCTIONS = (
 _ALL_TOOLS = [
     {
         "name": "get_game_brain",
-        "description": "Get an executive architectural overview of the exported Roblox game: stats, PageRank core hub modules, top active remotes, execution flows, most-called symbols, mechanics counts, live gameContext, and `argTypeGaps` (one line: unknown argument slots by reason plus runtime listener states).",
+        "description": "Get an executive architectural overview of the exported Roblox game: stats, PageRank core hub modules, top active remotes, execution flows, most-called symbols, mechanics counts, live gameContext, `argTypeGaps` (one line: unknown argument slots by reason plus runtime listener states), and `clientPacing` (one line: remotes the game's own client code paces; a known-safe pace, NOT the server limit).",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
         "name": "get_remote_protocol",
-        "description": "Inspect two-way RemoteEvent/RemoteFunction/Bindable protocols: senders, static argument shapes, literal action/command strings, handler parameter names, observed spy samples, and source lines. Network remotes carry `listener` {static, runtime: present|none|released|unknown, at?} (S->C) and, for slots still unknown, `unknownReason` per direction: no-runtime-listener | listened-not-fired | no-static-listener | c2s-not-captured | no-live-session | unresolved. `absent` lists slots the sender never passes (live evidence of >= 20 events). `payloadKeys` {c2s|s2c: {slot: {keys: {name: type|?}, via}}} / `payloadSignature` give table payload key names (handler field reads, sender table literals).",
+        "description": "Inspect two-way RemoteEvent/RemoteFunction/Bindable protocols: senders, static argument shapes, literal action/command strings, handler parameter names, observed spy samples, and source lines. Network remotes carry `listener` {static, runtime: present|none|released|unknown, at?} (S->C) and, for slots still unknown, `unknownReason` per direction: no-runtime-listener | listened-not-fired | no-static-listener | c2s-not-captured | no-live-session | unresolved. `absent` lists slots the sender never passes (live evidence of >= 20 events). `payloadKeys` {c2s|s2c: {slot: {keys: {name: type|?}, via}}} / `payloadSignature` give table payload key names (handler field reads, sender table literals). `clientPacing` {command|\"*\": {minInterval (s), via: time-guard|debounce-wait|loop-wait|config-cooldown, pacedSites, totalSites, example}} (plus `pacing` one-liner and per-send `pacing`) is how fast the GAME'S OWN client sends that remote: a known-safe pace, NOT the server's limit; going faster is unverified and server limits are invisible from client code. With opt-in outgoing capture `liveTiming` {sends, minGapMs, p50GapMs, maxPerSecond, invokeRtt {p50Ms, p95Ms, incomplete}} and `observedVsClient` show the measured pace.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -312,7 +312,7 @@ _CONSOLIDATED = {
 _COMPOSITE_TOOLS = [
     {
         "name": "get_protocol",
-        "description": "Network protocol lookup. kind=remote: RemoteEvent/Function/Bindable senders, one merged per-direction `signature` (observed > static/usage > literal; `signatureSources` O/S/U/L/?), commands, handlers, spy samples; untyped=true lists only remotes with unresolved argument slots and says why (`unknownReason`, totals in `unknownReasons`); S->C items carry `listener` {static, runtime}; `payloadKeys`/`payloadSignature` name the keys of table payloads per slot. kind=packet: binary buffer packets (Blink/ByteNet/Zap/custom) as PacketID -> event -> direction -> field schema.",
+        "description": "Network protocol lookup. kind=remote: RemoteEvent/Function/Bindable senders, one merged per-direction `signature` (observed > static/usage > literal; `signatureSources` O/S/U/L/?), commands, handlers, spy samples; untyped=true lists only remotes with unresolved argument slots and says why (`unknownReason`, totals in `unknownReasons`); S->C items carry `listener` {static, runtime}; `payloadKeys`/`payloadSignature` name the keys of table payloads per slot; `clientPacing`/`pacing` give the game's own client send pace (known safe, NOT the server limit) and `liveTiming`/`observedVsClient` the measured pace when outgoing capture ran. kind=packet: binary buffer packets (Blink/ByteNet/Zap/custom) as PacketID -> event -> direction -> field schema.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -399,7 +399,7 @@ _BRAIN_TOOLS = [
     },
     {
         "name": "get_live_status",
-        "description": "Live Mode status of this MCP server: mode (live|static), current generation, active workspace folder, script/remote counts, number of hot reloads, the latest live-diff.md text (what changed since the previous generation), `listeners` (S->C remotes by runtime listener state seen by Observe: present|none|released|unknown), and `agent` (in-game probe agent connected, placeId, capabilities).",
+        "description": "Live Mode status of this MCP server: mode (live|static), current generation, active workspace folder, script/remote counts, number of hot reloads, the latest live-diff.md text (what changed since the previous generation), `listeners` (S->C remotes by runtime listener state seen by Observe: present|none|released|unknown), `liveTiming` {remotes, sends, fasterThanClient} (remotes with measured outgoing send timing), and `agent` (in-game probe agent connected, placeId, capabilities).",
         "inputSchema": {"type": "object", "properties": {}},
     },
 ]
@@ -859,6 +859,7 @@ class _IndexHolder:
                 "scripts": int(data["scripts"]) if isinstance(data.get("scripts"), int) else None,
                 "remotes": int(data["remotes"]) if isinstance(data.get("remotes"), int) else None,
                 "liveEvidence": int(data["liveEvidence"]) if isinstance(data.get("liveEvidence"), int) else 0,
+                "liveTiming": int(data["liveTiming"]) if isinstance(data.get("liveTiming"), int) and not isinstance(data.get("liveTiming"), bool) else 0,
                 "evidenceRev": data["evidenceRev"] if isinstance(data.get("evidenceRev"), int) and not isinstance(data.get("evidenceRev"), bool) else None,
                 "evidenceFolded": data["evidenceFolded"] if isinstance(data.get("evidenceFolded"), int) and not isinstance(data.get("evidenceFolded"), bool) else 0,
                 "evidenceAt": data.get("evidenceAt") if isinstance(data.get("evidenceAt"), (int, float)) and not isinstance(data.get("evidenceAt"), bool) else None,
@@ -923,7 +924,8 @@ class _IndexHolder:
                         and isinstance(raw.get("argShapes"), list) and raw["rev"] > (live.get("evidenceFolded") or 0) \
                         and (raw.get("placeId") is None or live.get("placeId") is None or raw["placeId"] == live["placeId"]):
                     self._ov_active = {"rev": raw["rev"], "at": raw.get("at"), "shapes": raw["argShapes"],
-                                       "listeners": raw["listenerState"] if isinstance(raw.get("listenerState"), list) else []}
+                                       "listeners": raw["listenerState"] if isinstance(raw.get("listenerState"), list) else [],
+                                       "timing": raw["timing"] if isinstance(raw.get("timing"), list) else []}
             active = self._ov_active
         if self.index is not None:
             self.index.set_overlay(active)
@@ -971,6 +973,12 @@ def _live_status(holder: _IndexHolder) -> dict:
             out["evidenceOverlay"] = info
         try:
             out["listeners"] = holder.index.listener_counts()  # S->C remotes by runtime listener state (Observe)
+        except Exception:
+            pass
+        try:
+            timing = holder.index.timing_counts()  # opt-in outgoing capture: remotes with measured send timing
+            if timing["remotes"]:
+                out["liveTiming"] = timing
         except Exception:
             pass
         out["agent"] = live_probe.agent_status(holder)

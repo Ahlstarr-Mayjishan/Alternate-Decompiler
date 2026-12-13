@@ -588,6 +588,18 @@ class McpWiringTests(unittest.TestCase):
             self.assertLess(len(tool["description"]), 330)
             self.assertTrue(tool["annotations"]["readOnlyHint"])
 
+    def test_pacing_and_timing_are_documented_in_tool_descriptions(self):
+        by_name = {t["name"]: t["description"] for t in mcp.MCP_TOOLS}
+        for name in ("get_protocol", "get_game_brain"):
+            self.assertIn("NOT the server", by_name[name], name)
+            self.assertIn("clientPacing", by_name[name], name)
+        self.assertIn("liveTiming", by_name["get_protocol"])
+        self.assertIn("observedVsClient", by_name["get_protocol"])
+        self.assertIn("liveTiming", by_name["get_live_status"])
+        legacy = {t["name"]: t["description"] for t in mcp._ALL_TOOLS}
+        self.assertIn("NOT the server's limit", legacy["get_remote_protocol"])
+        self.assertIn("invokeRtt", legacy["get_remote_protocol"])
+
     def test_mcp_server_end_to_end_without_agent(self):
         with tempfile.TemporaryDirectory(prefix="liveprobe-mcp-") as tmp:
             export = build_fixture(Path(tmp) / "export")
@@ -607,6 +619,9 @@ class McpWiringTests(unittest.TestCase):
             finally:
                 watchdog.cancel()
                 proc.kill()
+                proc.wait(10)  # Windows keeps query.sqlite locked until the process is really gone: wait before the temp folder is removed
+                proc.stdin.close()
+                proc.stdout.close()
 
 
 class ReceiverTests(unittest.TestCase):
@@ -650,6 +665,18 @@ class LuauContractTests(unittest.TestCase):
             self.assertIn(needle, text)
         for forbidden in ("FireServer(", "InvokeServer(", ":Destroy(", "os.time()", "loadstring"):
             self.assertNotIn(forbidden, text.split("PROBES.inspect", 1)[1] if forbidden != "os.time()" else text.split("probe/agent.json", 1)[0].split("-- ===== Live probes", 1)[-1])
+
+    def test_outgoing_timing_contract(self):
+        text = LUAU.read_text(encoding="utf-8")
+        hook = text.split("-- OUTGOING-HOOK-BEGIN")[1].split("-- OUTGOING-HOOK-END")[0]
+        for needle in ("OUTGOING.gapEdgesMs", "OUTGOING.timeSend", "OUTGOING.finish(rec, t0, ctx.original(self, ...))", "os.clock()", "starts", "done"):
+            self.assertIn(needle, hook)
+        # the original call is never wrapped: its errors and yields pass through untouched (an unfinished invoke is `incomplete`)
+        self.assertNotIn("pcall(ctx.original", text)
+        self.assertNotIn("task.wait", hook)
+        self.assertNotIn("task.spawn", hook)
+        self.assertIn('kind = "timing"', text)
+        self.assertIn("maxRemotes = 400", hook)
 
     def test_stylua_and_analyze(self):
         import shutil as sh

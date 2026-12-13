@@ -368,7 +368,11 @@ class Export:
                          and isinstance(item.get("path"), str) and item.get("direction") == "S->C"
                          and item.get("state") in ("connected", "no-listener", "released")] \
                 if isinstance(listeners, list) else []
-            if not clean and not listeners:
+            timing = data.get("timing")
+            timing = [item for item in timing[:400] if isinstance(item, dict) and isinstance(item.get("path"), str)
+                      and item.get("direction") == "C->S" and isinstance(item.get("sends"), int) and isinstance(item.get("gaps"), list)] \
+                if isinstance(timing, list) else []
+            if not clean and not listeners and not timing:
                 return
             if not isinstance(self.manifest.get("gameContext"), dict):
                 self.manifest["gameContext"] = {}
@@ -376,6 +380,8 @@ class Export:
                 self.manifest["gameContext"]["liveArgShapes"] = clean
             if listeners:
                 self.manifest["gameContext"]["liveListenerState"] = listeners
+            if timing:
+                self.manifest["gameContext"]["liveTiming"] = timing
             return
 
     def __init__(self, directory):

@@ -78,6 +78,13 @@ try {
     Run 'format-luau' $taskStylua @('--syntax', 'Luau', '--check', 'Potassium Decompiler.luau')
     Run 'vendor-source' $taskPython @('tests\vendor_source_audit.py', '--source', $SourceRoot, '--report', (Join-Path $taskReports 'VENDOR-SOURCE.json'))
     Run 'embed-list' $taskPython @('tests\embed_list.py')
+    # Analyzer, Live receiver and MCP suites gate the release (-B: no __pycache__ in the hashed source folders; reports go under the build folder).
+    Run 'pacing' $taskPython @('-I', '-B', 'tests\pacing.py')
+    Run 'arg-types' $taskPython @('-I', '-B', 'tests\arg_types.py')
+    Run 'live-evidence' $taskPython @('-I', '-B', 'tests\live_evidence.py')
+    Run 'live-receiver' $taskPython @('-I', '-B', 'tests\live_receiver.py')
+    Run 'live-probe' $taskPython @('-I', '-B', 'tests\live_probe.py')
+    Run 'reference-analysis' $taskPython @('-I', '-B', 'tests\reference_analysis.py', '--report', (Join-Path $taskReports 'REFERENCE-ANALYSIS.json'), '--benchmark', '0')
     Run 'clippy' $taskCargo (@('clippy', '--all-targets') + $taskCargoFlags + @('--', '-D', 'warnings'))
     Run 'rust-tests' $taskCargo (@('test', '--all-targets') + $taskCargoFlags)
     Run 'build-release' $taskCargo (@('build', '--release', '--bins') + $taskCargoFlags)

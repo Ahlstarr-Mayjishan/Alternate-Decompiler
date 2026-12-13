@@ -295,6 +295,92 @@ def fuse_live_listener(entry, listener):
     return entry
 
 
+# Passive client->server timing (opt-in outgoing capture): histogram buckets are fixed log-scale upper edges in ms (the last
+# bucket is open-ended). Keep these edges identical to OUTGOING.gapEdgesMs in dev/scripts/Potassium Live.luau and TIMING_EDGES_MS in
+# potassium_live.py; tests/live_evidence.py pins them.
+TIMING_EDGES_MS = (1, 2, 5, 10, 20, 35, 50, 75, 100, 150, 250, 400, 600, 1000, 3000)
+TIMING_CLIENT_TOLERANCE = 0.9
+
+
+def _timing_int(value, default=0):
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else default
+
+
+def _timing_hist(raw):
+    out = [0] * (len(TIMING_EDGES_MS) + 1)
+    for i, v in enumerate(raw[:len(out)] if isinstance(raw, list) else []):
+        out[i] = min(_timing_int(v), 1 << 40)
+    return out
+
+
+def timing_percentile_ms(hist, q):
+    """q-quantile (0..1) of a bucket histogram in ms, interpolated linearly inside its bucket; the open last bucket reports its lower edge."""
+    total = sum(hist)
+    if total <= 0:
+        return None
+    target, cum = q * total, 0
+    for i, n in enumerate(hist):
+        if n and cum + n >= target:
+            lo = TIMING_EDGES_MS[i - 1] if i else 0
+            if i >= len(TIMING_EDGES_MS):
+                return float(lo)
+            return round(lo + (TIMING_EDGES_MS[i] - lo) * (target - cum) / n, 1)
+        cum += n
+    return float(TIMING_EDGES_MS[-1])
+
+
+def live_timing_map(raw, by_path, by_name):
+    """Match persisted timing rows (C->S) to remote ids and sum rows that land on one remote.
+    Returns {id: {"sends", "minGapMs", "gaps", "maxPerSecond", "starts", "done", "rtt"}}."""
+    out = {}
+    for rec in (raw if isinstance(raw, list) else [])[:400]:
+        if not isinstance(rec, dict) or rec.get("direction") != "C->S":
+            continue
+        spath = str(rec.get("path") or "").replace(".", "/").strip("/")
+        matched = by_path.get(spath.lower())
+        if matched is None and spath:
+            cands = by_name.get(spath.split("/")[-1].lower(), [])
+            if len(cands) == 1:
+                matched = cands[0]
+        sends = _timing_int(rec.get("sends"))
+        if matched is None or sends <= 0:
+            continue
+        gap = rec.get("minGapMs")
+        gap = round(float(gap), 3) if isinstance(gap, (int, float)) and not isinstance(gap, bool) and gap >= 0 else None
+        cur = out.get(matched)
+        if cur is None:
+            cur = out[matched] = {"sends": 0, "minGapMs": None, "gaps": [0] * (len(TIMING_EDGES_MS) + 1), "maxPerSecond": 0,
+                                  "starts": 0, "done": 0, "rtt": [0] * (len(TIMING_EDGES_MS) + 1)}
+        cur["sends"] += sends
+        if gap is not None and (cur["minGapMs"] is None or gap < cur["minGapMs"]):
+            cur["minGapMs"] = gap
+        cur["gaps"] = [a + b for a, b in zip(cur["gaps"], _timing_hist(rec.get("gaps")))]
+        cur["maxPerSecond"] = max(cur["maxPerSecond"], _timing_int(rec.get("maxPerSec", rec.get("maxPerSecond"))))
+        cur["starts"] += _timing_int(rec.get("starts"))
+        cur["done"] += _timing_int(rec.get("done"))
+        cur["rtt"] = [a + b for a, b in zip(cur["rtt"], _timing_hist(rec.get("rtt")))]
+    return out
+
+
+def fuse_live_timing(entry, timing):
+    """Attach `liveTiming` (and `observedVsClient` when the remote also has a literal client pace) to a protocol entry (in place; private copy)."""
+    live = {"sends": timing["sends"], "minGapMs": timing["minGapMs"], "p50GapMs": timing_percentile_ms(timing["gaps"], 0.5),
+            "maxPerSecond": timing["maxPerSecond"]}
+    if timing["starts"] > 0:
+        live["invokeRtt"] = {"p50Ms": timing_percentile_ms(timing["rtt"], 0.5), "p95Ms": timing_percentile_ms(timing["rtt"], 0.95),
+                             "incomplete": max(0, timing["starts"] - timing["done"])}
+    entry["liveTiming"] = live
+    mins = [v["minInterval"] for v in (entry.get("clientPacing") or {}).values() if isinstance(v, dict) and v.get("minInterval") is not None]
+    if mins and live["minGapMs"] is not None:
+        client_ms = min(mins) * 1000.0
+        entry["observedVsClient"] = {
+            "clientMinIntervalMs": round(client_ms, 1), "observedMinGapMs": live["minGapMs"],
+            "verdict": "faster-than-client" if live["minGapMs"] < client_ms * TIMING_CLIENT_TOLERANCE else "within-client-pace",
+            "scope": "remote-wide: every command of the remote is mixed in the observed gaps",
+        }
+    return entry
+
+
 # --- Why an argument slot is unknown (query side only; vocabulary is fixed, see LIVE-MODE.md) ---
 UNKNOWN_REASONS = ("no-runtime-listener", "listened-not-fired", "no-static-listener", "c2s-not-captured", "no-live-session", "not-fired", "few-events", "observed-untyped", "unresolved")
 UNKNOWN_HINTS = {
@@ -307,6 +393,23 @@ UNKNOWN_HINTS = {
     "few-events": "Fewer than 20 events were recorded for this direction (below the threshold for typing/absent slots): more play time may resolve it.",
     "observed-untyped": "20 or more events were recorded but the slot's type could not be inferred (for example nil or an unsupported value on every call).",
 }
+
+
+PACING_HINT = ("clientPacing is the game's OWN client pace for that send (a known-safe rate). It is NOT the server's limit: going faster is "
+               "unverified and server limits are not visible from client code. liveTiming/observedVsClient (opt-in outgoing capture) show how fast sends really went.")
+
+
+def pacing_label(client_pacing) -> str | None:
+    """Compact one-liner of a `clientPacing` dict, e.g. ">=0.51s debounce-wait" (smallest literal pace across commands)."""
+    if not isinstance(client_pacing, dict) or not client_pacing:
+        return None
+    order = ("time-guard", "debounce-wait", "loop-wait", "config-cooldown")
+    mins = [v["minInterval"] for v in client_pacing.values() if v.get("minInterval") is not None]
+    vias = sorted({x for v in client_pacing.values() for x in v.get("via", [])}, key=lambda x: order.index(x) if x in order else 9)
+    head = f">={min(mins):g}s " + "+".join(vias) if mins else "+".join(vias) + " (interval from config)"
+    paced = sum(v["pacedSites"] for v in client_pacing.values())
+    total = sum(v["totalSites"] for v in client_pacing.values())
+    return head + (f" ({paced}/{total} sites)" if paced < total else "")
 
 
 def remote_listener(p) -> dict:
@@ -377,7 +480,7 @@ def arg_slot_counts(protocol) -> tuple:
 def has_live_evidence(protocol) -> bool:
     for p in protocol or []:
         spy = p.get("liveSpy") or {}
-        if p.get("liveListener") or spy.get("liveShape") or int(spy.get("count") or 0) > 0:
+        if p.get("liveListener") or p.get("liveTiming") or spy.get("liveShape") or int(spy.get("count") or 0) > 0:
             return True
     return False
 
@@ -675,10 +778,11 @@ class GameRefIndex:
         by_path, by_name = self._overlay_lookup(base)
         shapes, missed = live_shape_map(ov.get("shapes"), by_path, by_name)
         listeners = live_listener_map(ov.get("listeners"), by_path, by_name)
+        timings = live_timing_map(ov.get("timing"), by_path, by_name)
         out, applied = [], set()
         for p in base:
-            shape, listener = shapes.get(p.get("id")), listeners.get(p.get("id"))
-            if shape or listener:
+            shape, listener, timing = shapes.get(p.get("id")), listeners.get(p.get("id")), timings.get(p.get("id"))
+            if shape or listener or timing:
                 item = dict(p)
                 if shape:
                     fuse_live_shape(item, shape)
@@ -686,12 +790,16 @@ class GameRefIndex:
                     applied.add(p.get("id"))
                 if listener:
                     fuse_live_listener(item, listener)
+                if timing:
+                    item.pop("observedVsClient", None)
+                    fuse_live_timing(item, timing)
                 out.append(item)
             else:
                 out.append(p)
         ov["applied"], ov["unmatched"] = len(applied), missed + len([i for i in shapes if i not in applied])
         ov["matchedRemotes"] = len(shapes)
         ov["matchedListeners"] = len(listeners)
+        ov["matchedTiming"] = len(timings)
         self._overlay_cache = (ov, base, out)
         return out
 
@@ -705,8 +813,21 @@ class GameRefIndex:
         info = {"rev": ov.get("rev"), "at": ov.get("at"), "applied": ov.get("applied", 0), "unmatched": ov.get("unmatched", 0)}
         if ov.get("matchedListeners"):
             info["listeners"] = ov["matchedListeners"]
+        if ov.get("matchedTiming"):
+            info["timing"] = ov["matchedTiming"]
         return info
 
+    def timing_counts(self) -> dict:
+        """Remotes with passive outgoing timing (opt-in capture): {remotes, sends, fasterThanClient}. Overlay included."""
+        out = {"remotes": 0, "sends": 0, "fasterThanClient": 0}
+        for p in self._overlay_apply(self._meta("protocol", []) or []):
+            live = p.get("liveTiming")
+            if isinstance(live, dict):
+                out["remotes"] += 1
+                out["sends"] += int(live.get("sends") or 0)
+                if (p.get("observedVsClient") or {}).get("verdict") == "faster-than-client":
+                    out["fasterThanClient"] += 1
+        return out
     def listener_counts(self) -> dict:
         """Runtime listener states of the S->C remotes (matched to protocol entries): present | none | released | unknown (a static
         client listener exists but Observe has not reported a state)."""
@@ -932,7 +1053,19 @@ class GameRefIndex:
             "verifiedLiveFlows": self._meta("verifiedLiveFlows", None),
             "gameContextSummary": self._game_context_summary(),
             "argTypeGaps": self._arg_type_gaps(),
+            "clientPacing": self._client_pacing_line(),
         }
+
+    def _client_pacing_line(self) -> str | None:
+        """One line: how many client remotes the game paces itself (known-safe pace, not the server limit) and the busiest examples."""
+        stats = (self.graph.get("stats") or {}).get("pacing") or {}
+        if not stats.get("pacedRemotes"):
+            return None
+        rows = [(p, pacing_label(p["clientPacing"])) for p in self.protocol if p.get("clientPacing")]
+        rows.sort(key=lambda r: (-sum(v["pacedSites"] for v in r[0]["clientPacing"].values()), str(r[0].get("logicalPath", ""))))
+        shown = "; ".join(f"{str(p['logicalPath']).rsplit('/', 1)[-1]} {label}" for p, label in rows[:4])
+        return (f"{stats['pacedRemotes']}/{stats.get('remotes', 0)} client remotes ({stats.get('pacedSites', 0)} send sites) are paced by the game's own "
+                f"client code: a known-safe pace, NOT the server limit (going faster is unverified). {shown}")[:480]
 
     def _arg_type_gaps(self) -> str | None:
         """One line: unknown argument slots by reason, plus runtime listener states (live data only)."""
@@ -1017,6 +1150,8 @@ class GameRefIndex:
             item.update(self._signature_extras(p, live_any))
             if p.get("payloadKeys"):
                 item["payloadSignature"] = payload_signature(p)
+            if p.get("clientPacing"):
+                item["pacing"] = pacing_label(p["clientPacing"])
             # Enrich sender/listener script IDs with readable logical paths & code lines.
             edge_lines = {(e["source"], e["line"], e.get("api")): e.get("code", "") for e in self._remote_edges_for(p["id"])}
             item["sendsTotal"] = len(p.get("sends", []))
@@ -1073,7 +1208,10 @@ class GameRefIndex:
                         })
                         if len(matches) >= limit:
                             break
-        return self._with_overlay({"query": query, "count": len(matches), "remotes": matches})
+        result = {"query": query, "count": len(matches), "remotes": matches}
+        if any(m.get("clientPacing") for m in matches):
+            result["pacingHint"] = PACING_HINT
+        return self._with_overlay(result)
 
     def _with_overlay(self, out: dict) -> dict:
         info = self.overlay_info()

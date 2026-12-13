@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 from .analyzer import _clean_inline, build_shared_global_map, _extract_module_dispatcher_behaviors, _extract_module_proxy_behaviors, _extract_module_static_exports, analyze_script
 from .packets import extract_packets
+from .pacing import summarize_remote as summarize_pacing
 from .anticheat import build_anti_cheat_map
 from .argtypes import (PROVENANCE as ARG_TYPE_PROVENANCE, USAGE_PROVENANCE, FORWARD_VIA, WRAPPER_VIA, PARAM_USAGE_VIA,
                        merge_payload_keys, merge_slot_types)
@@ -13,7 +14,8 @@ from .arch_detect import build_unique_remote_name_map, detect_network_architectu
 from .data_schemas import build_data_schemas
 from .model import FORMAT, HEADER_LINES, REMOTES, SCRIPTS, VERSION, RefError, is_roblox_core_segments, no_links, normalize_player_segments, read_bytes, read_json, regular
 from .semantics import aggregate_semantics
-from .surface import build_interaction_surface, fuse_live_listener, fuse_live_shape, live_listener_map, live_remote_lookup, live_shape_map
+from .surface import (build_interaction_surface, fuse_live_listener, fuse_live_shape, fuse_live_timing, live_listener_map, live_remote_lookup,
+                      live_shape_map, live_timing_map)
 from .ui_map import build_ui_map
 
 def logical_key(node):
@@ -682,8 +684,12 @@ def build_graph(export, watch, previous, spy_events=None):
         live_listeners = {k: {f: v for f, v in rec.items() if f != "at"}
                           for k, rec in live_listener_map(live_ctx_raw["liveListenerState"], remote_by_path, remote_by_name).items()}
 
+    live_timing = {}
+    if isinstance(live_ctx_raw, dict) and isinstance(live_ctx_raw.get("liveTiming"), list):
+        live_timing = live_timing_map(live_ctx_raw["liveTiming"], remote_by_path, remote_by_name)
     remotes = []
     protocol = []
+    pacing_remotes = paced_remotes = paced_sites = 0
     for ident in sorted(export.nodes):
         node = export.nodes[ident]
         if node.cls not in REMOTES:
@@ -707,12 +713,13 @@ def build_graph(export, watch, previous, spy_events=None):
             pevs = sorted(all_proto.get(ident, []), key=lambda x: (x["script"], x["line"], x["api"]))
         obs = sorted(observed_by_remote.get(ident, []), key=lambda x: (x["api"], x["args"], x["caller"]))
         shape = live_shapes.get(ident)
-        if pevs or obs or shape:
+        if pevs or obs or shape or live_timing.get(ident):
             commands = sorted({ev["command"] for ev in pevs if ev.get("command")})
             sends = [{"script": ev["script"], "line": ev["line"], "api": ev["api"], "direction": ev["direction"],
                       "argCount": ev.get("argCount", 0), "argShapes": ev.get("argShapes", []), "command": ev.get("command"),
                       "staticArgTypes": ev.get("staticArgTypes", []),
-                      **({"staticArgVia": ev["staticArgVia"]} if ev.get("staticArgVia") else {})}
+                      **({"staticArgVia": ev["staticArgVia"]} if ev.get("staticArgVia") else {}),
+                      **({"pacing": ev["pacing"]} if ev.get("pacing") else {})}
                      for ev in pevs if ev["mode"] == "send"]
             listeners = [{"script": ev["script"], "line": ev["line"], "api": ev["api"], "direction": ev["direction"],
                           "params": ev.get("params"), "paramTypes": ev.get("paramTypes") or [],
@@ -722,6 +729,15 @@ def build_graph(export, watch, previous, spy_events=None):
                            "server": server, "commands": commands, "sends": sends, "listeners": listeners}
             if is_inferred:
                 entry_proto["inferred"] = True
+            client_pacing, pacing_truncated, paced_n, send_n = summarize_pacing(sends)
+            if send_n:
+                pacing_remotes += 1
+            if client_pacing:
+                entry_proto["clientPacing"] = client_pacing
+                if pacing_truncated:
+                    entry_proto["clientPacingTruncated"] = True
+                paced_remotes += 1
+                paced_sites += paced_n
             cs_static = [s["staticArgTypes"] for s in sends if s["direction"] == "client->server" and s.get("staticArgTypes")]
             if cs_static:
                 merged = merge_slot_types(cs_static)
@@ -788,6 +804,8 @@ def build_graph(export, watch, previous, spy_events=None):
                 fuse_live_shape(entry_proto, shape)
             if live_listeners.get(ident):
                 fuse_live_listener(entry_proto, live_listeners[ident])
+            if live_timing.get(ident):
+                fuse_live_timing(entry_proto, live_timing[ident])
             protocol.append(entry_proto)
     c2s_slots = c2s_known = c2s_observed = c2s_static = c2s_wrapper = c2s_pusage = 0
     for p_entry in protocol:
@@ -935,9 +953,11 @@ def build_graph(export, watch, previous, spy_events=None):
              "runtimeClonesDeduped": len(clone_to_canonical),
              "liveEvidence": len(live_shapes),
              "liveListeners": len(live_listeners),
+             "liveTiming": len(live_timing),
              "cToSArgTypes": c_to_s_arg_types,
              "sToCArgTypes": s_to_c_arg_types,
-             "payloadKeyRemotes": payload_key_remotes}
+             "payloadKeyRemotes": payload_key_remotes,
+             "pacing": {"remotes": pacing_remotes, "pacedRemotes": paced_remotes, "pacedSites": paced_sites}}
     for name, collection, field in (("require", "requires", "requireSites"), ("remote", "remotes", "remoteSites")):
         total = sum(item[field] for item in scripts.values())
         resolved = sum(len(item[collection]) for item in scripts.values())

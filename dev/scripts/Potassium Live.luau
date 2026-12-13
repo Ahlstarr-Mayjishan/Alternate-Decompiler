@@ -936,6 +936,29 @@ function EVIDENCE.listenerLine(path, className, state, checks)
 	})
 end
 
+-- Timing line (counts and bucket histograms only, no values). One per outgoing remote per watch: the receiver sums them.
+function EVIDENCE.timingLine(path, className, t)
+	local line = {
+		kind = "timing",
+		path = maskText(safeJsonString(path, 400)),
+		className = className,
+		direction = "C->S",
+		sends = safeJsonNumber(t.sends),
+		gaps = t.gaps,
+		maxPerSec = safeJsonNumber(t.maxPerSec),
+		session = session,
+	}
+	if t.minGap then
+		line.minGapMs = safeJsonNumber(math.floor(t.minGap * 1000 + 0.5) / 1000)
+	end
+	if t.starts > 0 then
+		line.starts = safeJsonNumber(t.starts)
+		line.done = safeJsonNumber(t.done)
+		line.rtt = t.rtt
+	end
+	return HttpService:JSONEncode(line)
+end
+
 -- Appends as many whole lines as fit under the cap; returns how many were written.
 function EVIDENCE.append(lines)
 	local fit, size = {}, 0
@@ -991,6 +1014,19 @@ function EVIDENCE.flush(records)
 	end
 	local ok, written = pcall(EVIDENCE.append, lines)
 	written = ok and written or 0
+	local timingLines = {}
+	for _, record in ipairs(records) do
+		local out = record.outgoing
+		if out and out.timing and out.timing.sends > 0 and record.path then
+			pcall(function()
+				table.insert(timingLines, EVIDENCE.timingLine(record.path, record.className, out.timing))
+			end)
+		end
+	end
+	if #timingLines > 0 then
+		local okTiming, writtenTiming = pcall(EVIDENCE.append, timingLines)
+		written += okTiming and writtenTiming or 0
+	end
 	-- Watch targets that were skipped (or connected) by the queue guard also report their listener state.
 	local listenerLines = {}
 	for _, record in ipairs(records) do
@@ -1283,6 +1319,79 @@ end
 -- the original with the exact original arguments. Only the recording runs inside pcall; it never yields.
 local OUTGOING = { maxRemotes = 400 }
 
+-- Timing only (no values): per remote a fixed-size aggregate. Gaps and InvokeServer round trips go into the same 16 fixed log-scale
+-- buckets (upper edges in ms, the last bucket is open-ended); keep the edges equal to TIMING_EDGES_MS in potassium_live.py.
+OUTGOING.gapEdgesMs = { 1, 2, 5, 10, 20, 35, 50, 75, 100, 150, 250, 400, 600, 1000, 3000 }
+
+function OUTGOING.bucket(ms)
+	for i, edge in ipairs(OUTGOING.gapEdgesMs) do
+		if ms <= edge then
+			return i
+		end
+	end
+	return #OUTGOING.gapEdgesMs + 1
+end
+
+function OUTGOING.zeros()
+	return { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
+end
+
+function OUTGOING.newTiming()
+	-- sends/last/minGap: send count and gap stats; sec/secN/maxPerSec: sends per aligned 1 s window; starts/done/rtt: InvokeServer
+	return {
+		sends = 0,
+		last = nil,
+		minGap = nil,
+		gaps = OUTGOING.zeros(),
+		sec = -1,
+		secN = 0,
+		maxPerSec = 0,
+		starts = 0,
+		done = 0,
+		rtt = OUTGOING.zeros(),
+	}
+end
+
+-- Records one send and returns its os.clock() reading. Plain arithmetic on fixed-size state: no allocation, no yield.
+function OUTGOING.timeSend(rec, method)
+	local t = rec.timing
+	local now = os.clock()
+	t.sends += 1
+	if t.last then
+		local gap = math.max(0, (now - t.last) * 1000)
+		if not t.minGap or gap < t.minGap then
+			t.minGap = gap
+		end
+		local b = OUTGOING.bucket(gap)
+		t.gaps[b] += 1
+	end
+	t.last = now
+	local sec = math.floor(now)
+	if sec ~= t.sec then
+		t.sec = sec
+		t.secN = 0
+	end
+	t.secN += 1
+	if t.secN > t.maxPerSec then
+		t.maxPerSec = t.secN
+	end
+	return now
+end
+
+function OUTGOING.complete(rec, t0)
+	local t = rec.timing
+	t.done += 1
+	local b = OUTGOING.bucket(math.max(0, (os.clock() - t0) * 1000))
+	t.rtt[b] += 1
+end
+
+-- Runs only when the original call returned; an error in the original propagates unchanged and stays counted as incomplete.
+function OUTGOING.finish(rec, t0, ...)
+	pcall(OUTGOING.complete, rec, t0)
+	return ...
+end
+
+-- Returns the record and the start clock for InvokeServer (so the hook can time the round trip), nothing otherwise.
 function OUTGOING.observe(ctx, self, method, ...)
 	if method ~= "FireServer" and method ~= "InvokeServer" then
 		return
@@ -1295,16 +1404,27 @@ function OUTGOING.observe(ctx, self, method, ...)
 		return
 	end
 	rec.count += 1
-	EVIDENCE.note(rec.ev, table.pack(...))
+	local t0 = OUTGOING.timeSend(rec, method)
+	pcall(EVIDENCE.note, rec.ev, table.pack(...))
+	if method == "InvokeServer" then
+		return rec, t0
+	end
+	return nil
 end
 
 function OUTGOING.makeHook(ctx)
 	return function(self, ...)
 		local method = getnamecallmethod()
 		if ctx.active then
-			pcall(OUTGOING.observe, ctx, self, method, ...)
+			local ok, rec, t0 = pcall(OUTGOING.observe, ctx, self, method, ...)
 			if type(setnamecallmethod) == "function" then
 				pcall(setnamecallmethod, method)
+			end
+			if ok and rec and t0 then
+				-- counted only now, right before the original runs, so a failure in our own bookkeeping above cannot inflate `incomplete`
+				rec.timing.starts += 1
+				-- not wrapped in pcall: the original's errors and yields pass through untouched
+				return OUTGOING.finish(rec, t0, ctx.original(self, ...))
 			end
 		end
 		return ctx.original(self, ...)
@@ -1312,7 +1432,7 @@ function OUTGOING.makeHook(ctx)
 end
 
 function OUTGOING.newRecord()
-	return { count = 0, ev = EVIDENCE.new() }
+	return { count = 0, ev = EVIDENCE.new(), timing = OUTGOING.newTiming() }
 end
 -- OUTGOING-HOOK-END
 
