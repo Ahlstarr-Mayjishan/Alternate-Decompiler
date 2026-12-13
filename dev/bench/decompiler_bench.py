@@ -448,6 +448,25 @@ def write_outputs(report: dict, args: argparse.Namespace, tracks: list[str]) -> 
         Path(args.md).write_text(md, encoding="utf-8")
 
 
+def cmd_merge(args: argparse.Namespace) -> int:
+    """Join corpus reports made with --only into one table (used by CI)."""
+    merged: dict = {"mode": "corpus", "versions": None, "missing": [], "tools": {}}
+    tracks: list[str] = []
+    for path in args.reports:
+        rep = json.loads(Path(path).read_text(encoding="utf-8"))
+        merged["mode"] = rep.get("mode", "corpus")
+        merged["versions"] = merged["versions"] or rep.get("versions")
+        merged["tools"].update(rep.get("tools", {}))
+        for data in rep.get("tools", {}).values():
+            for key in data:
+                if key not in ("note", "wall_seconds", "all") and "/" not in key and key not in tracks:
+                    tracks.append(key)
+    names = [e["name"] for e in json.loads(Path(args.config).read_text(encoding="utf-8"))]
+    merged["missing"] = [n for n in names if n not in merged["tools"]]
+    write_outputs(merged, args, tracks or ["all"])
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="mode", required=True)
@@ -473,7 +492,14 @@ def main(argv: list[str] | None = None) -> int:
     d.add_argument("paths", type=Path, nargs="+")
     d.add_argument("--all-files", action="store_true", help="take every file, not only .bin/.luac/.luauc/.bytecode")
     d.add_argument("--encoding", choices=["auto", "plain", "roblox"], default="auto")
+    m = sub.add_parser("merge", help="join JSON reports made with --only")
+    m.add_argument("reports", nargs="+")
+    m.add_argument("--config", type=Path, default=HERE / "decompilers.json")
+    m.add_argument("--json")
+    m.add_argument("--md")
     args = ap.parse_args(argv)
+    if args.mode == "merge":
+        return cmd_merge(args)
     for name in ("luau", "luau_compile", "luau_compile_old"):
         value = getattr(args, name, None)
         if value and (Path(value).parent != Path(".") or Path(value).exists()):

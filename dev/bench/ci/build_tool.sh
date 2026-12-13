@@ -89,8 +89,10 @@ case "$name" in
     take "luau-lifter$exe" "target/release/luau-lifter$exe"
     ;;
   medal)
-    # Archived, no Cargo.lock: newer crates need a newer nightly than its own era.
-    cargo_build nightly-2026-06-15 -p luau-lifter
+    # Archived, no Cargo.lock. It needs `let_chains` on edition 2021 (gone from late-2025
+    # nightlies) and current crates need edition 2024 (from early-2025 nightlies),
+    # so use an early-2025 nightly and let cargo pick crate versions that suit it.
+    CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo_build nightly-2025-03-01 -p luau-lifter
     take "luau-lifter$exe" "target/release/luau-lifter$exe"
     ;;
   pumbaa)

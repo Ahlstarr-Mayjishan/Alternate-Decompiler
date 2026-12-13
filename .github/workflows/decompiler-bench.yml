@@ -37,7 +37,7 @@ jobs:
         tool: [luau, luau-old, astra, fission, tovek, medal, pumbaa, jte, mallow, unluac, unluau, deluau]
         include:
           - { tool: tovek, rust: nightly-2026-06-15, rust_extra: "--component rust-src --target wasm32-unknown-unknown" }
-          - { tool: medal, rust: nightly-2026-06-15 }
+          - { tool: medal, rust: nightly-2025-03-01 }
           - { tool: pumbaa, rust: stable }
           - { tool: jte, rust: stable }
           - { tool: mallow, rust: stable }
@@ -91,11 +91,15 @@ jobs:
           retention-days: 14
 
   score:
-    name: score (linux)
+    name: score ${{ matrix.tool }}
     needs: build
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        tool: [astra, fission, tovek, medal, pumbaa, jte, mallow, unluac, unluau, deluau]
     defaults:
       run:
         shell: bash
@@ -117,7 +121,6 @@ jobs:
       - name: Conformance tests from Luau 0.750
         run: |
           chmod -R +x bin
-          ls bin
           git init -q luau-src
           git -C luau-src remote add origin https://github.com/luau-lang/luau.git
           git -C luau-src fetch -q --depth 1 origin d87dca357ec377579c12e68651356f7d08fbedfb
@@ -125,21 +128,58 @@ jobs:
           python -I dev/bench/prepare_conformance.py luau-src conformance --luau bin/luau/luau
 
       - name: Score
+        env:
+          TOOL: ${{ matrix.tool }}
         run: |
+          mkdir -p results
+          if [[ ! -d "bin/$TOOL" ]]; then echo "no build for $TOOL"; exit 0; fi
           old=()
           if [[ -x bin/luau-old/luau-compile ]]; then
             old=(--luau-compile-old bin/luau-old/luau-compile --old-label v6)
           fi
-          mkdir -p results
-          python -I dev/bench/decompiler_bench.py corpus --bin bin \
+          python -I dev/bench/decompiler_bench.py corpus --bin bin --only "$TOOL" \
             --luau bin/luau/luau --luau-compile bin/luau/luau-compile "${old[@]}" \
             --corpus dev/bench/corpus --corpus conformance \
-            --json results/corpus.json --md results/corpus.md
-          cat results/corpus.md >> "$GITHUB_STEP_SUMMARY"
-          for d in bin/*/; do echo "$(basename "$d"): $(cat "$d/SOURCE.txt" 2>/dev/null)"; done > results/sources.txt
+            --timeout 10 --run-timeout 5 --jobs 4 \
+            --json "results/$TOOL.json" --md "results/$TOOL.md"
 
       - uses: actions/upload-artifact@v4
-        if: always()
+        with:
+          name: score-${{ matrix.tool }}
+          path: results
+          if-no-files-found: ignore
+          retention-days: 30
+
+  report:
+    name: report
+    needs: score
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: score-*
+          path: scores
+          merge-multiple: true
+
+      - name: Merge
+        shell: bash
+        run: |
+          mkdir -p results
+          python -I dev/bench/decompiler_bench.py merge scores/*.json \
+            --json results/corpus.json --md results/corpus.md
+          cat results/corpus.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
         with:
           name: bench-results
           path: results
