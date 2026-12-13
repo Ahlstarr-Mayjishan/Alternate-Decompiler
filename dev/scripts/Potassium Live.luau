@@ -590,8 +590,27 @@ if not try(isfolder, PROBE_DIR) then
 	pcall(makefolder, PROBE_DIR)
 end
 
+-- Names, display names and UserIds of every player seen in this session (sticky: a player who left can still name a path, for
+-- example a tool remote under their character or a plot folder). Rebuilt from the current players once it passes the cap, so the
+-- per-path masking cost stays bounded.
+local playerIds = {}
+local knownPlayerKeys = 0
+local MAX_KNOWN_PLAYER_KEYS = 300
+local MASK = "<Account>"
+
+local function rememberPlayerKey(set, key)
+	if not set[key] then
+		set[key] = true
+		knownPlayerKeys += 1
+	end
+end
+
 local function refreshPlayerNames()
-	table.clear(playerNames)
+	if knownPlayerKeys > MAX_KNOWN_PLAYER_KEYS then
+		table.clear(playerNames)
+		table.clear(playerIds)
+		knownPlayerKeys = 0
+	end
 	for _, player in ipairs(try(Players.GetPlayers, Players) or {}) do
 		local name = try(function()
 			return player.Name
@@ -599,30 +618,45 @@ local function refreshPlayerNames()
 		local display = try(function()
 			return player.DisplayName
 		end)
+		local userId = try(function()
+			return player.UserId
+		end)
 		if type(name) == "string" and name ~= "" then
-			playerNames[name] = true
+			rememberPlayerKey(playerNames, name)
 		end
 		if type(display) == "string" and #display >= 3 then
-			playerNames[display] = true
+			rememberPlayerKey(playerNames, display)
+		end
+		if type(userId) == "number" and userId > 0 and userId == math.floor(userId) then
+			rememberPlayerKey(playerIds, string.format("%d", userId))
 		end
 	end
 end
 
 local function maskName(name)
-	if playerNames[name] then
-		return "<Account>"
+	if playerNames[name] or playerIds[name] then
+		return MASK
 	end
 	return name
 end
 
 local function maskText(text)
+	-- The placeholder is parked as \1 first: a name that is part of "<Account>" (e.g. "Acc") must not rewrite it, and masking twice
+	-- stays idempotent.
+	text = string.gsub(text, MASK, "\1")
 	for name in pairs(playerNames) do
 		if #name >= 3 then
 			local escaped = string.gsub(name, "%W", "%%%0")
-			text = string.gsub(text, escaped, "<Account>")
+			text = string.gsub(text, escaped, "\1")
 		end
 	end
-	return text
+	for id in pairs(playerIds) do
+		-- UserIds inside names such as Plot_123456789; whole digit runs only. Short ids only match a whole path segment (maskName).
+		if #id >= 5 then
+			text = string.gsub(text, "%f[%d]" .. id .. "%f[%D]", "\1")
+		end
+	end
+	return (string.gsub(text, "\1", MASK))
 end
 
 local function maskedPath(instance)
@@ -636,7 +670,8 @@ local function maskedPath(instance)
 	if current ~= game then
 		table.insert(segments, 1, "Nil")
 	end
-	return table.concat(segments, "/")
+	-- segment-exact masking above, then names embedded in a segment ("Plot_<name>", "<name>'s Tycoon")
+	return maskText(table.concat(segments, "/"))
 end
 
 -- Work is sliced: yield every PROBE_SLICE of compute; `limit` caps total compute seconds, 4x that caps wall time.
@@ -1086,7 +1121,7 @@ local function listChildren(instance, depth, maxChildren, b, counter)
 		counter.nodes += 1
 		local kid = kids[i]
 		local entry = {
-			name = maskName(safeJsonString(kid.Name, 120)),
+			name = maskText(maskName(safeJsonString(kid.Name, 120))),
 			className = kid.ClassName,
 			childCount = #kid:GetChildren(),
 		}
@@ -1163,7 +1198,7 @@ PROBES.inspect = function(args, b)
 	local depth = clampInt(args.depth, 0, 3, 1)
 	local maxChildren = clampInt(args.maxChildren, 1, 60, 40)
 	local node = {
-		name = instance == game and "game" or maskName(safeJsonString(instance.Name, 120)),
+		name = instance == game and "game" or maskText(maskName(safeJsonString(instance.Name, 120))),
 		className = instance.ClassName,
 		path = instance == game and "game" or maskedPath(instance),
 		props = keyProps(instance),
