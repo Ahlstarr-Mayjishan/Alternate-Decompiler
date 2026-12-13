@@ -33,6 +33,12 @@ PROLOGUE = (
 FINAL_RETURN = re.compile(r"return\s*\(?\s*(['\"])OK\1\s*\)?\s*;?\s*$")
 
 
+def exe_path(value: str) -> str:
+    """Make a relative path to a binary absolute: the tests run in another folder."""
+    p = Path(value)
+    return str(p.resolve()) if (p.parent != Path(".") or p.exists()) else value
+
+
 def run(luau: str, folder: Path, name: str) -> tuple[int, bytes] | None:
     try:
         p = subprocess.run([luau, name], cwd=folder, capture_output=True, timeout=20, stdin=subprocess.DEVNULL)
@@ -47,6 +53,7 @@ def main() -> int:
     ap.add_argument("out", type=Path)
     ap.add_argument("--luau", required=True)
     args = ap.parse_args()
+    args.luau = exe_path(args.luau)
     src_dir = args.luau_checkout / "tests" / "conformance"
     args.out.mkdir(parents=True, exist_ok=True)
     kept = 0

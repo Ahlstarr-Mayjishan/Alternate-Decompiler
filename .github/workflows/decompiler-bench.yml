@@ -37,7 +37,7 @@ jobs:
         tool: [luau, luau-old, astra, fission, tovek, medal, pumbaa, jte, mallow, unluac, unluau, deluau]
         include:
           - { tool: tovek, rust: nightly-2026-06-15, rust_extra: "--component rust-src --target wasm32-unknown-unknown" }
-          - { tool: medal, rust: nightly-2024-11-26 }
+          - { tool: medal, rust: nightly-2026-06-15 }
           - { tool: pumbaa, rust: stable }
           - { tool: jte, rust: stable }
           - { tool: mallow, rust: stable }

@@ -89,8 +89,8 @@ case "$name" in
     take "luau-lifter$exe" "target/release/luau-lifter$exe"
     ;;
   medal)
-    # Archived, no Cargo.lock: pick dependency versions that suit this toolchain.
-    CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo_build nightly-2024-11-26 -p luau-lifter
+    # Archived, no Cargo.lock: newer crates need a newer nightly than its own era.
+    cargo_build nightly-2026-06-15 -p luau-lifter
     take "luau-lifter$exe" "target/release/luau-lifter$exe"
     ;;
   pumbaa)

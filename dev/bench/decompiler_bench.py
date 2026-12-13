@@ -474,6 +474,10 @@ def main(argv: list[str] | None = None) -> int:
     d.add_argument("--all-files", action="store_true", help="take every file, not only .bin/.luac/.luauc/.bytecode")
     d.add_argument("--encoding", choices=["auto", "plain", "roblox"], default="auto")
     args = ap.parse_args(argv)
+    for name in ("luau", "luau_compile", "luau_compile_old"):
+        value = getattr(args, name, None)
+        if value and (Path(value).parent != Path(".") or Path(value).exists()):
+            setattr(args, name, str(Path(value).resolve()))  # scripts run in other folders
     if args.mode == "corpus" and not args.luau_compile:
         ap.error("corpus mode needs --luau-compile")
     return cmd_corpus(args) if args.mode == "corpus" else cmd_dump(args)
