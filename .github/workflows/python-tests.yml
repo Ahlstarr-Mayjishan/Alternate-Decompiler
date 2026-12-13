@@ -1,0 +1,75 @@
+name: Python tests
+
+# Runs the Python suites that Release.ps1 runs without a built exe, Luau,
+# Rojo or Roblox Studio. The analyzer imports msvcrt and two reference tests
+# rely on Windows file locking, so the jobs run on Windows like the release.
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: python-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    name: Python ${{ matrix.python }} (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.13", "3.14"]
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: dev
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Report folder
+        run: New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\qa" | Out-Null
+
+      - name: vendor-source
+        run: python tests\vendor_source_audit.py --source . --report "$env:RUNNER_TEMP\qa\VENDOR-SOURCE.json"
+
+      - name: embed-list
+        if: ${{ !cancelled() }}
+        run: python tests\embed_list.py
+
+      - name: pacing
+        if: ${{ !cancelled() }}
+        run: python -I -B tests\pacing.py
+
+      - name: arg-types
+        if: ${{ !cancelled() }}
+        run: python -I -B tests\arg_types.py
+
+      - name: live-evidence
+        if: ${{ !cancelled() }}
+        run: python -I -B tests\live_evidence.py
+
+      - name: live-receiver
+        if: ${{ !cancelled() }}
+        run: python -I -B tests\live_receiver.py
+
+      - name: live-probe
+        if: ${{ !cancelled() }}
+        run: python -I -B tests\live_probe.py
+
+      - name: reference-analysis
+        if: ${{ !cancelled() }}
+        run: python -I -B tests\reference_analysis.py --report "$env:RUNNER_TEMP\qa\REFERENCE-ANALYSIS.json" --benchmark 0
