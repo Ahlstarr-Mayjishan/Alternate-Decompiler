@@ -333,9 +333,12 @@ impl App {
             .unwrap_or_else(|| workspace.clone());
 
         let tovek_enabled = tovek_enabled_flag.or(config.tovek_enabled).unwrap_or(true);
+        // Opt-in, same order as the converter: --no-tovek-update, then the
+        // POTASSIUM_TOVEK_AUTO_UPDATE variable, then the config file, else off.
         let tovek_auto_update = tovek_auto_update_flag
+            .or(rbxl_script_extractor::tovek::config::auto_update_env_override())
             .or(config.tovek_auto_update)
-            .unwrap_or(true);
+            .unwrap_or(false);
 
         let mut app = Self {
             workspace,
