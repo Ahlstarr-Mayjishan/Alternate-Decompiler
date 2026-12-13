@@ -32,6 +32,13 @@ jobs:
     env:
       PYTHONUTF8: "1"
     steps:
+      # Windows runners check out with CRLF. vendor_source_audit compares the
+      # vendored rbx_binary sources with the recorded LF upstream bytes, so
+      # check out the files exactly as committed.
+      - name: Keep committed line endings
+        working-directory: .
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
