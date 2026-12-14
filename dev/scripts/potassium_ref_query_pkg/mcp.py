@@ -487,6 +487,7 @@ _LIVE_TOOLS = [
                 "targets": {"type": "array", "maxItems": 10, "items": {"type": "object", "properties": {"path": {"type": "string"}, "kind": {"type": "string", "enum": ["event", "attribute", "value"]}, "name": {"type": "string"}}, "required": ["path", "kind"]}},
                 "seconds": {"type": "integer", "description": "Window 1..15 (default 5); sweep (remote \"*\") 1..30 (default 10).", "default": 5, "minimum": 1, "maximum": 30},
                 "outgoing": {"type": "boolean", "default": False, "description": "Opt-in. Hooks __namecall (hookmetamethod) to record client->server FireServer/InvokeServer argument types (never values); persisted as C->S evidence. Anti-cheat risk on games that detect metamethod hooks. Reports outgoingSupported/outgoingHook."},
+                "sampleValues": {"type": "boolean", "default": False, "description": "Opt-in. Adds up to 5 masked value samples per remote and direction where the default reply has none: client->server (with outgoing=true) and the \"*\" sweep. Numbers, booleans, short strings, Enum names, Instance class+path, shallow tables; player names and UserIds masked. Reply only, never persisted."},
             },
         },
     },

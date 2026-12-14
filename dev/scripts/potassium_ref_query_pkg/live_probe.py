@@ -530,8 +530,12 @@ def _live_watch_all(holder, args: dict) -> dict:
     """Sweep every non-engine RemoteEvent for up to 30 s. The agent also persists type-only evidence for the next generation."""
     seconds = _clamp(args.get("seconds", 10), 1, 30, 10)
     outgoing = bool(args.get("outgoing", False))
+    samples = args.get("sampleValues") is True
     cap = _clamp(args.get("max", 400), 1, 400, 400)
-    response = probe(holder, "watch", {"targets": "all", "seconds": seconds, "max": cap, "outgoing": outgoing}, timeout=seconds + 12)
+    request = {"targets": "all", "seconds": seconds, "max": cap, "outgoing": outgoing}
+    if samples:
+        request["sampleValues"] = True
+    response = probe(holder, "watch", request, timeout=seconds + 12)
     if not response.get("ok"):
         return {"ok": False, "error": response.get("error", "probe failed")}
     result = response.get("result") if isinstance(response.get("result"), dict) else {}
@@ -545,7 +549,7 @@ def _live_watch_all(holder, args: dict) -> dict:
         return o.get("count", 0) if isinstance(o, dict) and isinstance(o.get("count"), int) else 0
 
     rows.sort(key=lambda t: (-(calls(t) + out_calls(t)), str(t.get("path", ""))))
-    top = [{k: t[k] for k in ("path", "className", "count", "arities", "types", "outgoing") if k in t} for t in rows[:SWEEP_TOP]]
+    top = [{k: t[k] for k in ("path", "className", "count", "arities", "types", "values", "outgoing") if k in t} for t in rows[:SWEEP_TOP]]
     out = {
         "ok": True,
         "mode": "all",
@@ -564,7 +568,25 @@ def _live_watch_all(holder, args: dict) -> dict:
     }
     _guard_fields(out, result)
     _outgoing_summary(out, result, outgoing)
+    _samples_note(out, result, samples)
     return mask_players(out)
+
+
+SAMPLES_NOTE = ("sampleValues: up to 5 masked values per remote and direction (`values`; C->S under `outgoing.values`), kept in this "
+                "reply only; persisted evidence stays types-only")
+
+
+def _samples_note(out: dict, result: dict, requested: bool) -> None:
+    """Opt-in value samples: say they are reply-only, and whether the agent dropped them to keep the reply small."""
+    if not requested:
+        return
+    out["sampleValues"] = result.get("sampleValues") is True
+    if not out["sampleValues"]:
+        out["samplesNote"] = "the agent does not support sampleValues (older Potassium Live.luau); only types were recorded"
+        return
+    out["samplesNote"] = SAMPLES_NOTE
+    if result.get("valuesDropped") is True:
+        out["samplesNote"] += "; values were dropped because the reply would be too large (watch fewer remotes)"
 
 
 def live_watch(holder, index, args: dict) -> dict:
@@ -591,7 +613,11 @@ def live_watch(holder, index, args: dict) -> dict:
         clean.append({k: t[k] for k in ("path", "kind", "name") if k in t})
     seconds = _clamp(args.get("seconds", 5), 1, 15, 5)
     outgoing = bool(args.get("outgoing", False))
-    response = probe(holder, "watch", {"targets": clean, "seconds": seconds, "outgoing": outgoing}, timeout=seconds + 6)
+    samples = args.get("sampleValues") is True
+    request = {"targets": clean, "seconds": seconds, "outgoing": outgoing}
+    if samples:
+        request["sampleValues"] = True
+    response = probe(holder, "watch", request, timeout=seconds + 6)
     if not response.get("ok"):
         return {"ok": False, "error": response.get("error", "probe failed")}
     result = response.get("result") if isinstance(response.get("result"), dict) else {}
@@ -619,6 +645,7 @@ def live_watch(holder, index, args: dict) -> dict:
         out["resolvedFrom"] = resolved_from
     _guard_fields(out, result, always=False)
     _outgoing_summary(out, result, outgoing)
+    _samples_note(out, result, samples)
     return mask_players(out)
 
 

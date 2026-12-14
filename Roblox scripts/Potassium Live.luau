@@ -1158,6 +1158,140 @@ local function sampleOf(packed)
 	return out
 end
 
+-- SAMPLES-BEGIN
+-- Opt-in value samples for `watch` (`sampleValues=true`, default off): at most 5 per remote and direction, kept ONLY in the
+-- probe reply (never written to evidence.partial.jsonl). Numbers, booleans and short strings; EnumItem as its name;
+-- Instance as class + masked path; a table as a shallow view (up to 8 sorted keys, nested values reduced to their type);
+-- any other type only as <Type>. Player names and display names (maskText) and the UserIds of players in the server
+-- are masked. Called from signal handlers and the namecall hook: no I/O, no yield, bounded work.
+local SAMPLES = { max = 5, maxArgs = 8, strMax = 40, maxKeys = 8 }
+
+function SAMPLES.userIds()
+	local ids = {}
+	for _, player in ipairs(try(Players.GetPlayers, Players) or {}) do
+		local id = try(function()
+			return player.UserId
+		end)
+		if type(id) == "number" and id > 0 then
+			ids[id] = true
+		end
+	end
+	return ids
+end
+
+function SAMPLES.text(value, ids)
+	local text = maskText(safeJsonString(value, 400))
+	text = string.gsub(text, "%d+", function(run)
+		if #run >= 5 and ids[tonumber(run)] then
+			return "<UserId>"
+		end
+		return nil
+	end)
+	return safeJsonString(text, SAMPLES.strMax)
+end
+
+function SAMPLES.scalar(value, ids)
+	local t = typeof(value)
+	if t == "number" then
+		if ids[value] then
+			return "<UserId>"
+		end
+		return safeJsonNumber(value)
+	elseif t == "boolean" then
+		return value
+	elseif t == "nil" then
+		return "<nil>"
+	elseif t == "string" then
+		return SAMPLES.text(value, ids)
+	elseif t == "EnumItem" then
+		return safeJsonString(tostring(value), 80)
+	elseif t == "Instance" then
+		local class = try(function()
+			return value.ClassName
+		end) or "Instance"
+		return "Instance:" .. safeJsonString(class, 40) .. " " .. maskedPath(value)
+	end
+	return nil
+end
+
+function SAMPLES.value(value, ids)
+	local scalar = SAMPLES.scalar(value, ids)
+	if scalar ~= nil then
+		return scalar
+	end
+	local t = typeof(value)
+	if t ~= "table" then
+		return "<" .. t .. ">"
+	end
+	local keys, total = {}, 0
+	for k in next, value do
+		total += 1
+		if #keys < 40 then
+			table.insert(keys, k)
+		end
+		if total >= 200 then
+			break
+		end
+	end
+	local names = {}
+	for _, k in ipairs(keys) do
+		local label = type(k) == "string" and SAMPLES.text(k, ids) or ("[" .. safeJsonString(tostring(k), 20) .. "]")
+		table.insert(names, { label = label, key = k })
+	end
+	table.sort(names, function(x, y)
+		return x.label < y.label
+	end)
+	local out = {}
+	for i = 1, math.min(#names, SAMPLES.maxKeys) do
+		local item = rawget(value, names[i].key)
+		local shown = SAMPLES.scalar(item, ids)
+		out[names[i].label] = shown ~= nil and shown or ("<" .. typeof(item) .. ">")
+	end
+	if total > SAMPLES.maxKeys then
+		out["<keys>"] = total >= 200 and "200+" or total
+	end
+	return out
+end
+
+-- Appends one sample (the call's arguments) to `holder.values` until SAMPLES.max.
+function SAMPLES.take(holder, packed, ids)
+	local values = holder.values
+	if values == nil or #values >= SAMPLES.max then
+		return
+	end
+	local row = {}
+	for i = 1, math.min(packed.n, SAMPLES.maxArgs) do
+		row[i] = SAMPLES.value(packed[i], ids)
+	end
+	if packed.n > SAMPLES.maxArgs then
+		row[SAMPLES.maxArgs + 1] = "<+" .. tostring(packed.n - SAMPLES.maxArgs) .. " args>"
+	end
+	table.insert(values, row)
+end
+
+-- Keeps values on the first `keep` rows only, then drops them all if the rows would still encode above `limitBytes`
+-- (the whole probe reply must stay under MAX_RESPONSE_BYTES). Returns true when values were dropped for size.
+function SAMPLES.trim(rows, keep, limitBytes)
+	local function strip(row)
+		row.values = nil
+		if type(row.outgoing) == "table" then
+			row.outgoing.values = nil
+		end
+	end
+	for i = keep + 1, #rows do
+		strip(rows[i])
+	end
+	local ok, encoded = pcall(HttpService.JSONEncode, HttpService, rows)
+	if ok and #encoded <= limitBytes then
+		return false
+	end
+	for _, row in ipairs(rows) do
+		strip(row)
+	end
+	return true
+end
+-- SAMPLES-END
+
 -- Persisted live evidence: per remote and direction, TYPES ONLY (never values), appended to <root>/evidence.partial.jsonl.
 -- The receiver compacts it into stage/live-evidence.json and the analyzer fuses it into the next generation's protocol.
 -- EVIDENCE-BEGIN
@@ -1894,7 +2028,11 @@ function OUTGOING.observe(ctx, self, method, ...)
 	end
 	rec.count += 1
 	local t0 = OUTGOING.timeSend(rec, method)
-	pcall(EVIDENCE.note, rec.ev, table.pack(...))
+	local packed = table.pack(...)
+	pcall(EVIDENCE.note, rec.ev, packed)
+	if ctx.sample then
+		pcall(ctx.sample, rec, packed) -- opt-in values (watch sampleValues=true); never persisted
+	end
 	if method == "InvokeServer" then
 		return rec, t0
 	end
@@ -2594,18 +2732,29 @@ PROBES.watch = function(args, b)
 	end
 	local seconds = clampInt(args.seconds, 1, sweep and 30 or 15, sweep and 10 or 5)
 	local outgoing = args.outgoing == true
+	-- Opt-in (default off): up to SAMPLES.max masked values per remote and direction where the default reply has none
+	-- (client->server and the "*" sweep). Kept in this reply only; evidence stays types-only.
+	local sampleIds = args.sampleValues == true and SAMPLES.userIds() or nil
+	local function takeSample(holder, packed)
+		if sampleIds then
+			SAMPLES.take(holder, packed, sampleIds)
+		end
+	end
 	local sweepMax = clampInt(args.max, 1, 400, 400)
 	local discovered, sweepTruncated = 0, false
 	local skippedNoListener, guardUnavailable, connectedSignals = 0, false, 0
 	watchActive = true
 	local conns, records, outgoingByRemote = {}, {}, {}
-	local hookCtx = { active = false, byRemote = outgoingByRemote }
+	local hookCtx = { active = false, byRemote = outgoingByRemote, sample = sampleIds and takeSample or nil }
 	local outgoingHook = "none"
 	local outgoingNote
 	local outgoingCount = 0
 	local function trackOutgoing(record, instance)
 		if outgoing and not outgoingByRemote[instance] and outgoingCount < OUTGOING.maxRemotes then
 			record.outgoing = OUTGOING.newRecord()
+			if sampleIds then
+				record.outgoing.values = {}
+			end
 			outgoingByRemote[instance] = record.outgoing
 			outgoingCount += 1
 		end
@@ -2627,6 +2776,7 @@ PROBES.watch = function(args, b)
 				if verdict ~= "none" or outgoing or isEvent then
 					local record = newRecord()
 					record.kind = "event"
+					record.values = sampleIds and {} or nil
 					record.path = maskedPath(instance)
 					record.className = instance.ClassName
 					if isEvent and verdict ~= "unavailable" then
@@ -2639,7 +2789,11 @@ PROBES.watch = function(args, b)
 							conns,
 							instance.OnClientEvent:Connect(function(...)
 								record.count += 1
-								pcall(EVIDENCE.note, record.ev, table.pack(...))
+								local packed = table.pack(...)
+								pcall(EVIDENCE.note, record.ev, packed)
+								if sampleIds then
+									pcall(takeSample, record, packed)
+								end
 							end)
 						)
 					end
@@ -2767,8 +2921,14 @@ PROBES.watch = function(args, b)
 					arities = arities,
 					types = EVIDENCE.types(record.ev),
 				}
+				if record.values and #record.values > 0 then
+					row.values = record.values
+				end
 				if outCount > 0 then
 					row.outgoing = { count = outCount, types = EVIDENCE.types(record.outgoing.ev) }
+					if record.outgoing.values and #record.outgoing.values > 0 then
+						row.outgoing.values = record.outgoing.values
+					end
 				end
 				table.insert(rows, row)
 			end
@@ -2779,6 +2939,7 @@ PROBES.watch = function(args, b)
 			end
 			return x.path < y.path
 		end)
+		local valuesDropped = sampleIds ~= nil and SAMPLES.trim(rows, 40, 400 * 1024) or nil
 		return {
 			seconds = seconds,
 			discovered = discovered,
@@ -2786,6 +2947,8 @@ PROBES.watch = function(args, b)
 			skippedNoListener = skippedNoListener,
 			note = OBSERVE.guardNote(skippedNoListener, guardUnavailable),
 			truncated = sweepTruncated,
+			sampleValues = sampleIds ~= nil,
+			valuesDropped = valuesDropped,
 			evidenceLines = evidenceLines,
 			outgoingHook = outgoingHook,
 			outgoingNote = outgoingNote,
@@ -2799,11 +2962,14 @@ PROBES.watch = function(args, b)
 		if out then
 			local arities = table.clone(out.ev.arities)
 			table.sort(arities)
-			record.outgoing = { count = out.count, arities = arities, types = EVIDENCE.types(out.ev) }
+			record.outgoing = { count = out.count, arities = arities, types = EVIDENCE.types(out.ev), values = out.values }
 		end
 	end
+	local valuesDropped = sampleIds ~= nil and SAMPLES.trim(records, 10, 400 * 1024) or nil
 	return {
 		seconds = seconds,
+		sampleValues = sampleIds ~= nil,
+		valuesDropped = valuesDropped,
 		outgoingHook = outgoingHook,
 		outgoingNote = outgoingNote,
 		skippedNoListener = skippedNoListener,

@@ -369,6 +369,45 @@ class ToolTests(Base):
         bad = live_probe.dispatch("live_watch", holder, holder.index, {"targets": [{"path": "x", "kind": "nope"}]})
         self.assertFalse(bad["ok"])
 
+    def test_live_watch_sample_values_opt_in(self):
+        captured = []
+
+        def watch(args):
+            captured.append(dict(args))
+            if args["targets"] == "all":
+                return {"result": {"seconds": 2, "sampleValues": args.get("sampleValues") is True, "targets": [
+                    {"path": "ReplicatedStorage/Remotes/Action", "className": "RemoteEvent", "count": 2, "arities": [2], "types": ["string", "number"],
+                     "values": [["Throw", 3], ["Players/RealName/Tool", "<UserId>"]],
+                     "outgoing": {"count": 1, "types": ["string"], "values": [["Revive"]]}}]}}
+            return {"result": {"seconds": 1, "sampleValues": args.get("sampleValues") is True, "valuesDropped": True, "targets": [
+                {"path": "ReplicatedStorage/Remotes/Action", "kind": "event", "count": 0, "arities": [], "samples": [],
+                 "outgoing": {"count": 1, "arities": [1], "types": ["string"], "values": [["Ping"]]}}]}}
+
+        self.start_agent({"watch": watch})
+        holder = self.holder()
+        plain = live_probe.dispatch("live_watch", holder, holder.index, {"remote": "*", "seconds": 2})
+        self.assertNotIn("sampleValues", captured[-1])  # default off: the agent is not asked
+        self.assertNotIn("samplesNote", plain)
+        sweep = live_probe.dispatch("live_watch", holder, holder.index, {"remote": "*", "seconds": 2, "outgoing": True, "sampleValues": True})
+        self.assertTrue(captured[-1]["sampleValues"])
+        row = sweep["top"][0]
+        self.assertEqual(row["values"][0], ["Throw", 3])
+        self.assertEqual(row["values"][1][0], "Players/<Account>/Tool")
+        self.assertEqual(row["outgoing"]["values"], [["Revive"]])
+        self.assertTrue(sweep["sampleValues"])
+        self.assertIn("reply only", sweep["samplesNote"])
+        targeted = live_probe.dispatch("live_watch", holder, holder.index, {
+            "targets": [{"path": "ReplicatedStorage/Remotes/Action", "kind": "event"}], "outgoing": True, "sampleValues": "yes"})
+        self.assertNotIn("sampleValues", captured[-1])  # only a real boolean true opts in
+        targeted = live_probe.dispatch("live_watch", holder, holder.index, {
+            "targets": [{"path": "ReplicatedStorage/Remotes/Action", "kind": "event"}], "outgoing": True, "sampleValues": True})
+        self.assertEqual(targeted["targets"][0]["outgoing"]["values"], [["Ping"]])
+        self.assertIn("too large", targeted["samplesNote"])
+        self.agents[0].handlers["watch"] = lambda a: {"result": {"seconds": 1, "targets": []}}
+        old_agent = live_probe.dispatch("live_watch", holder, holder.index, {"remote": "*", "sampleValues": True})
+        self.assertFalse(old_agent["sampleValues"])
+        self.assertIn("does not support", old_agent["samplesNote"])
+
     def test_live_observe_round_trip_status_and_guard_fields(self):
         status = {"active": True, "supported": True, "observed": 12, "skippedNoListener": 3, "events": 99, "linesWritten": 5,
                   "droppedByCap": 0, "lastFlush": 4, "atCap": False, "listenerLines": 7,
@@ -717,6 +756,19 @@ class LuauContractTests(unittest.TestCase):
             self.assertIn(needle, block)
         for forbidden in ("SetAttribute", "AddTag", "RemoveTag", "Destroy", ":Fire", "Invoke", "require(", "GetDescendants"):
             self.assertNotIn(forbidden, block)
+
+    def test_sample_values_contract(self):
+        text = LUAU.read_text(encoding="utf-8")
+        block = text.split("-- SAMPLES-BEGIN")[1].split("-- SAMPLES-END")[0]
+        for needle in ("max = 5", "strMax = 40", "maskText(", "maskedPath(value)", "<UserId>", "SAMPLES.userIds()", "player.UserId"):
+            self.assertIn(needle, block)
+        for forbidden in ("writefile", "appendfile", "EVIDENCE.", "task.wait", "require("):
+            self.assertNotIn(forbidden, block)
+        # values never reach the persisted evidence stream, and the agent only samples when asked
+        evidence = text.split("-- EVIDENCE-BEGIN")[1].split("-- EVIDENCE-END")[0]
+        self.assertNotIn(".values", evidence)
+        self.assertIn("args.sampleValues == true and SAMPLES.userIds() or nil", text)
+        self.assertIn("if ctx.sample then", text.split("-- OUTGOING-HOOK-BEGIN")[1].split("-- OUTGOING-HOOK-END")[0])
 
     def test_stylua_and_analyze(self):
         import shutil as sh
