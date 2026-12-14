@@ -1758,6 +1758,78 @@ end
 function OUTGOING.newRecord()
 	return { count = 0, ev = EVIDENCE.new(), timing = OUTGOING.newTiming() }
 end
+
+-- One permanent __namecall hook per game client. Restoring the previous hook after each watch would cut out any hook another
+-- script installed after ours (and could crash the client), so the hook is installed once and never restored. Its state
+-- lives in getgenv().__AHL_LIVE_NAMECALL, so running this agent again reuses it instead of stacking a second hook.
+-- Contract (keep it when changing this block): `shared.handler` is nil while no watch records (fast path: the call goes
+-- straight to `shared.original`), or a OUTGOING.makeHook closure while one does. Only the flag changes per watch.
+OUTGOING.sharedKey = "__AHL_LIVE_NAMECALL"
+OUTGOING.hookVersion = 1
+
+function OUTGOING.shared()
+	local shared = env[OUTGOING.sharedKey]
+	if type(shared) == "table" and shared.installed == true and type(shared.original) == "function" then
+		return shared
+	end
+	return nil
+end
+
+-- Returns the shared state and "installed" (first time) or "reused"; or nil and the reason outgoing is unavailable.
+function OUTGOING.ensureHook()
+	local shared = OUTGOING.shared()
+	if shared then
+		if shared.version ~= OUTGOING.hookVersion then
+			return nil, "outgoing unavailable: a namecall hook from another agent version is installed (rejoin to reset)"
+		end
+		return shared, "reused"
+	end
+	if not probeCapabilities.hookmetamethod or type(newcclosure) ~= "function" then
+		return nil, "outgoing: unsupported (hookmetamethod/getnamecallmethod/newcclosure missing)"
+	end
+	if hookBroken then
+		return nil, "outgoing unavailable: installing the namecall hook failed earlier in this session"
+	end
+	shared = { installed = false, version = OUTGOING.hookVersion, handler = nil, original = nil }
+	local original
+	local hook = newcclosure(function(self, ...)
+		local handler = shared.handler
+		if handler == nil then
+			return original(self, ...)
+		end
+		return handler(self, ...)
+	end)
+	local ok, previous = pcall(hookmetamethod, game, "__namecall", hook)
+	if not ok or type(previous) ~= "function" then
+		hookBroken = true
+		return nil, "outgoing unsupported: hookmetamethod returned no original"
+	end
+	original = previous
+	shared.original = previous
+	shared.installed = true
+	env[OUTGOING.sharedKey] = shared
+	return shared, "installed"
+end
+
+-- Switches recording on for one watch: the permanent hook starts calling makeHook(ctx).
+function OUTGOING.activate(shared, ctx)
+	ctx.original = shared.original
+	ctx.active = true
+	shared.handler = OUTGOING.makeHook(ctx)
+	shared.ctx = ctx
+end
+
+-- Switches recording off again (only our own ctx); with no ctx, off for everyone (agent Stop).
+function OUTGOING.deactivate(ctx)
+	if ctx then
+		ctx.active = false
+	end
+	local shared = OUTGOING.shared()
+	if shared and (ctx == nil or shared.ctx == ctx) then
+		shared.handler = nil
+		shared.ctx = nil
+	end
+end
 -- OUTGOING-HOOK-END
 
 -- Budgeted discovery of client-visible remotes (engine containers skipped, Workspace last). Shared by the watch sweep and
@@ -2362,8 +2434,8 @@ PROBES.watch = function(args, b)
 	local skippedNoListener, guardUnavailable, connectedSignals = 0, false, 0
 	watchActive = true
 	local conns, records, outgoingByRemote = {}, {}, {}
-	local hookInstalled = false
-	local hookCtx = { active = true, byRemote = outgoingByRemote }
+	local hookCtx = { active = false, byRemote = outgoingByRemote }
+	local outgoingHook = "none"
 	local outgoingNote
 	local outgoingCount = 0
 	local function trackOutgoing(record, instance)
@@ -2487,22 +2559,12 @@ PROBES.watch = function(args, b)
 			end
 		end
 		if next(outgoingByRemote) ~= nil then
-			if not probeCapabilities.hookmetamethod or type(newcclosure) ~= "function" then
-				outgoingNote = "outgoing: unsupported (hookmetamethod/getnamecallmethod/newcclosure missing)"
-			elseif hookBroken then
-				outgoingNote = "outgoing unavailable: a previous namecall hook could not be restored"
+			local shared, how = OUTGOING.ensureHook()
+			if shared then
+				OUTGOING.activate(shared, hookCtx)
+				outgoingHook = how
 			else
-				local wrapped = OUTGOING.makeHook(hookCtx)
-				if type(newcclosure) == "function" then
-					wrapped = newcclosure(wrapped)
-				end
-				hookCtx.original = hookmetamethod(game, "__namecall", wrapped)
-				if type(hookCtx.original) == "function" then
-					hookInstalled = true
-				else
-					hookBroken = true
-					outgoingNote = "outgoing unsupported: hookmetamethod returned no original"
-				end
+				outgoingNote = how
 			end
 		end
 		local untilClock = os.clock() + seconds
@@ -2510,22 +2572,16 @@ PROBES.watch = function(args, b)
 			task.wait(0.1)
 		end
 	end)
-	hookCtx.active = false -- from here the hook only passes calls through
-	local outgoingHook = "none"
+	-- From here the permanent hook only passes calls through (fast path). It is never restored, see OUTGOING.ensureHook.
+	pcall(OUTGOING.deactivate, hookCtx)
 	for _, connection in ipairs(conns) do
 		pcall(function()
 			connection:Disconnect()
 		end)
 	end
-	if hookInstalled then
-		local restored = pcall(hookmetamethod, game, "__namecall", hookCtx.original)
-		if restored then
-			outgoingHook = "restored"
-		else
-			hookBroken = true
-			outgoingHook = "flag-noop"
-		end
-		outgoingNote = outgoingNote or ("outgoing hook " .. outgoingHook)
+	if outgoingHook ~= "none" then
+		outgoingNote = outgoingNote
+			or ("namecall hook " .. outgoingHook .. "; it stays installed and idle between watches (never restored)")
 	end
 	watchActive = false
 	if not ok then
@@ -2710,6 +2766,7 @@ end
 
 local api = {}
 function api.Stop()
+	pcall(OUTGOING.deactivate, nil) -- the permanent namecall hook goes back to pure pass-through; it is not removed
 	pcall(OBSERVE.setOn, false) -- final evidence flush + disconnect before the agent goes quiet
 	state.stopped = true
 	probeShutdown()
