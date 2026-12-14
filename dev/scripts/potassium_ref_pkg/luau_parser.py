@@ -573,6 +573,7 @@ class Parser:
                     self.functions.append((base, name, token.line, method))
                 elif owner.kind == "binding":
                     owner.data.mutated = True
+                    owner.data.assigned_values.append(Expr("computed", None, token, token.end))  # `function f()` on a local: not a typed value
                 elif owner.kind == "global":
                     self.top_globals[owner.data] = None
                     self.global_writes.add(owner.data)
@@ -620,6 +621,7 @@ class Parser:
                 self.functions.append((base, name, token.line, method))
             elif owner.kind == "binding":
                 owner.data.mutated = True
+                owner.data.assigned_values.append(Expr("computed", None, token, token.end))  # `function f()` on a local: not a typed value
             elif owner.kind == "global":
                 self.top_globals[owner.data] = None
                 self.global_writes.add(owner.data)
