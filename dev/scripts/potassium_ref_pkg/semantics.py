@@ -443,6 +443,18 @@ def aggregate_semantics(export, scripts_map, hubs, clone_to_canonical, is_librar
                 "line": op["line"],
             })
 
+        # Tag-bound components (analyzer + knowledge.py): the class that runs for every instance with the tag.
+        for bound in (scripts_map.get(node.id) or {}).get("tagComponents") or ():
+            sig = (bound["tag"], "listen", bound["line"])
+            if sig in seen_tag:
+                continue
+            seen_tag.add(sig)
+            hit = {"script": node.id, "logicalPath": node.logical, "context": ctx, "api": bound["framework"],
+                   "line": bound["line"], "component": bound["component"]}
+            if bound.get("componentScript") in export.nodes:
+                hit["componentScript"] = export.nodes[bound["componentScript"]].logical
+            tag_bus[bound["tag"]]["listeners"].append(hit)
+
         for aref in sem["assetRefs"]:
             if len(asset_xrefs[aref["assetId"]]) < 12:
                 asset_xrefs[aref["assetId"]].append({

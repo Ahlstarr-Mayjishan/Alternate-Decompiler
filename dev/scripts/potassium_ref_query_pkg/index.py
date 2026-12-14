@@ -1879,6 +1879,7 @@ class GameRefIndex:
             "context": hinfo.get("context"),
             "executionContext": an.get("executionContext"),
             "isLibrary": hinfo.get("isLibrary"),
+            "library": an.get("library"),
             "health": {
                 "provenance": hinfo.get("provenance"),
                 "readabilityScore": hinfo.get("readabilityScore"),
