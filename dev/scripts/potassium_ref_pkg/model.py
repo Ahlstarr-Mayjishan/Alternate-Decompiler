@@ -386,11 +386,16 @@ class Export:
             clean = [item for item in shapes[:400] if isinstance(item, dict) and isinstance(item.get("path"), str)
                      and item.get("direction") in ("S->C", "C->S") and isinstance(item.get("types"), list)]
             listeners = data.get("listenerState")
-            # observation times are dropped: graph.json embeds this context and must stay deterministic
-            listeners = [{k: v for k, v in item.items() if k != "at"} for item in listeners[:1200] if isinstance(item, dict)
+            listeners = [item for item in listeners[:1200] if isinstance(item, dict)
                          and isinstance(item.get("path"), str) and item.get("direction") == "S->C"
                          and item.get("state") in ("connected", "no-listener", "released")] \
                 if isinstance(listeners, list) else []
+            # Observation times are dropped: graph.json embeds this context and must stay deterministic. Order the records
+            # oldest first (stable) before that, so `live_listener_map` still keeps the latest state when two paths match
+            # the same remote.
+            listeners.sort(key=lambda item: item["at"] if isinstance(item.get("at"), (int, float))
+                           and not isinstance(item.get("at"), bool) else 0)
+            listeners = [{k: v for k, v in item.items() if k != "at"} for item in listeners]
             timing = data.get("timing")
             timing = [item for item in timing[:400] if isinstance(item, dict) and isinstance(item.get("path"), str)
                       and item.get("direction") == "C->S" and isinstance(item.get("sends"), int) and isinstance(item.get("gaps"), list)] \
