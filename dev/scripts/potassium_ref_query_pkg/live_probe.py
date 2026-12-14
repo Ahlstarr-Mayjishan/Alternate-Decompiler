@@ -357,8 +357,48 @@ def _static_block(holder, index, path: str, node: dict) -> dict | None:
 
 
 # ---------- tools ----------
+FIND_KEYS = ("name", "className", "attribute", "attributeValue", "tag")
+
+
+def _live_find(holder, path: str, find: dict) -> dict:
+    """Read-only search under `path` (default game) by name substring, class, attribute (optional exact value) and tag."""
+    query = {k: find[k] for k in FIND_KEYS if k in find and isinstance(find[k], (str, int, float, bool)) and find[k] != ""}
+    if not any(k in query for k in ("name", "className", "attribute", "tag")):
+        return {"ok": False, "error": "find needs at least one of name, className, attribute, tag"}
+    query["path"] = path or "game"
+    query["max"] = _clamp(find.get("max", 50), 1, 200, 50)
+    query["maxScan"] = _clamp(find.get("maxScan", 20000), 1, 50000, 20000)
+    response = probe(holder, "find", query, timeout=DEFAULT_TIMEOUT + 4)
+    if not response.get("ok"):
+        return {"ok": False, "error": response.get("error", "probe failed")}
+    result = response.get("result") if isinstance(response.get("result"), dict) else {}
+    matches = [m for m in (result.get("matches") or []) if isinstance(m, dict)]
+    out = {
+        "ok": True,
+        "mode": "find",
+        "root": result.get("root", query["path"]),
+        "query": {k: v for k, v in query.items() if k not in ("path", "max", "maxScan")},
+        "count": len(matches),
+        "scanned": result.get("scanned"),
+        "truncated": bool(response.get("truncated")),
+        "matches": matches,
+        "elapsedMs": response.get("elapsedMs"),
+    }
+    if result.get("stoppedBy"):
+        out["stoppedBy"] = result["stoppedBy"]
+        out["note"] = {
+            "max": "more matches exist: raise find.max (<=200) or narrow the root",
+            "maxScan": "scan cap reached before the tree ended: narrow the root path or raise find.maxScan (<=50000)",
+            "budget": "probe time budget ran out: narrow the root path",
+        }.get(str(result["stoppedBy"]), "search stopped early")
+    return mask_players(out)
+
+
 def live_inspect(holder, index, args: dict) -> dict:
     path = str(args.get("path", "")).strip()
+    find = args.get("find")
+    if isinstance(find, dict):
+        return _live_find(holder, path, find)
     if not path:
         return {"ok": False, "error": "path is required, e.g. ReplicatedStorage/Remotes/Action"}
     response = probe(holder, "inspect", {"path": path, "depth": _clamp(args.get("depth", 1), 0, 3, 1), "maxChildren": MAX_CHILDREN})

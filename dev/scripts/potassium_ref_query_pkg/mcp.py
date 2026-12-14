@@ -454,15 +454,27 @@ _BRAIN_TOOLS = [
 _LIVE_TOOLS = [
     {
         "name": "live_inspect",
-        "description": "Live probe (needs Live Mode agent): inspect an Instance in the running game by path (class, attributes, tags, key props, children); module=true also snapshots a loaded ModuleScript. Adds a `static` cross-reference (script role, remote senders/listeners, hash unchanged/changed since export).",
+        "description": "Live probe: inspect an Instance in the running game by path (class, attributes, tags, key props, children, `static` cross-reference); module=true snapshots a loaded ModuleScript. `find` searches under path (default whole game) by name, class, attribute or tag, e.g. Models with ProtectFromPlayers=true.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "e.g. ReplicatedStorage/Remotes/Action or game.Players.<LocalPlayer>.PlayerGui."},
                 "depth": {"type": "integer", "description": "Child levels 0..3 (default 1).", "default": 1, "minimum": 0, "maximum": 3},
                 "module": {"type": "boolean", "description": "Also snapshot the ModuleScript's return value (loaded modules only).", "default": False},
+                "find": {
+                    "type": "object",
+                    "description": "Search mode (read-only). All given filters must match; at least one of name, className, attribute, tag.",
+                    "properties": {
+                        "name": {"type": "string", "description": "Case-insensitive substring of Instance.Name."},
+                        "className": {"type": "string", "description": "Class or base class (IsA), e.g. Model, BasePart."},
+                        "attribute": {"type": "string", "description": "Attribute that must be set."},
+                        "attributeValue": {"type": ["string", "number", "boolean"], "description": "Exact attribute value (optional)."},
+                        "tag": {"type": "string", "description": "CollectionService tag."},
+                        "max": {"type": "integer", "description": "Max results 1..200 (default 50).", "default": 50, "minimum": 1, "maximum": 200},
+                        "maxScan": {"type": "integer", "description": "Max instances scanned 1..50000 (default 20000).", "default": 20000, "minimum": 1, "maximum": 50000},
+                    },
+                },
             },
-            "required": ["path"],
         },
     },
     {

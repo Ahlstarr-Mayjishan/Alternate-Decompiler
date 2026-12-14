@@ -306,6 +306,35 @@ class ToolTests(Base):
         again = live_probe.dispatch("live_inspect", holder, holder.index, {"path": "ReplicatedStorage/Movement/Specials/Sender"})
         self.assertEqual(again["static"]["hashMatch"], "changed since export")
 
+    def test_live_inspect_find_mode(self):
+        captured = {}
+
+        def find(args):
+            captured.update(args)
+            return {"truncated": True, "result": {"root": "Workspace/NPCs", "count": 2, "scanned": 20000, "stoppedBy": "maxScan", "matches": [
+                {"path": "Workspace/NPCs/Bandit", "className": "Model", "value": True},
+                {"path": "Players/RealName/Plot", "className": "Model", "value": True}]}}
+
+        self.start_agent({"find": find})
+        holder = self.holder()
+        result = live_probe.dispatch("live_inspect", holder, holder.index, {"path": "Workspace/NPCs", "find": {
+            "className": "Model", "attribute": "ProtectFromPlayers", "attributeValue": True, "max": 999, "bogus": 1}})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(captured, {"path": "Workspace/NPCs", "className": "Model", "attribute": "ProtectFromPlayers",
+                                    "attributeValue": True, "max": 200, "maxScan": 20000})
+        self.assertEqual((result["mode"], result["count"], result["stoppedBy"]), ("find", 2, "maxScan"))
+        self.assertTrue(result["truncated"])
+        self.assertIn("narrow the root", result["note"])
+        self.assertEqual(result["matches"][1]["path"], "Players/<Account>/Plot")  # defense-in-depth masking
+        captured.clear()
+        tagged = live_probe.dispatch("live_inspect", holder, holder.index, {"find": {"tag": "Breakables"}})
+        self.assertTrue(tagged["ok"], tagged)
+        self.assertEqual(captured["path"], "game")
+        self.assertEqual(captured["tag"], "Breakables")
+        empty = live_probe.dispatch("live_inspect", holder, holder.index, {"path": "Workspace", "find": {"max": 3}})
+        self.assertFalse(empty["ok"])
+        self.assertIn("at least one of", empty["error"])
+
     def test_live_inspect_remote_static_counts(self):
         node = {"name": "Action", "className": "RemoteEvent", "path": "ReplicatedStorage/Remotes/Action", "props": [], "attributes": [], "tags": []}
         self.start_agent({"inspect": lambda a: {"result": node}})
@@ -660,7 +689,7 @@ class LuauContractTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(a).hexdigest(), hashlib.sha256(b).hexdigest())
         self.assertNotIn(b"\r", a)
         text = a.decode("utf-8")
-        for needle in ("PROBES.inspect", "PROBES.module", "PROBES.remotes", "PROBES.watch", "PROBES.refresh", "agent.json", "probeVersion",
+        for needle in ("PROBES.inspect", "PROBES.module", "PROBES.remotes", "PROBES.find", "PROBES.watch", "PROBES.refresh", "agent.json", "probeVersion",
                        "module not loaded; refusing to require", "unknown probe kind", "hookmetamethod"):
             self.assertIn(needle, text)
         for forbidden in ("FireServer(", "InvokeServer(", ":Destroy(", "os.time()", "loadstring"):
@@ -677,6 +706,17 @@ class LuauContractTests(unittest.TestCase):
         self.assertNotIn("task.spawn", hook)
         self.assertIn('kind = "timing"', text)
         self.assertIn("maxRemotes = 400", hook)
+
+    def test_find_probe_contract(self):
+        text = LUAU.read_text(encoding="utf-8")
+        block = text.split("-- FIND-BEGIN")[1].split("-- FIND-END")[0]
+        # read-only, capped, budgeted, masked
+        for needle in ("clampInt(args.max, 1, FIND.maxResults, 50)", "clampInt(args.maxScan, 1, FIND.maxScan, 20000)", "over(b)",
+                       "maskedPath(instance)", "CollectionService.GetTagged", "CORE_ROOTS[service.Name]", "not isCore(instance)",
+                       'stop = "maxScan"', 'stop = "max"', 'stop = "budget"'):
+            self.assertIn(needle, block)
+        for forbidden in ("SetAttribute", "AddTag", "RemoveTag", "Destroy", ":Fire", "Invoke", "require(", "GetDescendants"):
+            self.assertNotIn(forbidden, block)
 
     def test_stylua_and_analyze(self):
         import shutil as sh

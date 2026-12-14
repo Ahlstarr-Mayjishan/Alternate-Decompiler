@@ -4,7 +4,7 @@
 -- Channel: append-only file batches (always) + optional WebSocket "flush" notification.
 -- Options: getgenv().__AHL_LIVE_OPTIONS = {Root="AHL Live/mygame", WebSocketUrl="ws://127.0.0.1:47831",
 --   PollSeconds=2, BudgetSeconds=1.5, DumpBytecodeOnFailure=true, Probes=true, ProbeBudgetSeconds=1.5}
--- Probes  : read-only mailbox <Root>/probe (inspect/module/remotes/watch/refresh), see dev/LIVE-MODE.md
+-- Probes  : read-only mailbox <Root>/probe (inspect/module/remotes/find/watch/refresh), see dev/LIVE-MODE.md
 -- Observe : Observe=true (or probe `observe {on}`) passively counts S->C remote arg TYPES while you play, see dev/LIVE-MODE.md
 -- Control : getgenv().__AHL_LIVE.Stop() / .Stats()
 local env = getfenv()
@@ -1636,6 +1636,171 @@ PROBES.refresh = function(args, b)
 	},
 		bytes > REFRESH_MAX_BYTES
 end
+
+-- FIND-BEGIN
+-- Read-only search under a root by Name (case-insensitive substring), class (IsA), attribute (name, optional exact value)
+-- and CollectionService tag; every given filter must match. Walks children level by level with hard caps (max results,
+-- maxScan instances) and the probe budget (yields every slice), so a big Workspace never stalls a frame. A tag search
+-- starts from CollectionService:GetTagged instead of walking the tree.
+local FIND = { maxResults = 200, maxScan = 50000 }
+
+function FIND.filters(args)
+	local f = {}
+	if type(args.name) == "string" and args.name ~= "" then
+		f.name = string.lower(string.sub(args.name, 1, 100))
+	end
+	if type(args.className) == "string" and args.className ~= "" then
+		f.className = string.sub(args.className, 1, 80)
+	end
+	if type(args.attribute) == "string" and args.attribute ~= "" then
+		f.attribute = string.sub(args.attribute, 1, 100)
+		local v = args.attributeValue
+		if type(v) == "string" or type(v) == "number" or type(v) == "boolean" then
+			f.hasValue = true
+			f.value = v
+		end
+	end
+	if type(args.tag) == "string" and args.tag ~= "" then
+		f.tag = string.sub(args.tag, 1, 100)
+	end
+	if not (f.name or f.className or f.attribute or f.tag) then
+		return nil
+	end
+	return f
+end
+
+function FIND.matches(instance, f)
+	if f.className then
+		local ok, isA = pcall(instance.IsA, instance, f.className)
+		if not (ok and isA) then
+			return false
+		end
+	end
+	if f.name then
+		local ok, name = pcall(function()
+			return instance.Name
+		end)
+		if not ok or type(name) ~= "string" or not string.find(string.lower(name), f.name, 1, true) then
+			return false
+		end
+	end
+	if f.tag then
+		local ok, has = pcall(instance.HasTag, instance, f.tag)
+		if not (ok and has) then
+			return false
+		end
+	end
+	if f.attribute then
+		local ok, value = pcall(instance.GetAttribute, instance, f.attribute)
+		if not ok or value == nil or (f.hasValue and value ~= f.value) then
+			return false
+		end
+	end
+	return true
+end
+
+function FIND.entry(instance, f)
+	local entry = { path = maskedPath(instance), className = instance.ClassName }
+	if f.attribute then
+		entry.value = sanitizeValue(instance:GetAttribute(f.attribute), 0, 0, 10, 120, {}, nil)
+	end
+	return entry
+end
+
+PROBES.find = function(args, b)
+	local f = FIND.filters(args)
+	if not f then
+		error("find needs at least one of name, className, attribute, tag", 0)
+	end
+	local rootInstance = game
+	if type(args.path) == "string" and args.path ~= "" and args.path ~= "game" then
+		local err
+		rootInstance, err = resolvePath(args.path)
+		if not rootInstance then
+			error(err, 0)
+		end
+	end
+	local max = clampInt(args.max, 1, FIND.maxResults, 50)
+	local maxScan = clampInt(args.maxScan, 1, FIND.maxScan, 20000)
+	local found, scanned, stop = {}, 0, nil
+	local function consider(instance)
+		if scanned >= maxScan then
+			stop = "maxScan"
+			return false
+		end
+		scanned += 1
+		if FIND.matches(instance, f) then
+			if #found >= max then
+				stop = "max"
+				return false
+			end
+			table.insert(found, FIND.entry(instance, f))
+		end
+		return true
+	end
+	if f.tag then
+		local CollectionService = game:GetService("CollectionService")
+		for _, instance in ipairs(try(CollectionService.GetTagged, CollectionService, f.tag) or {}) do
+			if over(b) then
+				stop = "budget"
+				break
+			end
+			local inside
+			if rootInstance == game then
+				inside = not isCore(instance)
+			else
+				inside = try(instance.IsDescendantOf, instance, rootInstance) == true
+			end
+			if inside and not consider(instance) then
+				break
+			end
+		end
+	else
+		local queue, head = {}, 1
+		if rootInstance == game then
+			for _, service in ipairs(game:GetChildren()) do
+				if not CORE_ROOTS[service.Name] and service.Name ~= "RobloxReplicatedStorage" then
+					table.insert(queue, service)
+				end
+			end
+		else
+			queue = try(rootInstance.GetChildren, rootInstance) or {}
+		end
+		-- explicit head/tail: clearing visited slots keeps memory flat, and `#` is not reliable on a table with leading holes
+		local tail = #queue
+		while head <= tail do
+			if over(b) then
+				stop = "budget"
+				break
+			end
+			local instance = queue[head]
+			queue[head] = nil
+			head += 1
+			if not consider(instance) then
+				break
+			end
+			for _, kid in ipairs(try(instance.GetChildren, instance) or {}) do
+				tail += 1
+				queue[tail] = kid
+			end
+		end
+	end
+	table.sort(found, function(x, y)
+		if x.path ~= y.path then
+			return x.path < y.path
+		end
+		return x.className < y.className
+	end)
+	return {
+		root = rootInstance == game and "game" or maskedPath(rootInstance),
+		count = #found,
+		scanned = scanned,
+		stoppedBy = stop,
+		matches = found,
+	},
+		stop ~= nil
+end
+-- FIND-END
 
 -- OUTGOING-HOOK-BEGIN
 -- Opt-in client->server watch. The hook is pass-through: it records TYPES ONLY for FireServer (RemoteEvent and
