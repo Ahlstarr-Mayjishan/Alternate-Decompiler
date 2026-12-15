@@ -12,6 +12,7 @@ Run `Potassium Decompiler.luau` in Potassium:
    - `Auto` (default): tries native `decompile()`, dumps `bytecode/<hash>.bin` on failure, and automatically degrades to fast bytecode-only dumping after 12 consecutive native failures with valid bytecode.
    - `Bytecode-Only`: skips in-game `decompile()` and dumps hierarchy + remotes + bytecode in seconds for offline Tovek.
    - `Native`: attempts native `decompile()` on every script while still dumping bytecode on failure.
+   Each run writes a new `.ahl` (a snapshot of that run). Sources still carry over between runs (`ReuseSources`, default on): a script whose bytecode hash was decompiled before for this place, by this exporter (`potassium_export_<PlaceId>_sources/`, privacy-scrubbed), the Native Exporter or Live, is not decompiled again (`stats.reusedSources`). `ReuseSources=false` decompiles everything.
 2. Drop the resulting `export.ahl` (or export folder) onto `potassium-rojo-tui.exe`, or run:
    ```powershell
    .\potassium-rojo-tui.exe --convert "D:\Exports\potassium_export_12345_abcd" "D:\Exports\game-rojo"
