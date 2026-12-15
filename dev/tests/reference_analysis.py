@@ -818,7 +818,7 @@ return {}
         proc = subprocess.run([sys.executable, str(query_script), "mcp", str(self.fixture.root)], input=stdin_jsonl, capture_output=True, text=True, check=True)
         responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
         self.assertEqual([r["id"] for r in responses], [1, 2, 3, 4, 5])
-        self.assertEqual(len(responses[1]["result"]["tools"]), 16)
+        self.assertEqual(len(responses[1]["result"]["tools"]), 15)
         self.assertIn("DoSwing", responses[2]["result"]["content"][0]["text"])
         self.assertIn("Game Brain", responses[4]["result"]["contents"][0]["text"])
 
@@ -1516,7 +1516,7 @@ return {}
         self.assertEqual(cls_res["count"], 1)
         # Still never needed to deserialize graph.json!
         self.assertFalse(fast_idx._full_loaded)
-        self.assertEqual(len(MCP_TOOLS), 16)
+        self.assertEqual(len(MCP_TOOLS), 15)
         if fast_idx._db:
             fast_idx._db.close()
 
@@ -2290,6 +2290,46 @@ return Sched
             idx._db.close()
 
 
+    def test_brain_summaries_are_precomputed_and_match_query_time_fallback(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_query_pkg.index import GameRefIndex
+        from potassium_ref_query_pkg import brain_precompute as query_side
+        self.assertEqual((ROOT / "scripts/potassium_ref_pkg/brain_precompute.py").read_bytes(),
+                         (ROOT / "scripts/potassium_ref_query_pkg/brain_precompute.py").read_bytes())
+        self.fixture.add("util_mod", "Util", "root", "local M = {}\nfunction M.Hit(n) return n end\nreturn M\n", "ModuleScript")
+        self.fixture.add("grapple", "Grapple", "specials",
+            'local Util = require(game:GetService("ReplicatedStorage").Util)\nUtil.Hit(1)\n'
+            'local Action = game:GetService("ReplicatedStorage").Remotes.Action\nAction:FireServer("Launch", 42)\nreturn {}\n')
+        self.fixture.write().graph()
+        graph = json.loads((self.fixture.root / "_ref/graph.json").read_text(encoding="utf-8"))
+        self.assertIn("featureClusters", graph)
+        self.assertIn("topCalledSymbols", graph)
+        # The stored summaries equal a fresh computation over the stored graph (the fallback for older workspaces).
+        self.assertEqual(graph["featureClusters"], query_side.feature_clusters(graph))
+        self.assertEqual(graph["topCalledSymbols"], query_side.top_called_symbols(graph))
+        idx = GameRefIndex(self.fixture.root, fast=True)
+        try:
+            clusters = idx.get_feature_clusters(3)
+            brain_clusters = idx._brain_clusters()
+            self.assertFalse(idx._full_loaded, "feature clusters must come from query.sqlite")
+            self.assertGreaterEqual(clusters["clusterCount"], 1)
+            self.assertLessEqual(clusters["clusterCount"], 3)
+            self.assertEqual(brain_clusters[0]["cluster"], clusters["clusters"][0]["cluster"])
+            brain = idx.get_game_brain()
+            self.assertEqual(brain["topCalledSymbols"], graph["topCalledSymbols"])
+            self.assertIn("uniqueScripts", brain["decompileHealth"])
+            self.assertTrue(brain["featureClusters"])
+            # Older workspace: no precomputed keys, same answers.
+            idx._ensure_full_graph()
+            idx._graph.pop("featureClusters")
+            idx._graph.pop("topCalledSymbols")
+            self.assertEqual(idx.get_feature_clusters(3), clusters)
+            self.assertEqual(idx.get_game_brain()["topCalledSymbols"], graph["topCalledSymbols"])
+        finally:
+            if idx._db:
+                idx._db.close()
+
+
     def test_mcp_consolidation_keeps_deprecated_aliases_with_identical_results(self):
         sys.path.insert(0, str(ROOT / "scripts"))
         from potassium_ref_query_pkg.index import GameRefIndex, QueryError
@@ -2367,7 +2407,7 @@ return Sched
         old = {r["id"]: r for r in self._mcp_session(self.fixture.root, [], protocol="1999-01-01")}
         self.assertEqual(old[1]["result"]["protocolVersion"], "2025-11-25")
         tools = out[2]["result"]["tools"]
-        self.assertEqual(len(tools), 16)
+        self.assertEqual(len(tools), 15)
         self.assertTrue(all(t["annotations"]["readOnlyHint"] is True for t in tools))
         self.assertEqual([p["name"] for p in out[3]["result"]["prompts"]], ["audit-anticheat", "onboard-game", "patch-diff", "reverse-feature"])
         text = out[4]["result"]["messages"][0]["content"]["text"]

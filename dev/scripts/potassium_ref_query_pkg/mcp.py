@@ -20,7 +20,7 @@ SERVER_INSTRUCTIONS = (
 _ALL_TOOLS = [
     {
         "name": "get_game_brain",
-        "description": "Get an executive architectural overview of the exported Roblox game: stats, PageRank core hub modules, top active remotes, execution flows, most-called symbols, mechanics counts, live gameContext, `argTypeGaps` (one line: unknown argument slots by reason plus runtime listener states), and `clientPacing` (one line: remotes the game's own client code paces; a known-safe pace, NOT the server limit).",
+        "description": "Get an executive architectural overview of the exported Roblox game: stats, PageRank core hub modules, top active remotes, execution flows, most-called symbols, top `featureClusters` (subsystem, script/remote counts, entry script, top module), `decompileHealth` summary, mechanics counts, live gameContext, `argTypeGaps` (one line: unknown argument slots by reason plus runtime listener states), and `clientPacing` (one line: remotes the game's own client code paces; a known-safe pace, NOT the server limit).",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
@@ -317,6 +317,7 @@ _CONSOLIDATED = {
     "get_interaction_surface": "lookup(section=surface)",
     "get_runtime_snapshot": "lookup(section=runtime)",
     "get_decompile_health": "lookup(section=health)",
+    "get_feature_clusters": "get_game_brain(featureClusters)",
 }
 
 # lookup(section=...) -> (legacy tool, its filter argument or None, its default limit)
@@ -1183,13 +1184,12 @@ def _prompt_text(name: str, args: dict) -> str:
         return f"Reverse-engineer the feature {_j(f)} using these exact calls:\n" + "\n".join(steps)
     if name == "onboard-game":
         steps = [
-            "1. get_game_brain {} - architecture, hubs, top remotes.",
+            "1. get_game_brain {} - architecture, hubs, top remotes, feature clusters.",
             "2. get_live_status {} - is a Live Mode generation active, and what changed.",
             '3. Read resource ref:///AGENT-QUICKSTART.md (resources/read).',
-            "4. get_feature_clusters {} - functional subsystems with entry scripts.",
-            '5. get_protocol {"kind":"remote","limit":10} and get_protocol {"kind":"packet","limit":10} - network surface.',
-            "6. get_anti_cheat_map {} - integrity checks and server validators.",
-            "7. Summarize: genre/core loop, main features, network model, integrity model, and what to inspect next.",
+            '4. get_protocol {"kind":"remote","limit":10} and get_protocol {"kind":"packet","limit":10} - network surface.',
+            "5. get_anti_cheat_map {} - integrity checks and server validators.",
+            "6. Summarize: genre/core loop, main features, network model, integrity model, and what to inspect next.",
         ]
         return "Onboard to this game with these exact calls:\n" + "\n".join(steps)
     if name == "audit-anticheat":
