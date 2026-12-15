@@ -3170,6 +3170,21 @@ class RenderFixTests(unittest.TestCase):
         self.assertEqual(fields["Tilt"], "CFrame.Angles(3.14, 0, 0)")
         self.assertEqual(fields["Label"], '"Hi, there"')
 
+    def test_class_line_numbers_use_line_index(self):
+        from types import SimpleNamespace as NS
+        from potassium_ref_pkg import semantics
+        text = ("-- héllo\r\nlocal Gun = {}\nGun.__index = Gun\n\n"
+                "function Gun.new(owner)\n\treturn setmetatable({Owner = owner}, Gun)\nend\n"
+                "-- 日本語\r\nfunction Gun:Fire(target, power)\nend\n\nfunction Gun:Reload()\nend\n")
+        offsets = semantics._newline_offsets(text)
+        for pos in range(len(text) + 1):
+            self.assertEqual(semantics._line_at(offsets, pos), text.count("\n", 0, pos) + 1, pos)
+        self.assertEqual(semantics._newline_offsets("no newline"), [])
+        node = NS(text=text, missing=False, name="Gun", segments=("ReplicatedStorage", "Gun"))
+        (cls,) = semantics.extract_script_semantics(node)["classes"]
+        self.assertEqual(cls["line"], 3)
+        self.assertEqual([(c["name"], c["line"]) for c in cls["constructors"]], [("new", 5)])
+        self.assertEqual([(m["name"], m["line"]) for m in cls["methods"]], [("Fire", 9), ("Reload", 12)])
 
 class Wave20PrivacyTests(unittest.TestCase):
     """Wave 20: account-name normalization, attribute redaction, entities, anti-cheat noise, PATH-MAP, pools, schemas."""

@@ -1,4 +1,6 @@
 """Bounded Luau lexer and recursive-descent AST parser."""
+from __future__ import annotations
+
 import dataclasses
 import re
 
