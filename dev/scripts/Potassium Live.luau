@@ -590,8 +590,54 @@ if not try(isfolder, PROBE_DIR) then
 	pcall(makefolder, PROBE_DIR)
 end
 
+-- Names, display names and UserIds of every player seen in this session (sticky: a player who left can still name a path, for
+-- example a tool remote under their character or a plot folder). Rebuilt from the current players once it passes the cap, so the
+-- per-path masking cost stays bounded.
+local playerIds = {}
+local knownPlayerKeys = 0
+local MAX_KNOWN_PLAYER_KEYS = 300
+local MASK = "<Account>"
+
+-- DisplayNames are free-form and not unique: the exporter never treats Luau keywords, Roblox globals, service names or
+-- common member names as identities. Live Mode skips the same words, so "PlayerData" is not masked for a player whose
+-- DisplayName is "Data" and live paths keep matching the exported graph. Keep in sync with displayNameSkip in
+-- dev/Potassium Decompiler.luau and DISPLAY_STOPLIST in dev/scripts/potassium_ref_pkg/privacy.py (a test pins all three).
+local displayNameSkip = {}
+for word in
+	([[and break do else elseif end false for function if in local nil not or repeat return then true until while
+	continue export type typeof game workspace script plugin shared require print warn error pcall xpcall spawn delay wait
+	tick time os math string table task enum instance vector vector2 vector3 cframe color3 udim udim2 brickcolor tweeninfo
+	random bit32 utf8 coroutine debug buffer next pairs ipairs select unpack tostring tonumber assert setmetatable
+	getmetatable rawget rawset players lighting replicatedstorage replicatedfirst serverstorage serverscriptservice
+	starterplayer startergui starterpack soundservice teams chat runservice httpservice tweenservice debris
+	userinputservice contextactionservice collectionservice marketplaceservice textchatservice physicsservice
+	player character humanoid health animate name value parent text title tool part model folder main data stats level
+	coins cash gold team new red blue green admin owner default none]]):gmatch("%S+")
+do
+	displayNameSkip[word] = true
+end
+
+-- playerNames as a list, longest first (ties by text), rebuilt lazily after the set changes: maskText must replace "Bobby"
+-- before "Bob", or "Bobby" would become "<Account>by" and still show part of the longer name.
+local maskOrder = nil
+
+local function rememberPlayerKey(set, key)
+	if not set[key] then
+		set[key] = true
+		knownPlayerKeys += 1
+		if set == playerNames then
+			maskOrder = nil
+		end
+	end
+end
+
 local function refreshPlayerNames()
-	table.clear(playerNames)
+	if knownPlayerKeys > MAX_KNOWN_PLAYER_KEYS then
+		table.clear(playerNames)
+		maskOrder = nil
+		table.clear(playerIds)
+		knownPlayerKeys = 0
+	end
 	for _, player in ipairs(try(Players.GetPlayers, Players) or {}) do
 		local name = try(function()
 			return player.Name
@@ -599,30 +645,57 @@ local function refreshPlayerNames()
 		local display = try(function()
 			return player.DisplayName
 		end)
+		local userId = try(function()
+			return player.UserId
+		end)
 		if type(name) == "string" and name ~= "" then
-			playerNames[name] = true
+			rememberPlayerKey(playerNames, name)
 		end
-		if type(display) == "string" and #display >= 3 then
-			playerNames[display] = true
+		if type(display) == "string" and #display >= 3 and not displayNameSkip[string.lower(display)] then
+			rememberPlayerKey(playerNames, display)
+		end
+		if type(userId) == "number" and userId > 0 and userId == math.floor(userId) then
+			rememberPlayerKey(playerIds, string.format("%d", userId))
 		end
 	end
 end
 
 local function maskName(name)
-	if playerNames[name] then
-		return "<Account>"
+	if playerNames[name] or playerIds[name] then
+		return MASK
 	end
 	return name
 end
 
 local function maskText(text)
-	for name in pairs(playerNames) do
-		if #name >= 3 then
-			local escaped = string.gsub(name, "%W", "%%%0")
-			text = string.gsub(text, escaped, "<Account>")
+	-- The placeholder is parked as \1 first: a name that is part of "<Account>" (e.g. "Acc") must not rewrite it, and masking twice
+	-- stays idempotent.
+	text = string.gsub(text, MASK, "\1")
+	if maskOrder == nil then
+		maskOrder = {}
+		for name in pairs(playerNames) do
+			if #name >= 3 then
+				table.insert(maskOrder, name)
+			end
+		end
+		table.sort(maskOrder, function(a, b)
+			if #a ~= #b then
+				return #a > #b
+			end
+			return a < b
+		end)
+	end
+	for _, name in ipairs(maskOrder) do
+		local escaped = string.gsub(name, "%W", "%%%0")
+		text = string.gsub(text, escaped, "\1")
+	end
+	for id in pairs(playerIds) do
+		-- UserIds inside names such as Plot_123456789; whole digit runs only. Short ids only match a whole path segment (maskName).
+		if #id >= 5 then
+			text = string.gsub(text, "%f[%d]" .. id .. "%f[%D]", "\1")
 		end
 	end
-	return text
+	return (string.gsub(text, "\1", MASK))
 end
 
 local function maskedPath(instance)
@@ -636,7 +709,8 @@ local function maskedPath(instance)
 	if current ~= game then
 		table.insert(segments, 1, "Nil")
 	end
-	return table.concat(segments, "/")
+	-- segment-exact masking above, then names embedded in a segment ("Plot_<name>", "<name>'s Tycoon")
+	return maskText(table.concat(segments, "/"))
 end
 
 -- Work is sliced: yield every PROBE_SLICE of compute; `limit` caps total compute seconds, 4x that caps wall time.
@@ -1086,7 +1160,7 @@ local function listChildren(instance, depth, maxChildren, b, counter)
 		counter.nodes += 1
 		local kid = kids[i]
 		local entry = {
-			name = maskName(safeJsonString(kid.Name, 120)),
+			name = maskText(maskName(safeJsonString(kid.Name, 120))),
 			className = kid.ClassName,
 			childCount = #kid:GetChildren(),
 		}
@@ -1163,7 +1237,7 @@ PROBES.inspect = function(args, b)
 	local depth = clampInt(args.depth, 0, 3, 1)
 	local maxChildren = clampInt(args.maxChildren, 1, 60, 40)
 	local node = {
-		name = instance == game and "game" or maskName(safeJsonString(instance.Name, 120)),
+		name = instance == game and "game" or maskText(maskName(safeJsonString(instance.Name, 120))),
 		className = instance.ClassName,
 		path = instance == game and "game" or maskedPath(instance),
 		props = keyProps(instance),

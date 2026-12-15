@@ -3784,11 +3784,15 @@ class Wave20PrivacyTests(unittest.TestCase):
 
     def test_display_stoplist_matches_the_exporter(self):
         from potassium_ref_pkg import privacy as pv
-        luau = (Path(__file__).resolve().parents[1] / "Potassium Decompiler.luau").read_text(encoding="utf-8")
-        start = luau.index("local displayNameSkip = {}")
-        block = luau[start:luau.index("]]):gmatch", start)]
-        words = set(block.split("[[", 1)[1].split())
-        self.assertEqual(words, set(pv.DISPLAY_STOPLIST), sorted(words ^ set(pv.DISPLAY_STOPLIST)))
+        dev = Path(__file__).resolve().parents[1]
+        # the exporter and Live Mode (both copies) must skip the same DisplayNames, or live paths stop matching the graph
+        for luau_path in (dev / "Potassium Decompiler.luau", dev / "scripts" / "Potassium Live.luau",
+                          dev.parent / "Roblox scripts" / "Potassium Live.luau"):
+            luau = luau_path.read_text(encoding="utf-8")
+            start = luau.index("local displayNameSkip = {}")
+            block = luau[start:luau.index("]]):gmatch", start)]
+            words = set(block.split("[[", 1)[1].split())
+            self.assertEqual(words, set(pv.DISPLAY_STOPLIST), (luau_path.name, sorted(words ^ set(pv.DISPLAY_STOPLIST))))
 
 
 def main():
