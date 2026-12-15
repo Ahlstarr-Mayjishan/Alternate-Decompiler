@@ -101,6 +101,7 @@ fn format_const_short(proto: &LuauProto, idx: usize) -> String {
             }
         }
         Some(LuauConst::Vector(x, y, z)) => format!("Vector3({x}, {y}, {z})"),
+        Some(LuauConst::Class { name, .. }) => format!("class {}", sanitize_comment_line(name, 36)),
         None => format!("K[{idx}]"),
     }
 }
