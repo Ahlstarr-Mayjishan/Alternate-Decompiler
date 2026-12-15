@@ -617,16 +617,24 @@ do
 	displayNameSkip[word] = true
 end
 
+-- playerNames as a list, longest first (ties by text), rebuilt lazily after the set changes: maskText must replace "Bobby"
+-- before "Bob", or "Bobby" would become "<Account>by" and still show part of the longer name.
+local maskOrder = nil
+
 local function rememberPlayerKey(set, key)
 	if not set[key] then
 		set[key] = true
 		knownPlayerKeys += 1
+		if set == playerNames then
+			maskOrder = nil
+		end
 	end
 end
 
 local function refreshPlayerNames()
 	if knownPlayerKeys > MAX_KNOWN_PLAYER_KEYS then
 		table.clear(playerNames)
+		maskOrder = nil
 		table.clear(playerIds)
 		knownPlayerKeys = 0
 	end
@@ -663,11 +671,23 @@ local function maskText(text)
 	-- The placeholder is parked as \1 first: a name that is part of "<Account>" (e.g. "Acc") must not rewrite it, and masking twice
 	-- stays idempotent.
 	text = string.gsub(text, MASK, "\1")
-	for name in pairs(playerNames) do
-		if #name >= 3 then
-			local escaped = string.gsub(name, "%W", "%%%0")
-			text = string.gsub(text, escaped, "\1")
+	if maskOrder == nil then
+		maskOrder = {}
+		for name in pairs(playerNames) do
+			if #name >= 3 then
+				table.insert(maskOrder, name)
+			end
 		end
+		table.sort(maskOrder, function(a, b)
+			if #a ~= #b then
+				return #a > #b
+			end
+			return a < b
+		end)
+	end
+	for _, name in ipairs(maskOrder) do
+		local escaped = string.gsub(name, "%W", "%%%0")
+		text = string.gsub(text, escaped, "\1")
 	end
 	for id in pairs(playerIds) do
 		-- UserIds inside names such as Plot_123456789; whole digit runs only. Short ids only match a whole path segment (maskName).
