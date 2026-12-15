@@ -280,6 +280,32 @@ mod tests {
     use std::collections::HashMap;
 
     #[test]
+    fn tovek_auto_update_is_opt_in() {
+        assert!(!TovekConfig::default().auto_update_enabled());
+        let parsed: TovekConfig = serde_json::from_value(json!({})).unwrap();
+        assert!(!parsed.auto_update_enabled());
+        let enabled: TovekConfig =
+            serde_json::from_value(json!({ "tovekAutoUpdate": true })).unwrap();
+        assert!(enabled.auto_update_enabled());
+        let disabled: TovekConfig =
+            serde_json::from_value(json!({ "tovekAutoUpdate": false })).unwrap();
+        assert!(!disabled.auto_update_enabled());
+    }
+
+    #[test]
+    fn parses_auto_update_switch_values() {
+        use super::config::parse_on_off;
+        for on in ["1", "true", "YES", " on "] {
+            assert_eq!(parse_on_off(on), Some(true), "{on}");
+        }
+        for off in ["0", "false", "No", "OFF"] {
+            assert_eq!(parse_on_off(off), Some(false), "{off}");
+        }
+        assert_eq!(parse_on_off(""), None);
+        assert_eq!(parse_on_off("maybe"), None);
+    }
+
+    #[test]
     fn base64_encodes_rfc4648_vectors() {
         assert_eq!(encode_base64(b""), "");
         assert_eq!(encode_base64(b"f"), "Zg==");

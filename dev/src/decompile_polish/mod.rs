@@ -443,4 +443,60 @@ return _6fd18d0bbba9a233f86971a6c37d16d5, p3, a, b
         let res2 = polish_luau_source(&res.source);
         assert!(!res2.changed);
     }
+
+    #[test]
+    fn annotation_comments_survive_closing_brackets_in_decoded_text() {
+        // Decoded text that contains `]]` (or `]]]`) used to be escaped as `] ]`,
+        // which still closed `--[[ ... ]]` early for `]]]` and left `" ]]` as code.
+        let input = r#"local a = "\093\093\093"
+local b = table.concat({"x]]", "]y", "z"})
+local c = string.char(93, 93, 93, 61)
+local d = "a]" .. "]=]" .. "b"
+return a, b, c, d
+"#;
+        let res = polish_luau_source_with_options(input, true);
+        assert!(res.source.contains(r#"--[=[ "]]]" ]=]"#), "{}", res.source);
+        assert!(
+            res.source.contains(r#"--[=[ "x]]]yz" ]=]"#),
+            "{}",
+            res.source
+        );
+        assert!(res.source.contains(r#"--[=[ "]]]=" ]=]"#), "{}", res.source);
+        assert!(
+            res.source.contains(r#"--[==[ "a]]=]b" ]==]"#),
+            "{}",
+            res.source
+        );
+
+        // Every comment must run to the end of its line: nothing after it may be
+        // re-read as code.
+        let tokens = tokenize(&res.source);
+        for tok in tokens
+            .iter()
+            .filter(|t| t.kind == lexer::TokenKind::Comment)
+        {
+            let rest = &res.source[tok.end..];
+            let line_rest = rest.split('\n').next().unwrap_or("");
+            assert!(
+                line_rest.trim().is_empty(),
+                "comment closed early, left {line_rest:?} in:\n{}",
+                res.source
+            );
+        }
+
+        // Leveled comments are recognised on the next pass, so nothing is added twice.
+        let again = polish_luau_source_with_options(&res.source, true);
+        assert_eq!(again.source, res.source);
+    }
+
+    #[test]
+    fn block_comment_picks_a_bracket_level_absent_from_the_text() {
+        assert_eq!(cleanup::block_comment("\"Hello\""), "--[[ \"Hello\" ]]");
+        assert_eq!(cleanup::block_comment("]]]"), "--[=[ ]]] ]=]");
+        assert_eq!(cleanup::block_comment("]] ]=]"), "--[==[ ]] ]=] ]==]");
+        assert!(cleanup::starts_with_block_comment("  --[[ x ]]"));
+        assert!(cleanup::starts_with_block_comment(" --[==[ x ]==]"));
+        assert!(!cleanup::starts_with_block_comment(" -- [[ x"));
+        assert!(!cleanup::starts_with_block_comment(" --[= x"));
+    }
 }

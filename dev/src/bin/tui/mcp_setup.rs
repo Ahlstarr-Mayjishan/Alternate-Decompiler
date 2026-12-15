@@ -150,7 +150,21 @@ pub fn provision_workspace_mcp(
             written.push(rel.to_owned());
         }
     }
+    write_agent_guides(workspace, &exe_str, &ws_str, &mut written)?;
 
+    Ok(ProvisionReport {
+        exe_path: exe_str,
+        workspace_path: ws_str,
+        written_files: written,
+    })
+}
+
+fn write_agent_guides(
+    workspace: &Path,
+    exe_str: &str,
+    ws_str: &str,
+    written: &mut Vec<String>,
+) -> Result<(), String> {
     let agents_md = format!(
         "{AUTO_MARKER}\n\
 # Roblox Game Codebase — AI Agent Guide\n\n\
@@ -191,10 +205,132 @@ Preferred tool workflow:\n\
     if write_owned_markdown(&workspace.join("CLAUDE.md"), &claude_md)? {
         written.push("CLAUDE.md".to_owned());
     }
+    Ok(())
+}
 
+/// Reject subfolder arguments that are absolute or climb out of the parent folder.
+fn validate_relative_subfolder(sub: &str) -> Result<String, String> {
+    let cleaned = sub.replace('\\', "/");
+    let cleaned = cleaned.trim_matches('/').to_owned();
+    let looks_absolute = sub.starts_with('/') || sub.starts_with('\\') || sub.contains(':');
+    if cleaned.is_empty()
+        || looks_absolute
+        || cleaned
+            .split('/')
+            .any(|part| part == ".." || part.is_empty())
+    {
+        return Err(format!(
+            "Export subfolder must be a relative path inside the parent folder: {sub}"
+        ));
+    }
+    Ok(cleaned)
+}
+
+fn has_graph(dir: &Path) -> bool {
+    dir.join("_ref").join("graph.json").is_file()
+}
+
+/// Find export folders (containing `_ref/graph.json`) up to two levels below `parent`.
+pub fn find_export_subfolders(parent: &Path) -> Vec<String> {
+    fn visible_dirs(dir: &Path) -> Vec<(String, PathBuf)> {
+        let mut out = Vec::new();
+        if let Ok(read) = fs::read_dir(dir) {
+            for entry in read.flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let reparse = fs::symlink_metadata(&path)
+                    .map(|m| m.file_type().is_symlink() || m.file_attributes() & 0x400 != 0)
+                    .unwrap_or(true);
+                if !reparse && path.is_dir() && !name.starts_with('.') && name != "node_modules" {
+                    out.push((name, path));
+                }
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+    let mut found = Vec::new();
+    for (name, path) in visible_dirs(parent) {
+        if has_graph(&path) {
+            found.push(name);
+            continue;
+        }
+        for (child, child_path) in visible_dirs(&path) {
+            if has_graph(&child_path) {
+                found.push(format!("{name}/{child}"));
+            }
+        }
+    }
+    found
+}
+
+/// Write the MCP client configuration into `parent` (the user's project root), pointing the
+/// server at an export subfolder by relative path. Merges into existing JSON; never writes
+/// agent guides, so no absolute workspace path is baked into hand-editable markdown.
+pub fn install_parent_mcp(
+    parent: &Path,
+    subfolder: Option<&str>,
+    tui_exe: Option<&Path>,
+) -> Result<ProvisionReport, String> {
+    if !parent.is_dir() {
+        return Err(format!(
+            "Parent folder does not exist: {}",
+            parent.display()
+        ));
+    }
+    ensure_not_reparse(parent)?;
+    let sub = match subfolder {
+        Some(raw) => {
+            let rel = validate_relative_subfolder(raw)?;
+            if !has_graph(&parent.join(&rel)) {
+                return Err(format!(
+                    "{rel} is not a converted export (missing _ref/graph.json) under {}",
+                    parent.display()
+                ));
+            }
+            rel
+        }
+        None => {
+            let mut found = find_export_subfolders(parent);
+            match found.len() {
+                1 => found.remove(0),
+                0 => {
+                    return Err(format!(
+                        "No export subfolder with _ref/graph.json found under {}; pass it explicitly.",
+                        parent.display()
+                    ));
+                }
+                _ => {
+                    return Err(format!(
+                        "Several export subfolders found ({}); pass the one to use.",
+                        found.join(", ")
+                    ));
+                }
+            }
+        }
+    };
+    let exe_buf: PathBuf = match tui_exe {
+        Some(p) => p.to_path_buf(),
+        None => std::env::current_exe().unwrap_or_else(|_| PathBuf::from("potassium-rojo-tui.exe")),
+    };
+    let exe_str = normalize_portable_path(&exe_buf);
+    let standard_entry = json!({ "command": exe_str, "args": ["--mcp", sub] });
+    let vscode_entry = json!({ "type": "stdio", "command": exe_str, "args": ["--mcp", sub] });
+    let targets: &[(&str, &str, &Value)] = &[
+        (".mcp.json", "mcpServers", &standard_entry),
+        (".cursor/mcp.json", "mcpServers", &standard_entry),
+        (".vscode/mcp.json", "servers", &vscode_entry),
+        (".roo/mcp.json", "mcpServers", &standard_entry),
+    ];
+    let mut written = Vec::new();
+    for &(rel, key, entry) in targets {
+        if upsert_mcp_json(&parent.join(rel), key, entry.clone())? {
+            written.push(rel.to_owned());
+        }
+    }
     Ok(ProvisionReport {
         exe_path: exe_str,
-        workspace_path: ws_str,
+        workspace_path: sub,
         written_files: written,
     })
 }
@@ -267,6 +403,71 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(dir.join(".vscode/mcp.json")).unwrap())
                 .unwrap();
         assert_eq!(vscode["servers"]["roblox-game-ref"]["type"], "stdio");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn make_export(parent: &Path, rel: &str) {
+        let ref_dir = parent.join(rel).join("_ref");
+        fs::create_dir_all(&ref_dir).unwrap();
+        fs::write(ref_dir.join("graph.json"), "{}").unwrap();
+    }
+
+    #[test]
+    fn install_mcp_autodetects_single_export_and_merges_json() {
+        let dir = temp_dir();
+        make_export(&dir, "RobloxStudio_REF/GameA");
+        fs::create_dir_all(dir.join("RobloxStudio_REF/notes")).unwrap();
+        fs::write(
+            dir.join(".mcp.json"),
+            r#"{"mcpServers":{"existing-tool":{"command":"node"}},"other":1}"#,
+        )
+        .unwrap();
+        let fake_exe = dir.join("potassium-rojo-tui.exe");
+        fs::write(&fake_exe, b"").unwrap();
+
+        let report = install_parent_mcp(&dir, None, Some(&fake_exe)).unwrap();
+        assert_eq!(report.workspace_path, "RobloxStudio_REF/GameA");
+        assert!(report.written_files.contains(&".mcp.json".to_owned()));
+        assert!(!report.written_files.contains(&"AGENTS.md".to_owned()));
+        assert!(!dir.join("AGENTS.md").exists());
+        assert!(!dir.join("mcp-snippet.json").exists());
+
+        let mcp: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join(".mcp.json")).unwrap()).unwrap();
+        assert!(mcp["mcpServers"]["existing-tool"].is_object());
+        assert_eq!(mcp["other"], 1);
+        assert_eq!(mcp["mcpServers"]["roblox-game-ref"]["args"][0], "--mcp");
+        assert_eq!(
+            mcp["mcpServers"]["roblox-game-ref"]["args"][1],
+            "RobloxStudio_REF/GameA"
+        );
+        let vscode: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join(".vscode/mcp.json")).unwrap())
+                .unwrap();
+        assert_eq!(vscode["servers"]["roblox-game-ref"]["type"], "stdio");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_mcp_refuses_zero_or_several_exports_and_bad_subfolders() {
+        let dir = temp_dir();
+        assert!(install_parent_mcp(&dir, None, None).is_err());
+        make_export(&dir, "GameA");
+        make_export(&dir, "Refs/GameB");
+        let err = install_parent_mcp(&dir, None, None).unwrap_err();
+        assert!(err.contains("Several"), "{err}");
+        assert!(!dir.join(".mcp.json").exists());
+
+        // An explicit subfolder resolves the ambiguity.
+        let ok = install_parent_mcp(&dir, Some("Refs\\GameB"), None).unwrap();
+        assert_eq!(ok.workspace_path, "Refs/GameB");
+
+        assert!(install_parent_mcp(&dir, Some("../elsewhere"), None).is_err());
+        assert!(install_parent_mcp(&dir, Some("C:/abs"), None).is_err());
+        assert!(install_parent_mcp(&dir, Some("Missing"), None).is_err());
+        assert!(install_parent_mcp(&dir.join("nope"), None, None).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

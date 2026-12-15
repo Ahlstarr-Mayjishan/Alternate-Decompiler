@@ -7,12 +7,13 @@ from pathlib import Path
 import re
 from urllib.parse import quote
 from .analyzer import _clean_inline
-from .data_schemas import render_data_schemas_markdown, render_ui_tree_markdown, render_world_tree_markdown
+from .data_schemas import attribute_pages, attribute_sections, attribute_summary, render_data_schemas_markdown, render_ui_tree_markdown, render_world_tree_markdown
 from .diagrams import build_graphs_markdown
 from .fast_index import write_query_sqlite
 from .graph import _is_library_node, _subsystem_name
 from .packets import render_packets_markdown
 from .anticheat import render_anti_cheat_markdown
+from . import privacy
 from .model import dedupe_sites, fix_code_spans, source_key_fn, FORMAT, HEADER_LINES, PAGE_BYTES, VERSION, RefError, digest, json_bytes, md, normalize_logical_path, safe_name, shorten, shorten_path, utf16_len
 from .argtypes import payload_compact
 from .pacing import pacing_label
@@ -81,6 +82,9 @@ def _dedupe_bus(sites, skey=None):
                         source_key_of=(lambda x: skey(x.get("script"))) if skey else None)
 
 
+_TEXT_PAGE_SUFFIXES = (".md", ".txt", ".tsv", ".csv")
+
+
 def write_file(directory, relative, data):
     path = directory / relative
     if utf16_len(path.parent.parent / path.name) > 32000:
@@ -88,6 +92,10 @@ def write_file(directory, relative, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     if isinstance(data, str) and str(relative).endswith(".md"):
         data = fix_code_spans(data)
+    if not str(relative).replace("\\", "/").startswith("readable/") and str(relative).endswith(_TEXT_PAGE_SUFFIXES):
+        # Final safety net for markdown/text pages only. JSON, journals, locks and other bookkeeping files are never
+        # text-scrubbed (a username like `new` would rewrite a key); JSON is cleaned as typed data before serialization.
+        data = privacy.active().scrub(data) if isinstance(data, str) else privacy.scrub_bytes(data)
     with path.open("xb") as handle:
         handle.write(data.encode("utf-8") if isinstance(data, str) else data)
 
@@ -117,6 +125,44 @@ def pages(directory, stem, title, entries, preface=""):
     return paths
 
 
+def _short_button_path(path, parts=3):
+    segments = [seg for seg in re.split(r"[./]", str(path or "")) if seg]
+    return ".".join(segments[-parts:])
+
+
+def _button_list(buttons, limit=12):
+    """`LootFrame.TopBar.Close [X]`: last 3 path segments plus the label, labeled buttons first, repeats collapsed."""
+    seen = {}
+    for b in buttons:
+        if not isinstance(b, dict):
+            continue
+        short = _short_button_path(b.get("path"))
+        label = _clean_inline(str(b.get("text") or ""), 22)
+        item = f"{short} [{label}]" if short and label else (short or (f"[{label}]" if label else ""))
+        if item:
+            seen[item] = (0 if label else 1, seen.get(item, (0, 0))[1] + 1)
+    ranked = sorted(seen.items(), key=lambda kv: (kv[1][0], kv[0]))
+    shown = [f"`{md(item)}`" + (f" x{info[1]}" if info[1] > 1 else "") for item, info in ranked[:limit]]
+    if len(ranked) > limit:
+        shown.append(f"+{len(ranked) - limit} more")
+    return ", ".join(shown) or "image buttons"
+
+
+def path_map_tsv(export):
+    """`_ref/PATH-MAP.tsv`: one sorted row per script (account names already normalized in every path)."""
+    def cell(value):
+        return re.sub(r"[\t\r\n]+", " ", str(value))
+
+    rows = []
+    for node in export.scripts:
+        lines = 0 if node.text is None else node.text.count("\n") + (0 if node.text.endswith("\n") or not node.text else 1)
+        rows.append((node.logical, node.readable or "", str(node.rojo or "").replace("\\", "/"), node.cls, lines))
+    rows.sort()
+    out = ["roblox_path\treadable_path\tsrc_path\tclass\tlines"]
+    out.extend("\t".join(cell(c) for c in row) for row in rows)
+    return "\n".join(out) + "\n"
+
+
 def rate(metric):
     return f"{metric['resolved']}/{metric['total']} ({metric['percent']}%)" if metric["total"] else "0/0 (N/A)"
 
@@ -131,6 +177,8 @@ def bounded_preview(prefix, entries):
 
 
 def render(directory, export, graph, hashes):
+    if getattr(export, "privacy", None) is not None:
+        privacy.set_active(export.privacy)
     groups = collections.defaultdict(list)
     for node in export.scripts:
         key = node.segments[0] if len(node.segments) > 1 else "[detached scripts]"
@@ -353,6 +401,11 @@ def render(directory, export, graph, hashes):
     # --- AI-Agent Suite: MECHANICS.md + mechanics/list*.md ---
     mech = graph["mechanics"]
     live_ctx = mech.get("gameContext") if isinstance(mech.get("gameContext"), dict) else None
+    # Every live attribute is kept: prefix-grouped summaries on WORLD-TREE/MECHANICS, the full list on worldtree/attrs-N.md.
+    attr_page_texts = attribute_pages(attribute_sections(live_ctx), md, _clean_inline)
+    for number, text in enumerate(attr_page_texts, 1):
+        write_file(directory, f"worldtree/attrs-{number}.md", text)
+    attr_link = "worldtree/attrs-1.md" if attr_page_texts else None
     mech_entries = []
     if mech["tags"]:
         lines_out = ["## CollectionService Tags (Static Code)\n"]
@@ -438,14 +491,6 @@ def render(directory, export, graph, hashes):
             if live_ls:
                 ls_s = ", ".join(f"{md(_clean_inline(x.get('name', '?'), 32))} ({md(str(x.get('className', '?')))})" for x in live_ls[:15] if isinstance(x, dict))
                 mech_preview.append(f"- **leaderstats**: {ls_s}")
-            def _fmt_attr_map(amap):
-                parts = []
-                for k, v in sorted(amap.items())[:14]:
-                    if isinstance(v, dict):
-                        parts.append(f"`{md(_clean_inline(k, 28))}:{md(str(v.get('type', '?')))}`")
-                    else:
-                        parts.append(f"`{md(_clean_inline(k, 28))}={md(_clean_inline(str(v), 18))}`")
-                return ", ".join(parts)
             for label, amap in (
                 ("ReplicatedStorage attributes", live_rs_attrs),
                 ("Workspace attributes", live_ws_attrs),
@@ -454,7 +499,7 @@ def render(directory, export, graph, hashes):
                 ("Character attributes", live_ch_attrs),
             ):
                 if amap:
-                    mech_preview.append(f"- **{label} ({len(amap)})**: {_fmt_attr_map(amap)}")
+                    mech_preview.append(attribute_summary(label, amap, md, _clean_inline, attr_link, sample=6))
             if live_tags:
                 tg_s = ", ".join(f"{md(_clean_inline(t.get('tag', '?'), 32))} ({t.get('count', 0)})" for t in live_tags[:15] if isinstance(t, dict))
                 mech_preview.append(f"- **Live CollectionService tags ({len(live_tags)})**: {tg_s}")
@@ -520,8 +565,7 @@ def render(directory, export, graph, hashes):
                     )
             if live_btns:
                 labeled = [b for b in live_btns if isinstance(b, dict) and b.get("text")]
-                bt_s = ", ".join(f"`{md(_clean_inline(str(b.get('text')), 22))}`" for b in labeled[:12])
-                mech_preview.append(f"- **UI Buttons ({len(live_btns)} total, {len(labeled)} labeled)**: {bt_s or 'image buttons'}")
+                mech_preview.append(f"- **UI Buttons ({len(live_btns)} total, {len(labeled)} labeled)**: " + _button_list(live_btns))
             mech_preview.append("")
     if mech["tags"]:
         mech_preview.append("## Top CollectionService Tags (Static)\n")
@@ -574,7 +618,8 @@ def render(directory, export, graph, hashes):
             arch_line += "- **Execution domains**: " + ", ".join(f"{md(k)} {v}" for k, v in domains.items()) + " (see `context=` in `readable/` headers).\n"
         ac_summary = (graph.get("antiCheat") or {}).get("findings") or []
         if ac_summary:
-            arch_line += f"- **Anti-cheat signals**: {len(ac_summary)} in [ANTI-CHEAT-MAP.md](ANTI-CHEAT-MAP.md).\n"
+            ac_noise = (graph.get("antiCheat") or {}).get("excludedTotal") or 0
+            arch_line += f"- **Anti-cheat signals**: {len(ac_summary)} in [ANTI-CHEAT-MAP.md](ANTI-CHEAT-MAP.md)" + (f" ({ac_noise} noise findings excluded, counted there)" if ac_noise else "") + ".\n"
         if graph.get("packets"):
             arch_line += f"- **Binary packets**: {len(graph['packets'])} decoded packet(s) in [PACKETS.md](PACKETS.md).\n"
         fam_res = [(k, v) for k, v in sorted((net_arch.get("familyResolution") or {}).items())
@@ -1030,15 +1075,14 @@ def render(directory, export, graph, hashes):
     )
 
     # --- AI-Agent Suite: DATA-SCHEMAS.md, WORLD-TREE.md, UI-TREE.md ---
-    write_file(
-        directory,
-        "DATA-SCHEMAS.md",
-        render_data_schemas_markdown(graph.get("dataSchemas") or [], md, quote, shorten_path, _clean_inline, bounded_preview),
-    )
+    schema_main, schema_pages = render_data_schemas_markdown(graph.get("dataSchemas") or [], md, quote, shorten_path, _clean_inline, bounded_preview)
+    write_file(directory, "DATA-SCHEMAS.md", schema_main)
+    for number, text in enumerate(schema_pages, 1):
+        write_file(directory, f"dataschemas/schema-{number}.md", text)
     write_file(
         directory,
         "WORLD-TREE.md",
-        render_world_tree_markdown(live_ctx, md, _clean_inline, bounded_preview),
+        render_world_tree_markdown(live_ctx, md, _clean_inline, bounded_preview, attr_link=attr_link),
     )
     write_file(
         directory,
@@ -1113,7 +1157,7 @@ def render(directory, export, graph, hashes):
         relative_detail = os.path.relpath(export.ref / details[anchor], (export.ref / node.readable).parent).replace("\\", "/") + "#" + anchor
         header = [f"-- Potassium reference {VERSION}; offset +{HEADER_LINES}; static evidence, not runtime observation",
                   "-- PATH: " + json.dumps(node.logical, ensure_ascii=False),
-                  "-- SOURCE: " + json.dumps(node.rojo.replace("\\", "/"), ensure_ascii=False),
+                  "-- SOURCE: " + json.dumps(privacy.active().scrub(node.rojo.replace("\\", "/"), ident=True), ensure_ascii=False),
                   "-- REQUIRES: " + brief([export.nodes[edge["target"]].logical for edge in item["requires"]]),
                   "-- REQUIRED BY: " + brief([export.nodes[ident].logical for ident in item["requiredBy"]]),
                   "-- REMOTES: " + brief([export.nodes[edge["target"]].logical + " [" + edge["api"] + "]" for edge in item["remotes"]]),
@@ -1121,20 +1165,26 @@ def render(directory, export, graph, hashes):
                   f"-- STATUS: {'missing source' if node.missing else 'source available'}; parse={item['parseStatus']}; exports={item['exportsStatus']}; context={item.get('executionContext', 'client-only')}",
                   "-- DETAILS: " + relative_detail,
                   f"-- Original line = this file line - {HEADER_LINES}; full lists: {detail}"]
+        header = [header[0], header[1], header[2]] + [privacy.active().scrub(line) for line in header[3:]]
         assert len(header) == HEADER_LINES and all("\n" not in line and "\r" not in line for line in header)
         prefix = ("\n".join(header) + "\n").encode("utf-8")
         bom = b"\xef\xbb\xbf"
-        body = bom + prefix + node.raw[3:] if node.raw.startswith(bom) else prefix + node.raw
+        source = privacy.active().scrub_source(node.raw)
+        body = bom + prefix + source[3:] if source.startswith(bom) else prefix + source
         write_file(directory, node.readable, body)
     write_file(directory, "PACKETS.md", render_packets_markdown(
         {"packets": graph.get("packets") or [], "frameworks": sorted({p["framework"] for p in graph.get("packets") or []}), "note": graph.get("packetNote", "")},
         lambda ident: export.nodes[ident].logical if ident in export.nodes else ident))
     write_file(directory, "ANTI-CHEAT-MAP.md", render_anti_cheat_markdown(graph.get("antiCheat") or {}, lambda ident: export.nodes[ident].logical if ident in export.nodes else ident))
     write_file(directory, "INTERACTION-SURFACE.md", render_interaction_surface_md(graph.get("interactionSurface") or {}, max_bytes=PAGE_BYTES - 256))
+    # Clean the typed object (names in strings and keys, known UserId numbers) so graph.json and query.sqlite share it.
+    graph = privacy.active().scrub_obj(graph)
+    hashes = privacy.active().scrub_obj(hashes)
     graph_raw = json_bytes(graph)
     write_file(directory, "graph.json", graph_raw)
     write_query_sqlite(directory, graph, graph_raw)
     write_file(directory, "hashes.json", json_bytes(hashes))
+    write_file(directory, "PATH-MAP.tsv", path_map_tsv(export))
     for name in ("INDEX.md", "REMOTES.md", "CHANGES.md", "GAME-BRAIN.md", "INTERACTION-SURFACE.md", "GRAPHS.md", "UI-MAP.md", "DATA-SCHEMAS.md", "WORLD-TREE.md", "UI-TREE.md", "PROTOCOL.md", "PACKETS.md", "ANTI-CHEAT-MAP.md", "MECHANICS.md", "FLOWS.md", "STATE-BUS.md", "CLASSES.md", "AGENT-QUICKSTART.md"):
         if (directory / name).stat().st_size > PAGE_BYTES:
             raise RefError(f"Summary {name} exceeds the 10000-byte document budget")

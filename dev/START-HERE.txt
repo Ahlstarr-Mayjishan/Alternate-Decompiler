@@ -34,7 +34,8 @@ OFFLINE TOVEK DECOMPILER, CACHE, FALLBACK CHAIN & AUTO-UPDATE
   `potassium-rojo-tui.json` (see `potassium-rojo-tui.example.json`) or via `POTASSIUM_TOVEK`.
 - Toggle Tovek on/off in TUI with `T` (or `--no-tovek` in CLI).
 - Press `U` in TUI or run `potassium-rojo-tui.exe --update-tovek` to download and SHA-256-verify
-  the latest `Kiet1308/Tovek` Windows release (auto-checked every 24h when enabled).
+  the latest `Kiet1308/Tovek` Windows release. The 24h automatic check is off by default; enable it with
+  `"tovekAutoUpdate": true` or `POTASSIUM_TOVEK_AUTO_UPDATE=1`.
 
 BACKGROUND SOURCE, REMOTE PROTOCOL, EXECUTION FLOWS & AI MCP (`_ref/`)
 After schema-2 conversion, the TUI automatically maps `require()` graphs, cross-module constant &
@@ -69,6 +70,7 @@ payload schemas, handler signatures, and game mechanics into `_ref/`:
   - `potassium-rojo-tui.exe --diff <old-workspace> <new-workspace> [--compact | --md]` (semantic patch/balance diff)
   - `potassium-rojo-tui.exe --convert --polish [--annotate-types] <input> <output>` (auto-polish + Hex-Rays param hints)
   - `potassium-rojo-tui.exe --setup-mcp <converted-workspace>` (refresh MCP paths after moving a folder)
+  - `potassium-rojo-tui.exe --install-mcp <parent-folder> [<export-subfolder>]` (write MCP client config into your project root, pointing at an export subfolder by relative path)
   - `potassium-rojo-tui.exe --query <converted-workspace> <overview|clusters|graph|path|impact|uimap|diff|remote|callers|trace|symbol|table|mechanic|flows|statebus|classes|dossier|health|search|slice> [--compact]`
   - `potassium-rojo-tui.exe --reindex <converted-workspace> [--spy-log <spy.jsonl>] [--previous <old-ws>]`
 - `_ref/INDEX.md`, `_ref/REMOTES.md`, `_ref/CHANGES.md`, `_ref/UNRESOLVED.md`, `_ref/graph.json`.

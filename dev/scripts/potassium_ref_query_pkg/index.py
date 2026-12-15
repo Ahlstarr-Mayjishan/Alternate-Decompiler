@@ -2044,6 +2044,8 @@ class GameRefIndex:
         return {
             "summary": table.get("summary") or {}, "total": len(findings), "returned": len(rows), "findings": rows,
             "serverValidators": [self._logical(s) for s in (table.get("serverValidators") or [])[:20]],
+            "sharedValidators": [self._logical(s) for s in (table.get("sharedValidators") or [])[:20]],
+            "excluded": table.get("excluded") or {},
             "executionDomains": self._meta("executionDomains", {}) or {},
             "caveat": "Client-side checks are advisory; authority is server-side validation.",
         }

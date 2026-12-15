@@ -88,6 +88,9 @@ Không lưu chỉnh sửa thủ công tại đây vì các lần chạy sẽ t�
   exports, source thiếu, vấn đề phân tích và thống kê.
 - `hashes.json`: SHA-256 **byte source gốc**, exports và người dùng remote để so sánh.
 - `watch.txt`: bản ghi watchlist hiệu lực, không phải nơi chỉnh cấu hình.
+- `PATH-MAP.tsv`: mỗi script một dòng (`roblox_path`, `readable_path`, `src_path`, `class`, `lines`), đã sắp xếp; script mồ côi ở gốc nằm dưới `readable/_Unparented/`. MCP đọc qua resource `ref:///PATH-MAP.tsv`.
+- Quyền riêng tư (Wave 20): tên tài khoản không xuất hiện trong đường dẫn, thư mục `readable/`, markdown, `graph.json`, `query.sqlite`. Người chơi cục bộ thành `<LocalPlayer>`, người khác gộp thành `<OtherPlayer>`; chuẩn hóa một lần trong `potassium_ref_pkg/privacy.py` rồi quét lại mọi file văn bản khi ghi. Attribute cũ được lọc: chuỗi giống enum giữ nguyên, chuỗi khác thành `<string>`, bỏ `Name`/`DisplayName`/`Owner*`, số giống UserId thành `<UserId>`.
+- `worldtree/attrs-N.md` giữ đủ mọi attribute (nhóm theo tiền tố); `dataschemas/schema-N.md` giữ schema đầy đủ từng bảng dữ liệu; `ANTI-CHEAT-MAP.md` chỉ đếm theo lý do các phát hiện nhiễu đã loại.
 
 Header luôn **10 dòng**, ghi `offset +10`: dòng gốc = dòng trong bản sao − 10.
 Danh sách dài trong header được rút gọn và có DETAILS trỏ đúng mục chi tiết.
