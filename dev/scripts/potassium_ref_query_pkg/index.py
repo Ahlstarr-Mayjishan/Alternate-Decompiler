@@ -1251,7 +1251,7 @@ class GameRefIndex:
                 reason_counts[reason] = reason_counts.get(reason, 0) + n
             spy = p.get("liveSpy") or {}
             rows.append((
-                (-int(spy.get("count") or 0), -(len(p.get("sends", [])) + len(p.get("listeners", []))), m["typedSlots"] - m["totalSlots"], str(p.get("logicalPath", "")), str(p.get("id", ""))),
+                (-int(spy.get("count") or 0), -(len(p.get("sends", [])) + len(p.get("listeners", []))), m["typedSlots"] + m.get("absentSlots", 0) - m["totalSlots"], str(p.get("logicalPath", "")), str(p.get("id", ""))),
                 {
                     "id": p.get("id"),
                     "logicalPath": p.get("logicalPath"),
