@@ -598,6 +598,25 @@ local knownPlayerKeys = 0
 local MAX_KNOWN_PLAYER_KEYS = 300
 local MASK = "<Account>"
 
+-- DisplayNames are free-form and not unique: the exporter never treats Luau keywords, Roblox globals, service names or
+-- common member names as identities. Live Mode skips the same words, so "PlayerData" is not masked for a player whose
+-- DisplayName is "Data" and live paths keep matching the exported graph. Keep in sync with displayNameSkip in
+-- dev/Potassium Decompiler.luau and DISPLAY_STOPLIST in dev/scripts/potassium_ref_pkg/privacy.py (a test pins all three).
+local displayNameSkip = {}
+for word in
+	([[and break do else elseif end false for function if in local nil not or repeat return then true until while
+	continue export type typeof game workspace script plugin shared require print warn error pcall xpcall spawn delay wait
+	tick time os math string table task enum instance vector vector2 vector3 cframe color3 udim udim2 brickcolor tweeninfo
+	random bit32 utf8 coroutine debug buffer next pairs ipairs select unpack tostring tonumber assert setmetatable
+	getmetatable rawget rawset players lighting replicatedstorage replicatedfirst serverstorage serverscriptservice
+	starterplayer startergui starterpack soundservice teams chat runservice httpservice tweenservice debris
+	userinputservice contextactionservice collectionservice marketplaceservice textchatservice physicsservice
+	player character humanoid health animate name value parent text title tool part model folder main data stats level
+	coins cash gold team new red blue green admin owner default none]]):gmatch("%S+")
+do
+	displayNameSkip[word] = true
+end
+
 local function rememberPlayerKey(set, key)
 	if not set[key] then
 		set[key] = true
@@ -624,7 +643,7 @@ local function refreshPlayerNames()
 		if type(name) == "string" and name ~= "" then
 			rememberPlayerKey(playerNames, name)
 		end
-		if type(display) == "string" and #display >= 3 then
+		if type(display) == "string" and #display >= 3 and not displayNameSkip[string.lower(display)] then
 			rememberPlayerKey(playerNames, display)
 		end
 		if type(userId) == "number" and userId > 0 and userId == math.floor(userId) then
