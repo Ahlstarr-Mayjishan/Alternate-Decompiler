@@ -677,7 +677,9 @@ class GameRefIndex:
         try:
             graph_size = (self.ref / "graph.json").stat().st_size
             uri = db_path.resolve().as_uri() + "?mode=ro"
-            conn = sqlite3.connect(uri, uri=True)
+            # check_same_thread=False: the MCP server may build an index on its prewarm thread and hand it to the main
+            # thread; the connection is still used by one thread at a time.
+            conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
             row = conn.execute("SELECT v FROM meta WHERE k = 'graphSize'").fetchone()
             if not row or int(row[0]) != graph_size:
                 conn.close()
