@@ -34,6 +34,9 @@ local function runExport()
 		DegradeAfterFailures = 12,
 		MaxConsecutiveFailures = nil,
 		OverwriteCachedSources = false,
+		-- Rerunning on the same place keeps the scripts and remotes of earlier runs in this folder (one cumulative
+		-- manifest). A record is replaced only when this run sees the same robloxPath again. false = start fresh.
+		KeepPreviousRuns = true,
 
 		-- Remote scan never calls game:GetDescendants().
 		RunRemoteInventory = true,
@@ -220,10 +223,139 @@ local function runExport()
 		return relative, nil
 	end
 
+	-- RESUME-BEGIN
+	-- Earlier runs on the same OutputRoot. Their records are carried into this run's manifest unless this run
+	-- sees the same key again (robloxPath for scripts, className|robloxPath for remotes). manifest.previous.jsonl
+	-- holds the carry while a run is in progress, so a crash or kick mid-run loses nothing.
+	local function scriptKey(record)
+		local path = record.robloxPath
+		if type(path) ~= "string" or path == "" then
+			if type(record.pathSegments) ~= "table" then
+				return nil
+			end
+			path = table.concat(record.pathSegments, ".")
+		end
+		return path
+	end
+
+	local function remoteKey(record)
+		local path = scriptKey(record)
+		if path == nil then
+			return nil
+		end
+		return tostring(record.className) .. "|" .. path
+	end
+
+	local function readRecords(path, decode, keyOf)
+		local out = {}
+		if not isFile(path) then
+			return out
+		end
+		local okRead, text = pcall(readFile, path)
+		if not okRead or type(text) ~= "string" then
+			return out
+		end
+		local lines = 0
+		for line in string.gmatch(text, "[^\r\n]+") do
+			local okDecode, value = pcall(decode, line)
+			if okDecode and type(value) == "table" and keyOf(value) ~= nil then
+				out[#out + 1] = value
+			end
+			lines = lines + 1
+			if lines % 500 == 0 then
+				task.wait()
+			end
+		end
+		return out
+	end
+
+	-- Every record of a key found in `newer` replaces all records of that key in `older` (duplicate siblings stay).
+	local function mergeByKey(older, newer, keyOf)
+		local inNewer = {}
+		for _, record in ipairs(newer) do
+			inNewer[keyOf(record)] = true
+		end
+		local out = {}
+		for _, record in ipairs(older) do
+			if not inNewer[keyOf(record)] then
+				out[#out + 1] = record
+			end
+		end
+		for _, record in ipairs(newer) do
+			out[#out + 1] = record
+		end
+		return out
+	end
+
+	local function encodeLines(records, encode)
+		local lines = {}
+		for index, record in ipairs(records) do
+			local ok, line = pcall(encode, record)
+			if ok then
+				lines[#lines + 1] = line
+			end
+			if index % 500 == 0 then
+				task.wait()
+			end
+		end
+		if #lines == 0 then
+			return ""
+		end
+		return table.concat(lines, "\n") .. "\n"
+	end
+
+	-- Loads the carry (earlier runs) and saves it to <name>.previous.jsonl before <name>.partial.jsonl is cleared.
+	local function loadCarry(root, name, decode, encode, keyOf)
+		local previousPath = root .. "/" .. name .. ".previous.jsonl"
+		local carry = mergeByKey(
+			readRecords(previousPath, decode, keyOf),
+			readRecords(root .. "/" .. name .. ".partial.jsonl", decode, keyOf),
+			keyOf
+		)
+		writeFile(previousPath, encodeLines(carry, encode))
+		return carry
+	end
+
+	-- Records of the carry that this run did not see, marked carriedOver (the folder keeps them).
+	local function unseenCarry(carry, seen, keyOf)
+		local out = {}
+		for _, record in ipairs(carry) do
+			if not seen[keyOf(record)] then
+				record.carriedOver = true
+				out[#out + 1] = record
+			end
+		end
+		return out
+	end
+	-- RESUME-END
+
 	ensureFolder(CONFIG.OutputRoot)
 	ensureFolder(CONFIG.OutputRoot .. "/sources")
 	ensureFolder(CONFIG.OutputRoot .. "/errors")
 	ensureFolder(CONFIG.OutputRoot .. "/bytecode")
+	local runStartedUnix = (function()
+		local ok, t = pcall(os.time)
+		return ok and t or 0
+	end)()
+	local jsonDecode = function(line)
+		return HttpService:JSONDecode(line)
+	end
+	local jsonEncode = function(value)
+		return HttpService:JSONEncode(value)
+	end
+	local carriedScripts, carriedRemotes = {}, {}
+	if CONFIG.KeepPreviousRuns then
+		print("[Potassium Native Exporter] phase=load-previous-runs")
+		carriedScripts = loadCarry(CONFIG.OutputRoot, "manifest", jsonDecode, jsonEncode, scriptKey)
+		carriedRemotes = loadCarry(CONFIG.OutputRoot, "remotes", jsonDecode, jsonEncode, remoteKey)
+		print(
+			("[Potassium Native Exporter] previous runs: scripts=%d remotes=%d"):format(
+				#carriedScripts,
+				#carriedRemotes
+			)
+		)
+	end
+	local seenScripts, seenRemotes = {}, {}
 	writeFile(CONFIG.OutputRoot .. "/manifest.partial.jsonl", "")
 	writeFile(CONFIG.OutputRoot .. "/remotes.partial.jsonl", "")
 	writeFile(CONFIG.OutputRoot .. "/crash_probe.log", "")
@@ -291,7 +423,9 @@ local function runExport()
 							className = instance.ClassName,
 							robloxPath = safeFullName(instance),
 							pathSegments = pathSegments(instance),
+							lastSeenUnix = runStartedUnix,
 						}
+						seenRemotes[remoteKey(record)] = true
 						remoteRecords[#remoteRecords + 1] = record
 						appendFile(
 							CONFIG.OutputRoot .. "/remotes.partial.jsonl",
@@ -313,14 +447,29 @@ local function runExport()
 				end
 			)
 		end
-		table.sort(remoteRecords, function(left, right)
-			return left.robloxPath < right.robloxPath
-		end)
 		print(("[Potassium Native Exporter] phase=remote-scan done remotes=%d"):format(#remoteRecords))
 		writeCheckpoint(("end_remote_inventory count=%d"):format(#remoteRecords))
 	else
 		warn("[Potassium Native Exporter] Remote inventory SKIPPED (RunRemoteInventory=false)")
 	end
+
+	-- Remotes from earlier runs that this scan did not see stay in the folder.
+	local carriedRemoteCount = 0
+	do
+		local extra = unseenCarry(carriedRemotes, seenRemotes, remoteKey)
+		for _, record in ipairs(extra) do
+			remoteCount += 1
+			record.index = remoteCount
+			remoteRecords[#remoteRecords + 1] = record
+		end
+		carriedRemoteCount = #extra
+		if #extra > 0 then
+			appendFile(CONFIG.OutputRoot .. "/remotes.partial.jsonl", encodeLines(extra, jsonEncode))
+		end
+	end
+	table.sort(remoteRecords, function(left, right)
+		return tostring(left.robloxPath) < tostring(right.robloxPath)
+	end)
 
 	local stats = {
 		discovered = 0,
@@ -332,6 +481,8 @@ local function runExport()
 		duplicate = 0,
 		failed = 0,
 		bytecodeDumped = 0,
+		carriedOver = 0,
+		carriedRemotes = carriedRemoteCount,
 		stoppedReason = nil,
 		lastProcessedPath = nil,
 		lastProcessedIndex = nil,
@@ -390,7 +541,9 @@ local function runExport()
 					status = nil,
 					sourceBytes = 0,
 					error = hashError,
+					lastSeenUnix = runStartedUnix,
 				}
+				seenScripts[fullName] = true
 
 				local performedDecompile = false
 				local cachedSource = nil
@@ -551,6 +704,25 @@ local function runExport()
 		warn("[Potassium Native Exporter] Script decompile SKIPPED (RunScriptDecompile=false)")
 	end
 
+	-- Scripts from earlier runs that this run did not see (not loaded now, or past MaxScriptsToProcess) stay.
+	do
+		local extra = unseenCarry(carriedScripts, seenScripts, scriptKey)
+		for _, record in ipairs(extra) do
+			manifestLineCount += 1
+			record.index = manifestLineCount
+		end
+		stats.carriedOver = #extra
+		if #extra > 0 then
+			appendFile(CONFIG.OutputRoot .. "/manifest.partial.jsonl", encodeLines(extra, jsonEncode))
+		end
+	end
+	carriedScripts, carriedRemotes = nil, nil
+	if CONFIG.KeepPreviousRuns then
+		-- The carry is in manifest.partial.jsonl / remotes.partial.jsonl now; clear the in-progress copies.
+		writeFile(CONFIG.OutputRoot .. "/manifest.previous.jsonl", "")
+		writeFile(CONFIG.OutputRoot .. "/remotes.previous.jsonl", "")
+	end
+
 	sourceCache = nil
 	maybeCollectGarbage(1, 1)
 
@@ -627,6 +799,15 @@ local function runExport()
 		if stats.stoppedReason then
 			table.insert(lines, "Stop reason recorded in `summary.json` under `stoppedReason`.")
 		end
+		if stats.carriedOver > 0 or stats.carriedRemotes > 0 then
+			table.insert(
+				lines,
+				("Kept from earlier runs on this place: %d scripts, %d remotes (`carriedOver: true`). Set `KeepPreviousRuns = false` to start fresh."):format(
+					stats.carriedOver,
+					stats.carriedRemotes
+				)
+			)
+		end
 		table.insert(
 			lines,
 			[[
@@ -647,7 +828,7 @@ When background reference linking finishes, open `_ref/INDEX.md` and `_ref/REMOT
 	end
 
 	print(
-		("[Potassium Native Exporter] %s: %s | discovered=%d processed=%d ok=%d cached=%d dup=%d failed=%d remotes=%d bytecode=%d"):format(
+		("[Potassium Native Exporter] %s: %s | discovered=%d processed=%d ok=%d cached=%d dup=%d failed=%d remotes=%d bytecode=%d kept=%d"):format(
 			if stats.stoppedReason
 				then "Stopped early"
 				elseif stats.failed > 0 then "Finished with errors"
@@ -660,7 +841,8 @@ When background reference linking finishes, open `_ref/INDEX.md` and `_ref/REMOT
 			stats.duplicate,
 			stats.failed,
 			#remoteRecords,
-			stats.bytecodeDumped
+			stats.bytecodeDumped,
+			stats.carriedOver
 		)
 	)
 
