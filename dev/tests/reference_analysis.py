@@ -698,6 +698,53 @@ return {}
         self.assertIn("GrappleReplicator", brain_md)
         self.assertIn("ItemData", brain_md)
 
+    def test_same_place_rerun_compares_against_previous_export_automatically(self):
+        def export(source, place):
+            self.fixture.nodes = [n for n in self.fixture.nodes if n.get("id") != "grapple"]
+            self.fixture.add("grapple", "Grapple", "specials", source)
+            self.fixture.write()
+            mpath = self.fixture.root / "studio-import-manifest.json"
+            manifest = json.loads(mpath.read_text(encoding="utf-8"))
+            if place is not None:
+                manifest["placeId"] = place
+            mpath.write_text(json.dumps(manifest), encoding="utf-8")
+            return self.fixture.graph()
+
+        first = export("return {}\n", 4242)
+        self.assertFalse(first["comparisonProvided"])
+        self.assertNotIn("comparisonSource", first)
+        self.assertEqual(json.loads((self.fixture.root / "_ref/hashes.json").read_text(encoding="utf-8"))["placeId"], 4242)
+        second = export("return { Fire = function() end }\n", 4242)
+        self.assertTrue(second["comparisonProvided"])
+        self.assertEqual(second["comparisonSource"], "auto-same-place")
+        self.assertIn(("content", "scripts"), {(c["kind"], c["collection"]) for c in second["changes"]})
+        self.assertIn("cùng PlaceId", (self.fixture.root / "_ref/CHANGES.md").read_text(encoding="utf-8"))
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_query_pkg.index import GameRefIndex
+        idx = GameRefIndex(self.fixture.root, fast=True)
+        try:
+            summary = idx._changes_summary()
+            diff = idx.get_update_diff()
+            self.assertFalse(idx._full_loaded, "change summaries come from query.sqlite")
+            self.assertEqual((summary["source"], summary["count"]), ("auto-same-place", len(second["changes"])))
+            self.assertEqual(diff["comparisonSource"], "auto-same-place")
+            self.assertEqual(diff["changeCount"], len(second["changes"]))
+            self.assertEqual(idx.get_game_brain()["changesSinceLastExport"], summary)
+        finally:
+            if idx._db:
+                idx._db.close()
+        # Another place in the same folder: no comparison, and the reason is kept.
+        third = export("return {}\n", 999)
+        self.assertFalse(third["comparisonProvided"])
+        self.assertIn("another or an unknown place", third["comparisonSkipped"])
+        # No PlaceId: nothing automatic (and fixture runs stay byte-identical).
+        fourth = export("return {}\n", None)
+        self.assertFalse(fourth["comparisonProvided"])
+        self.assertNotIn("comparisonSkipped", fourth)
+        # An explicit --previous still wins.
+        explicit = self.fixture.graph(previous=self.fixture.root)
+        self.assertEqual(explicit["comparisonSource"], "explicit")
+
     def test_game_context_live_snapshot_renders(self):
         self.fixture.write()
         manifest_path = self.fixture.root / "studio-import-manifest.json"
@@ -818,7 +865,7 @@ return {}
         proc = subprocess.run([sys.executable, str(query_script), "mcp", str(self.fixture.root)], input=stdin_jsonl, capture_output=True, text=True, check=True)
         responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
         self.assertEqual([r["id"] for r in responses], [1, 2, 3, 4, 5])
-        self.assertEqual(len(responses[1]["result"]["tools"]), 15)
+        self.assertEqual(len(responses[1]["result"]["tools"]), 14)
         self.assertIn("DoSwing", responses[2]["result"]["content"][0]["text"])
         self.assertIn("Game Brain", responses[4]["result"]["contents"][0]["text"])
 
@@ -1516,7 +1563,7 @@ return {}
         self.assertEqual(cls_res["count"], 1)
         # Still never needed to deserialize graph.json!
         self.assertFalse(fast_idx._full_loaded)
-        self.assertEqual(len(MCP_TOOLS), 15)
+        self.assertEqual(len(MCP_TOOLS), 14)
         if fast_idx._db:
             fast_idx._db.close()
 
@@ -2407,7 +2454,7 @@ return Sched
         old = {r["id"]: r for r in self._mcp_session(self.fixture.root, [], protocol="1999-01-01")}
         self.assertEqual(old[1]["result"]["protocolVersion"], "2025-11-25")
         tools = out[2]["result"]["tools"]
-        self.assertEqual(len(tools), 15)
+        self.assertEqual(len(tools), 14)
         self.assertTrue(all(t["annotations"]["readOnlyHint"] is True for t in tools))
         self.assertEqual([p["name"] for p in out[3]["result"]["prompts"]], ["audit-anticheat", "onboard-game", "patch-diff", "reverse-feature"])
         text = out[4]["result"]["messages"][0]["content"]["text"]

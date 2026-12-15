@@ -1035,6 +1035,7 @@ class GameRefIndex:
             "topCalledSymbols": top_symbols,
             "featureClusters": self._brain_clusters(),
             "decompileHealth": self._health_summary(),
+            "changesSinceLastExport": self._changes_summary(),
             "mechanicsSummary": mech_counts,
             "networkArchitecture": self._meta("networkArchitecture", None),
             "verifiedLiveFlows": self._meta("verifiedLiveFlows", None),
@@ -1050,6 +1051,25 @@ class GameRefIndex:
              "entry": (c["entryScripts"] or [None])[0], "topModule": (c["topModules"] or [{}])[0].get("logicalPath")}
             for c in self.get_feature_clusters(limit)["clusters"]
         ]
+
+    def _changes_summary(self, top: int = 8) -> dict | None:
+        """What changed against the compared snapshot (explicit --previous or the same-place same-folder baseline)."""
+        if not self._meta("comparisonProvided", False):
+            skipped = self._meta("comparisonSkipped", None)
+            return {"compared": False, "skipped": skipped} if skipped else None
+        changes = self._meta("changes", []) or []
+        by_kind: dict = {}
+        for item in changes:
+            label = f"{item.get('collection')}:{item.get('kind')}"
+            by_kind[label] = by_kind.get(label, 0) + 1
+        return {
+            "compared": True,
+            "source": self._meta("comparisonSource", None) or "explicit",
+            "count": len(changes),
+            "watched": sum(1 for item in changes if item.get("watch")),
+            "byKind": dict(sorted(by_kind.items())),
+            "top": [f"{item.get('kind')} {item.get('path')}" for item in changes[:top]],
+        }
 
     def _health_summary(self) -> dict:
         health = self._meta("decompileHealth", {}) or {}
@@ -2015,14 +2035,18 @@ class GameRefIndex:
     def get_update_diff(self, old_workspace: str = "", as_markdown: bool = False) -> dict:
         """Compute semantic game update diff against an older converted workspace."""
         if not old_workspace.strip():
-            # Fallback to current workspace's built-in CHANGES snapshot summary
-            changes = self.graph.get("changes") or []
-            return {
+            # Fallback to current workspace's built-in CHANGES snapshot summary (query.sqlite, no graph.json load)
+            changes = self._meta("changes", []) or []
+            out = {
                 "mode": "embedded-changes",
-                "comparisonProvided": bool(self.graph.get("comparisonProvided")),
+                "comparisonProvided": bool(self._meta("comparisonProvided", False)),
                 "changeCount": len(changes),
                 "changes": changes[:60],
             }
+            for key in ("comparisonSource", "comparisonSkipped"):
+                if self._meta(key, None) is not None:
+                    out[key] = self._meta(key)
+            return out
         diff = semantic_diff_workspaces(old_workspace, self.workspace)
         if as_markdown:
             diff["markdown"] = format_diff_markdown(diff)
