@@ -428,7 +428,7 @@ return {}
         self.assertEqual(tuple(t["name"] for t in mcp.MCP_TOOLS), render.MCP_VISIBLE_TOOLS)
 
     # Byte budget for the tools/list reply (tool schemas count against small client budgets). Lower it when the surface shrinks.
-    TOOLS_LIST_MAX_BYTES = 21000
+    TOOLS_LIST_MAX_BYTES = 16000
 
     def test_mcp_tools_list_stays_within_byte_budget(self):
         sys.path.insert(0, str(ROOT / "scripts"))
@@ -818,7 +818,7 @@ return {}
         proc = subprocess.run([sys.executable, str(query_script), "mcp", str(self.fixture.root)], input=stdin_jsonl, capture_output=True, text=True, check=True)
         responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
         self.assertEqual([r["id"] for r in responses], [1, 2, 3, 4, 5])
-        self.assertEqual(len(responses[1]["result"]["tools"]), 25)
+        self.assertEqual(len(responses[1]["result"]["tools"]), 16)
         self.assertIn("DoSwing", responses[2]["result"]["content"][0]["text"])
         self.assertIn("Game Brain", responses[4]["result"]["contents"][0]["text"])
 
@@ -1516,7 +1516,7 @@ return {}
         self.assertEqual(cls_res["count"], 1)
         # Still never needed to deserialize graph.json!
         self.assertFalse(fast_idx._full_loaded)
-        self.assertEqual(len(MCP_TOOLS), 25)
+        self.assertEqual(len(MCP_TOOLS), 16)
         if fast_idx._db:
             fast_idx._db.close()
 
@@ -2276,20 +2276,30 @@ return Sched
             self.assertLess(time.perf_counter() - start, 0.3, tool["name"])
             json.dumps(result)
             self.assertTrue(tool["description"] and tool["inputSchema"]["type"] == "object", tool["name"])
+        folded_calls = [("lookup", {"section": section}) for section in mcp_mod._LOOKUP_SECTIONS]
+        folded_calls += [("trace", {"mode": "subgraph", "query": "Guard"}), ("get_script", {"view": "data", "query": "Guard"})]
+        for name, args in folded_calls:
+            start = time.perf_counter()
+            try:
+                result = mcp_mod._dispatch_tool(idx, name, args)
+            except QueryError:
+                result = {}
+            self.assertLess(time.perf_counter() - start, 0.3, (name, args))
+            json.dumps(result)
         if idx._db:
             idx._db.close()
 
 
     def test_mcp_consolidation_keeps_deprecated_aliases_with_identical_results(self):
         sys.path.insert(0, str(ROOT / "scripts"))
-        from potassium_ref_query_pkg.index import GameRefIndex
+        from potassium_ref_query_pkg.index import GameRefIndex, QueryError
         from potassium_ref_query_pkg import mcp as mcp_mod
         self.fixture.add("ac_client", "Guard", "specials", 'local x = 1\nreturn x\n', "LocalScript")
         self.fixture.write()
         self.fixture.graph()
         idx = GameRefIndex(self.fixture.root, fast=True)
         visible = {t["name"] for t in mcp_mod.MCP_TOOLS}
-        self.assertTrue({"get_protocol", "trace", "search", "get_script"} <= visible)
+        self.assertTrue({"get_protocol", "trace", "search", "get_script", "lookup"} <= visible)
         for old in mcp_mod._CONSOLIDATED:
             self.assertNotIn(old, visible)
         pairs = [
@@ -2302,6 +2312,17 @@ return Sched
             ("search_scripts", {"pattern": "local"}, "search", {"mode": "text", "query": "local"}),
             ("get_script_dossier", {"script": "Guard"}, "get_script", {"view": "dossier", "query": "Guard"}),
             ("read_script_lines", {"script": "Guard", "start_line": 1, "end_line": 5}, "get_script", {"view": "lines", "query": "Guard", "start_line": 1, "end_line": 5}),
+            ("inspect_data_table", {"script": "Guard", "key_filter": "x"}, "get_script", {"view": "data", "query": "Guard", "key_filter": "x"}),
+            ("render_subgraph", {"query": "Guard", "format": "mermaid"}, "trace", {"mode": "subgraph", "query": "Guard", "format": "mermaid"}),
+            ("get_mechanics", {"category": "tags", "query": "", "limit": 7}, "lookup", {"section": "mechanics", "filter": "tags", "limit": 7}),
+            ("get_mechanics", {}, "lookup", {"section": "mechanics"}),
+            ("get_execution_flows", {"query": "Guard"}, "lookup", {"section": "flows", "query": "Guard"}),
+            ("get_state_bus", {}, "lookup", {"section": "state_bus"}),
+            ("get_classes", {"query": "Guard"}, "lookup", {"section": "classes", "query": "Guard"}),
+            ("get_ui_map", {}, "lookup", {"section": "ui"}),
+            ("get_interaction_surface", {"domain": "Combat"}, "lookup", {"section": "surface", "filter": "Combat"}),
+            ("get_runtime_snapshot", {"kind": "connections"}, "lookup", {"section": "runtime", "filter": "connections"}),
+            ("get_decompile_health", {"query": "Guard"}, "lookup", {"section": "health", "query": "Guard"}),
         ]
         for old, old_args, new, new_args in pairs:
             self.assertEqual(
@@ -2309,6 +2330,8 @@ return Sched
                 json.dumps(mcp_mod._dispatch_tool(idx, new, new_args), sort_keys=True),
                 (old, new),
             )
+        with self.assertRaises(QueryError):
+            mcp_mod._dispatch_tool(idx, "lookup", {"section": "nope"})
         if idx._db:
             idx._db.close()
 
@@ -2344,7 +2367,7 @@ return Sched
         old = {r["id"]: r for r in self._mcp_session(self.fixture.root, [], protocol="1999-01-01")}
         self.assertEqual(old[1]["result"]["protocolVersion"], "2025-11-25")
         tools = out[2]["result"]["tools"]
-        self.assertEqual(len(tools), 25)
+        self.assertEqual(len(tools), 16)
         self.assertTrue(all(t["annotations"]["readOnlyHint"] is True for t in tools))
         self.assertEqual([p["name"] for p in out[3]["result"]["prompts"]], ["audit-anticheat", "onboard-game", "patch-diff", "reverse-feature"])
         text = out[4]["result"]["messages"][0]["content"]["text"]
@@ -2675,8 +2698,9 @@ return Sched
             self.assertEqual(index_mod.clamp_budget_bytes(None), 12000)
             small = {"query": "q", "items": [1, 2, 3]}
             self.assertIs(index_mod.fit_to_budget(small, 12000), small)
-            for name in ("get_mechanics", "get_state_bus", "get_ui_map", "get_interaction_surface", "get_protocol", "get_game_brain"):
-                tool = next(t for t in mcp_mod.MCP_TOOLS if t["name"] == name)
+            schemas = mcp_mod._ALL_TOOLS + mcp_mod._COMPOSITE_TOOLS + mcp_mod._BRAIN_TOOLS
+            for name in ("get_mechanics", "get_state_bus", "get_ui_map", "get_interaction_surface", "get_protocol", "get_game_brain", "lookup"):
+                tool = next(t for t in schemas if t["name"] == name)
                 self.assertEqual(tool["inputSchema"]["properties"]["budget_bytes"]["default"], 12000)
         finally:
             if idx._db:
