@@ -77,10 +77,6 @@ remotes and game mechanics that both people and AI coding agents can query.
 | **Tovek `luau-lifter`** (optional) | Offline decompilation of scripts that failed in-game. It can be downloaded and verified by the app. |
 | **Rojo** (optional) | Only if you want Rojo's own sync or build features afterwards. |
 
-> [!IMPORTANT]
-> On the current `master`, the analyzer package imports only on **Python 3.14**. Draft PR #1
-> restores support for Python 3.11 to 3.13.
-
 ## Build
 
 The executable is not committed to Git. Build it from the `dev/` tree:
@@ -170,7 +166,7 @@ workspace. Keep machine-specific paths out of Git (the file is already in `.giti
 |---|---|---|
 | `tovekPath` | `""` | Path to `luau-lifter.exe`. Empty uses discovery. |
 | `tovekArgs` | `["-e"]` | Extra arguments for Tovek. |
-| `tovekAutoUpdate` | `true` | Check for verified Tovek releases every 24 hours. Override with `--no-tovek-update`. |
+| `tovekAutoUpdate` | `false` | Opt-in: check for new Tovek releases every 24 hours. Also `POTASSIUM_TOVEK_AUTO_UPDATE=1`; `--no-tovek-update` turns it off. `U` / `--update-tovek` update on demand. |
 | `tovekStyle` | `"default"` | Tovek output style: `"default"` or `"compact"`. |
 | `tovekAssumeStandardLibraries`, `tovekAssumeNoNan`, `tovekSynthesizeArithmeticLoops`, `tovekDontReuseVar`, `tovekEmitUpvalueAnalysis` | `false` | Tovek decompile flags. |
 | `tovekDisasmFallback` | `true` | Use the built-in disassembler when every decompiler refuses a script. |
