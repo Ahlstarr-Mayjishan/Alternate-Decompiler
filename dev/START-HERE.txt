@@ -34,7 +34,8 @@ OFFLINE TOVEK DECOMPILER, CACHE, FALLBACK CHAIN & AUTO-UPDATE
   `potassium-rojo-tui.json` (see `potassium-rojo-tui.example.json`) or via `POTASSIUM_TOVEK`.
 - Toggle Tovek on/off in TUI with `T` (or `--no-tovek` in CLI).
 - Press `U` in TUI or run `potassium-rojo-tui.exe --update-tovek` to download and SHA-256-verify
-  the latest `Kiet1308/Tovek` Windows release (auto-checked every 24h when enabled).
+  the latest `Kiet1308/Tovek` Windows release. The 24h automatic check is off by default; enable it with
+  `"tovekAutoUpdate": true` or `POTASSIUM_TOVEK_AUTO_UPDATE=1`.
 
 BACKGROUND SOURCE, REMOTE PROTOCOL, EXECUTION FLOWS & AI MCP (`_ref/`)
 After schema-2 conversion, the TUI automatically maps `require()` graphs, cross-module constant &

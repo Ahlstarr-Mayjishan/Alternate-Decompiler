@@ -1,7 +1,7 @@
 {
   "tovekPath": "",
   "tovekArgs": ["-e"],
-  "tovekAutoUpdate": true,
+  "tovekAutoUpdate": false,
   "tovekStyle": "default",
   "tovekAssumeStandardLibraries": false,
   "tovekAssumeNoNan": false,
