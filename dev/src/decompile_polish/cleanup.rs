@@ -15,6 +15,29 @@ pub struct SourceQualityMetrics {
     pub readability_score: u8,
 }
 
+/// Wraps `body` in a Luau block comment whose long-bracket level does not occur
+/// inside `body`, so decoded text such as `]]` or `]]]` cannot close the comment
+/// early and turn the rest of the line into code. Plain `--[[ ... ]]` is kept
+/// whenever it is safe, so ordinary annotations look the same as before.
+pub(crate) fn block_comment(body: &str) -> String {
+    let mut level = 0usize;
+    while body.contains(&format!("]{}]", "=".repeat(level))) {
+        level += 1;
+    }
+    let eq = "=".repeat(level);
+    format!("--[{eq}[ {body} ]{eq}]")
+}
+
+/// True when `trailing` (the text right after a token) already starts with a
+/// block comment of any long-bracket level (`--[[`, `--[=[`, `--[==[`, ...).
+/// Keeps the annotation passes idempotent for leveled comments too.
+pub(crate) fn starts_with_block_comment(trailing: &str) -> bool {
+    trailing
+        .trim_start()
+        .strip_prefix("--[")
+        .is_some_and(|rest| rest.trim_start_matches('=').starts_with('['))
+}
+
 pub(crate) fn floor_char_boundary(src: &str, max_bytes: usize) -> usize {
     let mut end = max_bytes.min(src.len());
     while end > 0 && !src.is_char_boundary(end) {
@@ -129,11 +152,12 @@ pub fn annotate_string_char_calls(src: &str, tokens: &[Token]) -> (String, usize
             {
                 let close_end = tokens[sig[p]].end;
                 let trailing = &src[close_end..floor_char_boundary(src, close_end + 12)];
-                if !trailing.trim_start().starts_with("--[[") {
-                    let decoded = String::from_utf8_lossy(&bytes)
-                        .replace("]]", "] ]")
-                        .replace('"', "\\\"");
-                    insertions.push((close_end, format!(" --[[ \"{decoded}\" ]]")));
+                if !starts_with_block_comment(trailing) {
+                    let decoded = String::from_utf8_lossy(&bytes).replace('"', "\\\"");
+                    insertions.push((
+                        close_end,
+                        format!(" {}", block_comment(&format!("\"{decoded}\""))),
+                    ));
                 }
                 i = p + 1;
                 continue;
