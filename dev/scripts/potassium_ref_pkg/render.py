@@ -695,7 +695,7 @@ def render(directory, export, graph, hashes):
         "4. [FLOWS.md](FLOWS.md) · [PROTOCOL.md](PROTOCOL.md) — Input/UI/Loop -> Remote chains, client/server contracts, literal commands, live spy payloads & handler signatures.\n"
         "5. [STATE-BUS.md](STATE-BUS.md) · [CLASSES.md](CLASSES.md) · [UI-MAP.md](UI-MAP.md) · [DATA-SCHEMAS.md](DATA-SCHEMAS.md) — Attribute/Tag XREFs (Owner+Type), de-hashed OOP classes, ScreenGui->Remote map & data table schemas.\n"
         "6. [WORLD-TREE.md](WORLD-TREE.md) · [UI-TREE.md](UI-TREE.md) · [MECHANICS.md](MECHANICS.md) — Live Workspace archetypes, PlayerGui tree, attributes, prompts, keybinds & RunService loops.\n"
-        "7. [AGENT-QUICKSTART.md](AGENT-QUICKSTART.md) — 21-tool MCP server (`--mcp`), ready-to-copy `mcp-snippet.json`, & sub-150ms SQLite CLI (`--query`, `--polish`, `--inspect-bytecode`, `--diff`).\n"
+        "7. [AGENT-QUICKSTART.md](AGENT-QUICKSTART.md) — MCP server (`--mcp`), ready-to-copy `mcp-snippet.json`, & sub-150ms SQLite CLI (`--query`, `--polish`, `--inspect-bytecode`, `--diff`).\n"
         "8. [REMOTES.md](REMOTES.md) · [INDEX.md](INDEX.md) · [CHANGES.md](CHANGES.md) · [UNRESOLVED.md](UNRESOLVED.md).\n\n"
     )
     brain_lines = []

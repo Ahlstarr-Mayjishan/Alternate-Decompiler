@@ -62,10 +62,10 @@ payload schemas, handler signatures, and game mechanics into `_ref/`:
   ALL major AI coding agents (preserving existing servers): `.mcp.json` (Claude Code / Antigravity / OpenCode /
   Windsurf), `.cursor/mcp.json` (Cursor), `.vscode/mcp.json` (VS Code / Copilot / Cline), `.roo/mcp.json`
   (Roo Code), `AGENTS.md`, `CLAUDE.md`, and `_ref/mcp-config.json`.
-  - `potassium-rojo-tui.exe --mcp <converted-workspace>` (zero-dependency stdio MCP server: 20 compact-JSON tools,
+  - `potassium-rojo-tui.exe --mcp <converted-workspace>` (zero-dependency stdio MCP server: compact-JSON tools,
     4 prompts, every `_ref/*.md` as a resource; `get_feature_brief` is the one-shot feature lookup; hot-reloads in Live Mode
-    (`get_live_status`, `live:///live-diff.md`); tools include `get_ui_map`, `get_update_diff`, `render_subgraph`, `trace`,
-    `search`, `get_script`, `get_state_bus`, `get_classes`, `get_decompile_health`, `inspect_data_table`)
+    (`get_live_status`, `live:///live-diff.md`); main tools are `get_game_brain`, `get_feature_brief`, `get_protocol`,
+    `trace`, `search` and `get_script`; `tools/list` gives the full list)
   - `potassium-rojo-tui.exe --diff <old-workspace> <new-workspace> [--compact | --md]` (semantic patch/balance diff)
   - `potassium-rojo-tui.exe --convert --polish [--annotate-types] <input> <output>` (auto-polish + Hex-Rays param hints)
   - `potassium-rojo-tui.exe --setup-mcp <converted-workspace>` (refresh MCP paths after moving a folder)
