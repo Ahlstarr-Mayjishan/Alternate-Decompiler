@@ -506,7 +506,7 @@ test("maskText is idempotent and never rewrites its own placeholder", function()
 	eq(api.maskText(once), once)
 end)
 
-known("a name that contains another player's name is masked whole", function()
+local function containedNames()
 	-- With players "Bob" and "Bobby", masking "Bob" first turns "Bobby" into "<Account>by", which still shows the longer
 	-- name. Longer names have to be replaced first. Several pairs, because the order of `pairs` decides which one wins.
 	local api = fresh({
@@ -519,7 +519,15 @@ known("a name that contains another player's name is masked whole", function()
 	})
 	api.refreshPlayerNames()
 	eq(api.maskText("Bobby Maxwell Annabel Kaito"), "<Account> <Account> <Account> <Account>")
-end)
+end
+
+-- Master masks names in `pairs` order (a KNOWN bug there); PR #6 masks longer names first, so with its code this is a
+-- normal test that must pass.
+if fresh().playerIds ~= nil then
+	test("a name that contains another player's name is masked whole", containedNames)
+else
+	known("a name that contains another player's name is masked whole (fixed in PR #6)", containedNames)
+end
 
 test("maskedPath also masks names embedded in a segment", function()
 	local api, world = fresh({ players = { player("Bob", "Builder", 1) } })
