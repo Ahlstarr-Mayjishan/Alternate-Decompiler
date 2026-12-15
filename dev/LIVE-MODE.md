@@ -10,6 +10,7 @@ Potassium Live.luau  --file batches-->  potassium_live.py  --> out/gen-000001, g
 
 1. In the game, run `Roblox scripts/Potassium Live.luau` (options: `getgenv().__AHL_LIVE_OPTIONS = {Root="AHL Live/mygame", WebSocketUrl="ws://127.0.0.1:47831"}`).
    It writes a native-export folder under Potassium's `workspace/` (append-only `manifest.partial.jsonl`, `remotes.partial.jsonl`, `sources/<hash>.luau`).
+   The default `Root` is `AHL Live/<PlaceId>`, one folder per place. A rerun continues in it (`Resume`, default on): at start the agent rewrites the manifest as the latest rev per `liveId` of earlier runs, a script seen again keeps its old `liveId` (no decompile when its hash is unchanged), a changed one gets the next `rev`, and scripts not loaded this time stay. Sources are also reused by hash from `ReuseSourcesFrom` (default the Native Exporter folder `potassium_native_decompile_<PlaceId>`), so a script decompiled there is not decompiled again. `Resume=false` starts the folder empty; a `Root` with a timestamp gives the old one-folder-per-run behavior.
    Stop with `getgenv().__AHL_LIVE.Stop()`.
 2. In the TUI: select the live export folder and press `V` (starts/stops the receiver; the status bar shows `Live: generation N - ...`). The receiver is embedded in the exe and writes to `<folder>-live-out`. Or run it by hand:
    ```powershell
