@@ -13,6 +13,11 @@ pub enum LuauConst {
     Table(Vec<String>),
     Closure(u32),
     Vector(f64, f64, f64),
+    /// `LBC_CONSTANT_CLASS_SHAPE` (Luau Classes): class name and public member names.
+    Class {
+        name: String,
+        members: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -219,9 +224,41 @@ fn parse_single_proto(
                 }
                 LuauConst::Table(keys)
             }
+            // LBC_CONSTANT_INTEGER_DEPRECATED (v8)
             9 => LuauConst::Integer(r.read_i64()?),
             10 => {
-                // LBC_CONSTANT_VECTORD (v13+)
+                // LBC_CONSTANT_CLASS_SHAPE (v10+, Luau Classes). Layout follows
+                // BytecodeBuilder::writeClassShape / lvmload.cpp: class name constant,
+                // u8 private field count, u8 private method count, varint property count,
+                // varint method count, then one constant index per public property and
+                // per public method (private members carry no name entry).
+                let name_ki = r.read_varint()? as usize;
+                let private_fields = r.read_u8()? as usize;
+                let private_methods = r.read_u8()? as usize;
+                let num_props = r.read_varint()? as usize;
+                let num_methods = r.read_varint()? as usize;
+                let named = num_props.saturating_sub(private_fields)
+                    + num_methods.saturating_sub(private_methods);
+                if named > 1_000_000 {
+                    return Err(format!("Proto {index} class shape member count too large"));
+                }
+                let mut members = Vec::with_capacity(named.min(64));
+                for _ in 0..named {
+                    let ki = r.read_varint()? as usize;
+                    if members.len() < 64
+                        && let Some(LuauConst::String(s)) = constants.get(ki)
+                    {
+                        members.push(s.clone());
+                    }
+                }
+                let name = match constants.get(name_ki) {
+                    Some(LuauConst::String(s)) => s.clone(),
+                    _ => format!("k{name_ki}"),
+                };
+                LuauConst::Class { name, members }
+            }
+            11 => {
+                // LBC_CONSTANT_VECTORD (v13+): four little-endian f64 (x, y, z, w).
                 let x = r.read_f64()?;
                 let y = r.read_f64()?;
                 let z = r.read_f64()?;
@@ -363,4 +400,177 @@ pub fn parse_chunk(data: &[u8]) -> Result<LuauChunk, String> {
         protos,
         main_proto,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn varint(out: &mut Vec<u8>, mut v: u32) {
+        loop {
+            let byte = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(byte);
+                return;
+            }
+            out.push(byte | 0x80);
+        }
+    }
+
+    /// One proto body (no size prefix) with a single instruction and the given
+    /// pre-encoded constant table entries.
+    fn proto_bytes(version: u8, constants: &[Vec<u8>]) -> Vec<u8> {
+        let mut p = vec![2, 0, 0, 1]; // max_stack, num_params, nups, is_vararg
+        p.push(0); // flags (v4+)
+        varint(&mut p, 0); // typeinfo size (types_version 1..=3)
+        varint(&mut p, 1); // size_code
+        p.extend_from_slice(&0x0001_0016u32.to_le_bytes()); // RETURN-shaped word
+        varint(&mut p, constants.len() as u32);
+        for c in constants {
+            p.extend_from_slice(c);
+        }
+        varint(&mut p, 0); // child protos
+        varint(&mut p, 0); // line_defined
+        varint(&mut p, 0); // debug name
+        p.push(0); // no lineinfo
+        p.push(0); // no debuginfo
+        if version >= 11 {
+            varint(&mut p, 0); // empty feedback vector
+        }
+        p
+    }
+
+    fn chunk_bytes(version: u8, strings: &[&str], protos: &[Vec<u8>]) -> Vec<u8> {
+        let mut b = vec![version, 3]; // version, types_version 3
+        varint(&mut b, strings.len() as u32);
+        for s in strings {
+            varint(&mut b, s.len() as u32);
+            b.extend_from_slice(s.as_bytes());
+        }
+        b.push(0); // userdata remapping terminator (types_version 3)
+        varint(&mut b, protos.len() as u32);
+        for p in protos {
+            if version >= 12 {
+                varint(&mut b, p.len() as u32);
+            }
+            b.extend_from_slice(p);
+        }
+        varint(&mut b, 0); // main proto
+        b
+    }
+
+    fn k_string(idx: u32) -> Vec<u8> {
+        let mut c = vec![3];
+        varint(&mut c, idx);
+        c
+    }
+
+    fn k_number(v: f64) -> Vec<u8> {
+        let mut c = vec![2];
+        c.extend_from_slice(&v.to_le_bytes());
+        c
+    }
+
+    fn k_vectord(x: f64, y: f64, z: f64, w: f64) -> Vec<u8> {
+        let mut c = vec![11];
+        for v in [x, y, z, w] {
+            c.extend_from_slice(&v.to_le_bytes());
+        }
+        c
+    }
+
+    /// class Point { x, y, #secret; function len(); private static helper }
+    /// constants 0..=3 are the strings "Point", "x", "y", "len".
+    fn k_class_shape() -> Vec<u8> {
+        let mut c = vec![10];
+        varint(&mut c, 0); // class name -> K0
+        c.push(1); // private fields
+        c.push(1); // private methods
+        varint(&mut c, 3); // properties incl. private
+        varint(&mut c, 2); // methods incl. private
+        varint(&mut c, 1); // public property x
+        varint(&mut c, 2); // public property y
+        varint(&mut c, 3); // public method len
+        c
+    }
+
+    #[test]
+    fn tag_11_reads_double_precision_vector() {
+        let big = 1.0e300; // not representable as f32
+        let proto = proto_bytes(14, &[k_vectord(1.5, -2.25, big, 0.0), k_number(7.0)]);
+        let chunk = parse_chunk(&chunk_bytes(14, &[], &[proto])).unwrap();
+        assert_eq!(chunk.protos.len(), 1);
+        let k = &chunk.protos[0].constants;
+        assert_eq!(k.len(), 2);
+        match k[0] {
+            LuauConst::Vector(x, y, z) => {
+                assert_eq!((x, y, z), (1.5, -2.25, big));
+            }
+            ref other => panic!("expected vector, got {other:?}"),
+        }
+        assert!(matches!(k[1], LuauConst::Number(n) if n == 7.0));
+    }
+
+    #[test]
+    fn tag_10_reads_class_shape_and_stays_aligned() {
+        let proto = proto_bytes(
+            14,
+            &[
+                k_string(1),
+                k_string(2),
+                k_string(3),
+                k_string(4),
+                k_class_shape(),
+                k_number(42.0),
+            ],
+        );
+        let chunk = parse_chunk(&chunk_bytes(14, &["Point", "x", "y", "len"], &[proto])).unwrap();
+        assert_eq!(chunk.protos.len(), 1);
+        let k = &chunk.protos[0].constants;
+        assert_eq!(k.len(), 6);
+        match &k[4] {
+            LuauConst::Class { name, members } => {
+                assert_eq!(name, "Point");
+                assert_eq!(members, &["x", "y", "len"]);
+            }
+            other => panic!("expected class shape, got {other:?}"),
+        }
+        assert!(matches!(k[5], LuauConst::Number(n) if n == 42.0));
+    }
+
+    #[test]
+    fn class_shape_in_unprefixed_v10_chunk_keeps_next_proto() {
+        // v10 protos have no size prefix, so a misread constant would corrupt
+        // every proto after it.
+        let first = proto_bytes(
+            10,
+            &[
+                k_string(1),
+                k_string(2),
+                k_string(3),
+                k_string(4),
+                k_class_shape(),
+            ],
+        );
+        let second = proto_bytes(10, &[k_number(3.0)]);
+        let chunk = parse_chunk(&chunk_bytes(
+            10,
+            &["Point", "x", "y", "len"],
+            &[first, second],
+        ))
+        .unwrap();
+        assert_eq!(chunk.protos.len(), 2);
+        assert!(matches!(
+            chunk.protos[0].constants[4],
+            LuauConst::Class { .. }
+        ));
+        assert!(matches!(chunk.protos[1].constants[0], LuauConst::Number(n) if n == 3.0));
+    }
+
+    #[test]
+    fn unknown_constant_tag_is_an_error() {
+        let proto = proto_bytes(10, &[vec![12]]);
+        assert!(parse_chunk(&chunk_bytes(10, &[], &[proto])).is_err());
+    }
 }
