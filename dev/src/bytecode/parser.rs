@@ -323,6 +323,29 @@ fn parse_single_proto(
         }
     }
 
+    // Luau v11+ appends a feedback vector after the debug info (lvmload.cpp). From v12
+    // each proto is size-prefixed, so the caller skips this tail with the slice; v11 is
+    // not, so the tail must be consumed here or the next proto starts at the wrong byte.
+    if version == 11 {
+        let slots = r.read_varint()? as usize;
+        if slots > 4_000_000 {
+            return Err(format!("Proto {index} feedback vector too large"));
+        }
+        for _ in 0..slots {
+            match r.read_u8()? {
+                // LFT_CALLTARGET (pc) and LFT_CONSTRUCT (shape) each carry one varint.
+                0 | 1 => {
+                    let _ = r.read_varint()?;
+                }
+                other => {
+                    return Err(format!(
+                        "Unknown Luau feedback slot type {other} in proto {index}"
+                    ));
+                }
+            }
+        }
+    }
+
     Ok(LuauProto {
         index,
         max_stack,
@@ -338,6 +361,24 @@ fn parse_single_proto(
         local_names,
         upvalue_names,
     })
+}
+
+fn empty_proto(index: usize) -> LuauProto {
+    LuauProto {
+        index,
+        max_stack: 0,
+        num_params: 0,
+        nups: 0,
+        is_vararg: 0,
+        flags: 0,
+        line_defined: 0,
+        debug_name: None,
+        instructions: Vec::new(),
+        constants: Vec::new(),
+        child_protos: Vec::new(),
+        local_names: Vec::new(),
+        upvalue_names: Vec::new(),
+    }
 }
 
 /// Parses a raw Luau bytecode chunk (versions 3..=14).
@@ -380,9 +421,11 @@ pub fn parse_chunk(data: &[u8]) -> Result<LuauChunk, String> {
             let proto_size = r.read_varint()? as usize;
             let slice = r.read_bytes(proto_size)?;
             let mut pr = Reader::new(slice);
-            if let Ok(proto) = parse_single_proto(idx, version, types_version, &strings, &mut pr) {
-                protos.push(proto);
-            }
+            // A proto that fails to parse keeps its slot as an empty placeholder, so
+            // closure constants, child proto ids and main_proto still index the right proto.
+            let proto = parse_single_proto(idx, version, types_version, &strings, &mut pr)
+                .unwrap_or_else(|_| empty_proto(idx));
+            protos.push(proto);
         } else {
             let proto = parse_single_proto(idx, version, types_version, &strings, &mut r)?;
             protos.push(proto);
@@ -421,6 +464,12 @@ mod tests {
     /// One proto body (no size prefix) with a single instruction and the given
     /// pre-encoded constant table entries.
     fn proto_bytes(version: u8, constants: &[Vec<u8>]) -> Vec<u8> {
+        let tail = if version >= 11 { vec![0] } else { vec![] }; // empty feedback vector
+        proto_bytes_with_tail(constants, &tail)
+    }
+
+    /// Same as `proto_bytes`, with `tail` (feedback vector, cost) written after debug info.
+    fn proto_bytes_with_tail(constants: &[Vec<u8>], tail: &[u8]) -> Vec<u8> {
         let mut p = vec![2, 0, 0, 1]; // max_stack, num_params, nups, is_vararg
         p.push(0); // flags (v4+)
         varint(&mut p, 0); // typeinfo size (types_version 1..=3)
@@ -435,9 +484,7 @@ mod tests {
         varint(&mut p, 0); // debug name
         p.push(0); // no lineinfo
         p.push(0); // no debuginfo
-        if version >= 11 {
-            varint(&mut p, 0); // empty feedback vector
-        }
+        p.extend_from_slice(tail);
         p
     }
 
@@ -566,6 +613,37 @@ mod tests {
             LuauConst::Class { .. }
         ));
         assert!(matches!(chunk.protos[1].constants[0], LuauConst::Number(n) if n == 3.0));
+    }
+
+    #[test]
+    fn v11_feedback_vector_is_skipped_before_next_proto() {
+        // Two slots: LFT_CALLTARGET with pc 300 (two-byte varint), LFT_CONSTRUCT with shape 5.
+        let mut tail = Vec::new();
+        varint(&mut tail, 2);
+        tail.push(0);
+        varint(&mut tail, 300);
+        tail.push(1);
+        varint(&mut tail, 5);
+        let first = proto_bytes_with_tail(&[k_number(1.0)], &tail);
+        let second = proto_bytes(11, &[k_number(2.0)]);
+        let chunk = parse_chunk(&chunk_bytes(11, &[], &[first, second])).unwrap();
+        assert_eq!(chunk.protos.len(), 2);
+        assert!(matches!(chunk.protos[0].constants[0], LuauConst::Number(n) if n == 1.0));
+        assert!(matches!(chunk.protos[1].constants[0], LuauConst::Number(n) if n == 2.0));
+    }
+
+    #[test]
+    fn failed_size_prefixed_proto_keeps_its_slot() {
+        let good_a = proto_bytes(14, &[k_number(1.0)]);
+        let bad = proto_bytes(14, &[vec![12]]); // unknown constant tag
+        let good_b = proto_bytes(14, &[k_number(3.0)]);
+        let chunk = parse_chunk(&chunk_bytes(14, &[], &[good_a, bad, good_b])).unwrap();
+        assert_eq!(chunk.protos.len(), 3);
+        let indices: Vec<usize> = chunk.protos.iter().map(|p| p.index).collect();
+        assert_eq!(indices, [0, 1, 2]);
+        assert!(chunk.protos[1].instructions.is_empty());
+        assert!(chunk.protos[1].constants.is_empty());
+        assert!(matches!(chunk.protos[2].constants[0], LuauConst::Number(n) if n == 3.0));
     }
 
     #[test]
