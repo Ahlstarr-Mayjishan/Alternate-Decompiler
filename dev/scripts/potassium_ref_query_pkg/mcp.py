@@ -307,6 +307,28 @@ _CONSOLIDATED = {
     "search_scripts": "search(mode=text)",
     "get_script_dossier": "get_script(view=dossier)",
     "read_script_lines": "get_script(view=lines)",
+    "inspect_data_table": "get_script(view=data)",
+    "render_subgraph": "trace(mode=subgraph)",
+    "get_mechanics": "lookup(section=mechanics)",
+    "get_execution_flows": "lookup(section=flows)",
+    "get_state_bus": "lookup(section=state_bus)",
+    "get_classes": "lookup(section=classes)",
+    "get_ui_map": "lookup(section=ui)",
+    "get_interaction_surface": "lookup(section=surface)",
+    "get_runtime_snapshot": "lookup(section=runtime)",
+    "get_decompile_health": "lookup(section=health)",
+}
+
+# lookup(section=...) -> (legacy tool, its filter argument or None, its default limit)
+_LOOKUP_SECTIONS = {
+    "mechanics": ("get_mechanics", "category", 30),
+    "flows": ("get_execution_flows", None, 25),
+    "state_bus": ("get_state_bus", None, 30),
+    "classes": ("get_classes", None, 30),
+    "ui": ("get_ui_map", None, 30),
+    "surface": ("get_interaction_surface", "domain", 30),
+    "runtime": ("get_runtime_snapshot", "kind", 20),
+    "health": ("get_decompile_health", None, 30),
 }
 
 _COMPOSITE_TOOLS = [
@@ -326,11 +348,11 @@ _COMPOSITE_TOOLS = [
     },
     {
         "name": "trace",
-        "description": "Graph tracing. mode=dependencies: N-hop requires/requiredBy. mode=callers: deep remote callers. mode=impact: blast radius of changing a script. mode=path: shortest path from query to target.",
+        "description": "Graph tracing. mode=dependencies: N-hop requires/requiredBy. mode=callers: deep remote callers. mode=impact: blast radius of changing a script. mode=path: shortest path from query to target. mode=subgraph: N-hop neighborhood as compact arrows, Mermaid or JSON (format, max_nodes).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "mode": {"type": "string", "enum": ["dependencies", "callers", "impact", "path"], "default": "dependencies"},
+                "mode": {"type": "string", "enum": ["dependencies", "callers", "impact", "path", "subgraph"], "default": "dependencies"},
                 "query": {"type": "string", "description": "Script/remote name, logical path or id (source for mode=path)."},
                 "target": {"type": "string", "description": "mode=path only: destination.", "default": ""},
                 "depth": {"type": "integer", "default": 2},
@@ -338,6 +360,8 @@ _COMPOSITE_TOOLS = [
                 "max_hops": {"type": "integer", "default": 6},
                 "undirected": {"type": "boolean", "default": False},
                 "include_libraries": {"type": "boolean", "default": False},
+                "format": {"type": "string", "enum": ["compact", "mermaid", "json"], "description": "mode=subgraph only.", "default": "compact"},
+                "max_nodes": {"type": "integer", "description": "mode=subgraph only.", "default": 24},
             },
             "required": ["query"],
         },
@@ -358,19 +382,36 @@ _COMPOSITE_TOOLS = [
     },
     {
         "name": "get_script",
-        "description": "One script. view=dossier: structured summary (requires, remotes, exports, health, domain). view=lines: exact source line range.",
+        "description": "One script. view=dossier: structured summary (requires, remotes, exports, health, domain). view=lines: exact source line range. view=data: top-level key/value entries of a pure-data ModuleScript (key_filter, limit).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "view": {"type": "string", "enum": ["dossier", "lines"], "default": "dossier"},
+                "view": {"type": "string", "enum": ["dossier", "lines", "data"], "default": "dossier"},
                 "query": {"type": "string", "description": "Script name, logical path or id."},
                 "start_line": {"type": "integer", "default": 1},
                 "end_line": {"type": "integer", "default": 80},
+                "key_filter": {"type": "string", "description": "view=data only: substring filter on keys or scalar fields.", "default": ""},
+                "limit": {"type": "integer", "description": "view=data only: max entries (default 30).", "default": 30},
             },
             "required": ["query"],
         },
     },
 ]
+
+_COMPOSITE_TOOLS.append({
+    "name": "lookup",
+    "description": "Read one precomputed section of the game reference, filtered by query. section=mechanics: tags, attributes, keybinds, loops, signals, marketplace IDs, services, data tables (filter: that category). flows: execution flows. state_bus: attribute/tag writers, readers, listeners. classes: OOP metatable classes. ui: ScreenGui -> button -> script -> remote. surface: interaction surface (filter: domain). runtime: gameContext captured at export (filter: modules|config|attributes|connections|scripts|all). health: decompile coverage, provenance, low-readability scripts.",
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "section": {"type": "string", "enum": list(_LOOKUP_SECTIONS)},
+            "query": {"type": "string", "description": "Optional substring filter.", "default": ""},
+            "filter": {"type": "string", "description": "mechanics: category; surface: domain; runtime: kind. Ignored elsewhere.", "default": ""},
+            "limit": {"type": "integer", "description": "Max items (section default when omitted)."},
+        },
+        "required": ["section"],
+    },
+})
 
 _BRAIN_TOOLS = [
     {
@@ -462,14 +503,14 @@ _LIVE_TOOLS = [
 ]
 
 # Visible tools: everything not folded into a composite, plus the composites. Folded names stay callable (deprecated aliases).
-MCP_TOOLS = [t for t in _ALL_TOOLS if t["name"] not in _CONSOLIDATED] + _COMPOSITE_TOOLS + _BRAIN_TOOLS + _LIVE_TOOLS
+MCP_TOOLS = [t for t in _ALL_TOOLS + _COMPOSITE_TOOLS + _BRAIN_TOOLS + _LIVE_TOOLS if t["name"] not in _CONSOLIDATED]
 for _tool in MCP_TOOLS:
     _tool["annotations"] = {"readOnlyHint": True, "openWorldHint": _tool["name"].startswith("live_")}
 
 # Integer bounds mirror the clamps the index methods apply (default clamp 80/4/10/60; overrides below).
 _LIMIT_MAX_OVERRIDES = {
     "get_mechanics": 100, "get_execution_flows": 100, "get_feature_clusters": 100, "get_remote_protocol": 100,
-    "find_symbol": 100, "search_scripts": 100, "search": 100, "get_protocol": 100, "get_anti_cheat_map": 120,
+    "find_symbol": 100, "search_scripts": 100, "search": 100, "get_protocol": 100, "get_anti_cheat_map": 120, "lookup": 100,
 }
 _DEPTH_MAX_OVERRIDES = {"trace": 5, "analyze_impact": 5}
 _BOUND_DEFAULTS = {"limit": 80, "depth": 4, "max_hops": 10, "max_nodes": 60}
@@ -488,7 +529,7 @@ MAX_RESPONSE_BYTES = 24000
 # Heavy list-style tools accept budget_bytes (default 12000, 2000..60000) and shrink by value via index.fit_to_budget.
 _BUDGETED_TOOLS = frozenset({
     "get_mechanics", "get_state_bus", "get_ui_map", "get_interaction_surface", "get_protocol", "get_game_brain",
-    "get_remote_protocol", "get_packet_protocol",
+    "get_remote_protocol", "get_packet_protocol", "lookup",
 })
 for _tool in _ALL_TOOLS + _COMPOSITE_TOOLS:
     if _tool["name"] in _BUDGETED_TOOLS:
@@ -656,7 +697,20 @@ def _dispatch_tool(index: GameRefIndex, name: str, args: dict) -> dict:
     return data
 
 
+def _lookup_target(args: dict) -> tuple:
+    section = str(args.get("section", "") or "")
+    if section not in _LOOKUP_SECTIONS:
+        raise QueryError(f"Unknown lookup section: {section!r}; use one of: {', '.join(_LOOKUP_SECTIONS)}")
+    return _LOOKUP_SECTIONS[section]
+
+
 def _dispatch_tool_raw(index: GameRefIndex, name: str, args: dict) -> dict:
+    if name == "lookup":
+        legacy, filter_key, default_limit = _lookup_target(args)
+        largs = {"query": args.get("query", ""), "limit": args.get("limit", default_limit)}
+        if filter_key and str(args.get("filter", "") or ""):
+            largs[filter_key] = args.get("filter")
+        return _dispatch_legacy(index, legacy, largs)
     if name == "get_protocol":
         if str(args.get("kind", "remote")) == "packet":
             return _dispatch_legacy(index, "get_packet_protocol", {"query": args.get("query", ""), "direction": args.get("direction", ""), "limit": args.get("limit", 30)})
@@ -668,6 +722,8 @@ def _dispatch_tool_raw(index: GameRefIndex, name: str, args: dict) -> dict:
             return _dispatch_legacy(index, "find_remote_callers_deep", {"query": query, "depth": args.get("depth", 3)})
         if mode == "impact":
             return _dispatch_legacy(index, "analyze_impact", {"query": query, "depth": args.get("depth", 3), "direction": args.get("direction", "both"), "include_libraries": args.get("include_libraries", False)})
+        if mode == "subgraph":
+            return _dispatch_legacy(index, "render_subgraph", {"query": query, "depth": args.get("depth", 2), "format": args.get("format", "compact"), "max_nodes": args.get("max_nodes", 24), "include_libraries": args.get("include_libraries", False)})
         if mode == "path":
             return _dispatch_legacy(index, "find_shortest_path", {"source": query, "target": args.get("target", ""), "max_hops": args.get("max_hops", 6), "undirected": args.get("undirected", False)})
         if mode != "dependencies":
@@ -682,6 +738,8 @@ def _dispatch_tool_raw(index: GameRefIndex, name: str, args: dict) -> dict:
         return _dispatch_legacy(index, "find_symbol", {"query": args.get("query", ""), "limit": args.get("limit", 30)})
     if name == "get_script":
         view = str(args.get("view", "dossier"))
+        if view == "data":
+            return _dispatch_legacy(index, "inspect_data_table", {"script": args.get("query", ""), "key_filter": args.get("key_filter", ""), "limit": args.get("limit", 30)})
         if view == "lines":
             return _dispatch_legacy(index, "read_script_lines", {"script": args.get("query", ""), "start_line": args.get("start_line", 1), "end_line": args.get("end_line", 80)})
         if view != "dossier":
@@ -1139,7 +1197,7 @@ def _prompt_text(name: str, args: dict) -> str:
         ac_args = {"category": focus} if focus in {"kick", "property-watch", "property-compare", "movement-delta", "heartbeat-watchdog", "time-delta", "hook-trap", "log-watch", "instance-watch", "rate-limit"} else ({"query": focus} if focus else {})
         steps = [
             f"1. get_anti_cheat_map {_j(ac_args)} - findings with script:line evidence and serverValidators.",
-            '2. get_runtime_snapshot {"kind":"connections"} - which checks are actually connected at runtime.',
+            '2. lookup {"section":"runtime","filter":"connections"} - which checks are actually connected at runtime.',
             f"3. trace {_j({'mode': 'impact', 'query': '<each server validator>'})} - what each validator protects.",
             f"4. get_script {_j({'view': 'lines', 'query': '<finding script>', 'start_line': 1, 'end_line': 80})} around each cited line.",
             "5. Report per check: side, trigger, punishment, how a client could be affected; label unverified items.",

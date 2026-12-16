@@ -740,7 +740,7 @@ def render_interaction_surface_md(surface: dict, max_bytes: int = 9600) -> str:
         for line in items:
             candidate = line + "\n"
             if len((out + candidate).encode("utf-8")) > max_bytes - 48:
-                out += "- *(truncated for budget; query via `get_interaction_surface`)*\n"
+                out += "- *(truncated for budget; query via `lookup` section=surface)*\n"
                 break
             out += candidate
         out += "\n"
