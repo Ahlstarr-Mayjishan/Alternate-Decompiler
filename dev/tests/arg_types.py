@@ -278,6 +278,11 @@ class MutatedAndLoopTests(unittest.TestCase):
     def test_mutated_conflicting_kinds_unknown(self):
         self.assertEqual(types_of('local u = 1\nu = "x"\nR:FireServer(u)'), [None])
 
+    def test_function_statement_on_local_unknown(self):
+        # `function f() end` reassigns the local f: it must join the union, not be skipped (Wave 18 typed this "number")
+        self.assertEqual(types_of('local f = 1\nf = 2\nfunction f() end\nR:FireServer(f)'), [None])
+        self.assertEqual(types_of('local f = 1\nfunction f() end\nR:FireServer(f)'), [None])
+
     def test_nil_initialised_union(self):
         src = 'local u = nil\nif c then u = workspace.CurrentCamera end\nR:FireServer(u)'
         self.assertEqual(types_of(src), ["Instance:Camera|nil"])
