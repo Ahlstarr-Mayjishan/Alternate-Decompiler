@@ -21,6 +21,16 @@ Commands (stdout prints counts only, never source text or names):
     check  BYTECODE SOURCE                score one decompiled file
     pick   BYTECODE SOURCE [SOURCE...]    score several candidates, name the best
     export EXPORT_DIR [--alt NAME=DIR]... score a Native Exporter folder
+    folder BYTECODE_DIR --alt NAME=DIR... score a folder of .bin files (bench)
+
+Per-function ensemble: every result has a ``functions`` table with, for each
+original function, the winning candidate, its score, the runner-up, the margin,
+which candidates compile back exactly, and a confidence (high/medium/low/none).
+With ``--merge`` (``pick``, ``export``) or by default (``folder``), the best
+script is patched with each function that another candidate got right: the
+function's text is spliced in, captured locals are renamed to the base script's
+names, the whole script is recompiled, and the swap is kept only if the script
+score rises. So the merged source never scores below the best single candidate.
 
 ``export`` needs an export made with ``DumpBytecodeAlways = true`` so every
 script keeps its bytecode next to Potassium's source. ``--alt NAME=DIR`` adds
@@ -36,7 +46,13 @@ Usage:
     python -I dev/scripts/luau_roundtrip.py check  dump.bin decompiled.luau [--json out.json]
     python -I dev/scripts/luau_roundtrip.py pick   dump.bin a.luau b.luau [--names potassium,tovek]
     python -I dev/scripts/luau_roundtrip.py export EXPORT_DIR [--alt tovek=DIR] [--out roundtrip.json]
-        [--write-best OUT_DIR]
+        [--write-best OUT_DIR] [--merge]
+    python -I dev/scripts/luau_roundtrip.py pick   dump.bin a.luau b.luau --merge merged.luau
+    python -I dev/scripts/luau_roundtrip.py folder BC_DIR --alt tovek=DIR --alt fission=DIR
+        [--write-merged OUT_DIR] [--no-merge]
+
+``dev/scripts/roundtrip_bench.py`` runs ``folder`` on a ground-truth corpus and
+checks behaviour too; ``.github/workflows/roundtrip-ensemble.yml`` runs it in CI.
 """
 
 from __future__ import annotations
@@ -185,6 +201,7 @@ class Proto:
     name: str | None
     types: TypeInfo | None = None
     tokens: list[str] = field(default_factory=list)
+    upvalue_names: list[str] = field(default_factory=list)  # only with -g2 debug info
 
 
 @dataclass
@@ -310,11 +327,13 @@ def _parse_proto(r: Reader, index: int, version: int, types_version: int, string
         gap = r.u8()
         intervals = ((size_code - 1) >> gap) + 1 if size_code > 0 else 0
         r.skip(size_code + intervals * 4)
+    upvalue_names: list[str] = []
     if r.u8():  # debuginfo
         for _ in range(r.varint()):
             r.varint(), r.varint(), r.varint(), r.u8()
         for _ in range(r.varint()):
-            r.varint()
+            idx = r.varint()
+            upvalue_names.append(strings[idx - 1].decode("utf-8", "replace") if 0 < idx <= len(strings) else "")
     if version >= 11:
         for _ in range(r.varint()):
             if r.u8() in (LFT_CALLTARGET, LFT_CONSTRUCT):
@@ -323,7 +342,7 @@ def _parse_proto(r: Reader, index: int, version: int, types_version: int, string
                 raise DecodeError("unknown feedback slot kind")
     if version >= 12 and flags & LPF_INLINABLE:
         r.varint(max_bytes=10)
-    return Proto(index, num_params, nups, is_vararg, code, consts, children, line, name, types)
+    return Proto(index, num_params, nups, is_vararg, code, consts, children, line, name, types, upvalue_names=upvalue_names)
 
 
 def parse(data: bytes, roblox_encoded: bool | None = None) -> Chunk:
@@ -579,7 +598,7 @@ def compare(orig: Chunk, cand: Chunk) -> dict:
             return
         cp = cand.protos[ci]
         total, detail = score_pair(op, cp)
-        record.update(score=round(total, 4), candidateLine=cp.line, **detail)
+        record.update(score=round(total, 4), candidateLine=cp.line, candidateIndex=ci, **detail)
         functions.append(record)
         for o_child, c_child in _align(op.children, cp.children, orig, cand):
             walk(o_child, c_child, depth + 1)
@@ -629,14 +648,14 @@ def find_compiler(explicit: str | None = None) -> Path:
     raise CompilerMissing("luau-compile not found (use --luau-compile or LUAU_COMPILE)")
 
 
-def compile_source(compiler: Path, source: bytes, level: int) -> tuple[bytes | None, str | None]:
+def compile_source(compiler: Path, source: bytes, level: int, debug: int = 1) -> tuple[bytes | None, str | None]:
     """Return (bytecode, error). Compile errors come back as bytecode version 0 plus a message."""
     with tempfile.TemporaryDirectory(prefix="roundtrip-") as tmp:
         path = Path(tmp) / "candidate.luau"
         path.write_bytes(source)
         try:
             run = subprocess.run(
-                [str(compiler), "--binary", f"-O{level}", "-g1", str(path)],
+                [str(compiler), "--binary", f"-O{level}", f"-g{debug}", str(path)],
                 capture_output=True,
                 timeout=COMPILE_TIMEOUT_S,
                 check=False,
@@ -678,29 +697,286 @@ def check_source(orig: Chunk, compiler: Path, source: bytes) -> dict:
     return best
 
 
-def pick(orig: Chunk, compiler: Path, candidates: list[tuple[str, bytes]]) -> dict:
-    """Score candidates; the best script score wins, ties keep the earlier candidate."""
+def pick(orig: Chunk, compiler: Path, candidates: list[tuple[str, bytes]], merge: bool = False) -> dict:
+    """Score candidates; the best script score wins, ties keep the earlier candidate.
+
+    ``functions`` says, for every original function, which candidate matched it
+    best and how sure that is. With ``merge`` the best script is also patched
+    with better functions from the others (see ``merge_functions``).
+    """
     results = []
     for name, source in candidates:
         res = check_source(orig, compiler, source)
         res["candidate"] = name
         results.append(res)
     best = max(range(len(results)), key=lambda i: (results[i]["score"], -i)) if results else None
-    # Per-function winners: which candidate matched each original function best.
-    winners: Counter = Counter()
-    if results:
-        by_index: dict[int, list[tuple[float, int]]] = {}
-        for ci, res in enumerate(results):
-            for f in res["functions"]:
-                by_index.setdefault(f["index"], []).append((f["score"], -ci))
-        for scores in by_index.values():
-            top = max(scores)
-            winners[results[-top[1]]["candidate"]] += 1
-    return {
+    table = function_table(results)
+    out = {
         "best": results[best]["candidate"] if best is not None else None,
         "bestScore": results[best]["score"] if best is not None else None,
-        "functionWinners": dict(winners),
+        "functionWinners": dict(Counter(f["winner"] for f in table if f["winner"])),
+        "functions": table,
         "candidates": results,
+    }
+    if merge and best is not None and len(results) > 1:
+        out["merged"] = merge_functions(orig, compiler, candidates, results, best, table)
+    return out
+
+
+# --------------------------------------------------------------------------- per-function ensemble
+#
+# Several decompilers often get different functions of one script right. The
+# round-trip score says, per function, whose output compiles back to the same
+# bytecode. ``function_table`` records that choice; ``merge_functions`` builds
+# one source from it: start from the best whole script, swap in a better
+# function body from another decompiler, recompile, and keep the swap only if
+# the whole script now scores higher. A swap that breaks anything is undone, so
+# the merged script never scores below the best single candidate.
+
+MIN_GAIN = 0.001  # a function must beat the current one by this much to be tried
+MERGE_MAX_TRIES = 200  # bound per script; each try is two compiles
+
+_lexer = None
+
+
+def _lex(text: str):
+    """The repo's Luau lexer (potassium_ref_pkg/luau_parser.py), loaded without the package."""
+    global _lexer
+    if _lexer is None:
+        import importlib.util
+
+        path = Path(__file__).resolve().parent / "potassium_ref_pkg" / "luau_parser.py"
+        spec = importlib.util.spec_from_file_location("_roundtrip_luau_lexer", path)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod  # dataclasses look the module up while building Token
+        spec.loader.exec_module(mod)
+        _lexer = mod
+    return _lexer.lex(text)
+
+
+def confidence(score: float, agree: int) -> str:
+    """high: compiles back to the same bytecode (and another decompiler agrees, or nothing better exists);
+    medium: close; low: differs; none: far or nothing compiled."""
+    if score >= EXACT:
+        return "high"
+    if score >= CLOSE:
+        return "medium"
+    if score >= DIFFERS:
+        return "low"
+    return "none"
+
+
+def function_table(results: list[dict]) -> list[dict]:
+    """One row per original function: winner, its score, runner-up, margin, who else is exact."""
+    rows: dict[int, dict] = {}
+    scores: dict[int, list[tuple[float, int]]] = {}
+    for ci, res in enumerate(results):
+        for f in res["functions"]:
+            rows.setdefault(f["index"], {k: f.get(k) for k in ("index", "name", "line", "weight")})
+            scores.setdefault(f["index"], []).append((f["score"], -ci))
+    table = []
+    for index in sorted(rows):
+        ranked = sorted(scores[index], reverse=True)
+        top_score, top_ci = ranked[0]
+        row = dict(rows[index])
+        agree = [results[-ci]["candidate"] for sc, ci in ranked if sc >= EXACT]
+        row.update(
+            winner=results[-top_ci]["candidate"] if top_score > 0 else None,
+            score=top_score,
+            runnerUp=results[-ranked[1][1]]["candidate"] if len(ranked) > 1 else None,
+            runnerUpScore=ranked[1][0] if len(ranked) > 1 else None,
+            margin=round(top_score - ranked[1][0], 4) if len(ranked) > 1 else None,
+            exactBy=agree,
+            confidence=confidence(top_score, len(agree)),
+        )
+        table.append(row)
+    return table
+
+
+_OPENERS = {"function", "if", "do"}  # `while`/`for` open with their `do`, `if` with `if`
+
+
+def function_spans(text: str) -> list[tuple[int, int]] | None:
+    """(start of the parameter list, end of the matching ``end``) for every ``function``, in source order."""
+    try:
+        tokens = [t for t in _lex(text) if t.kind not in ("comment",)]
+    except Exception:  # SyntaxIssue or anything odd: no spans, no merge
+        return None
+    spans: list[list[int] | None] = []
+    stack: list[int | None] = []  # index into spans for `function`, None for other blocks
+    pending_fn: list[int] = []  # spans waiting for their "("
+    for tok in tokens:
+        if tok.kind == "name" or tok.kind == "keyword" or tok.kind == "symbol" or tok.kind == "op":
+            syn = tok.syntax
+        else:
+            continue
+        if syn == "function":
+            spans.append(None)
+            pending_fn.append(len(spans) - 1)
+            stack.append(len(spans) - 1)
+        elif syn == "(" and pending_fn:
+            i = pending_fn.pop()
+            spans[i] = [tok.start, -1]
+        elif syn in ("if", "do"):
+            stack.append(None)
+        elif syn == "repeat":
+            stack.append(-1)
+        elif syn == "until":
+            if not stack or stack.pop() != -1:
+                return None
+        elif syn == "end":
+            if not stack:
+                return None
+            top = stack.pop()
+            if top == -1:
+                return None
+            if top is not None:
+                if spans[top] is None:
+                    return None
+                spans[top][1] = tok.end
+    if stack or pending_fn or any(sp is None or sp[1] < 0 for sp in spans):
+        return None
+    return [(a, b) for a, b in spans]
+
+
+def _preorder(chunk: Chunk) -> list[int]:
+    """Proto indices in source order, main excluded (children lists keep source order)."""
+    out: list[int] = []
+    seen: set[int] = set()
+
+    def walk(i: int, depth: int) -> None:
+        for child in chunk.protos[i].children:
+            if child in seen or depth > 200:
+                continue
+            seen.add(child)
+            out.append(child)
+            walk(child, depth + 1)
+
+    walk(chunk.main, 0)
+    return out
+
+
+@dataclass
+class _Layout:
+    """Where each original function lives in one candidate's text."""
+
+    text: str
+    span: dict[int, tuple[int, int]]  # original function index -> text span
+    upvalues: dict[int, list[str]]  # original function index -> upvalue names in this text
+
+
+def _layout(orig: Chunk, compiler: Path, source: bytes) -> _Layout | None:
+    text = source.decode("utf-8", "replace")
+    spans = function_spans(text)
+    if spans is None:
+        return None
+    binary, _ = compile_source(compiler, source, 0, debug=2)  # -O0 keeps constant locals as upvalues
+    if binary is None:
+        return None
+    try:
+        cand = parse(binary, roblox_encoded=False)
+    except DecodeError:
+        return None
+    order = _preorder(cand)
+    if len(order) != len(spans):
+        return None  # the compiler folded or dropped a function; no safe mapping
+    at = {proto: spans[k] for k, proto in enumerate(order)}
+    span, ups = {}, {}
+    for f in compare(orig, cand)["functions"]:
+        ci = f.get("candidateIndex")
+        if ci is not None and ci in at:
+            span[f["index"]] = at[ci]
+            ups[f["index"]] = cand.protos[ci].upvalue_names
+    return _Layout(text, span, ups)
+
+
+def _rename(body: str, mapping: dict[str, str]) -> str:
+    """Rename free uses of ``mapping`` keys in ``body``; field names after ``.``/``:`` stay."""
+    if not mapping:
+        return body
+    try:
+        tokens = _lex(body)
+    except Exception:
+        return body
+    out, last, prev = [], 0, None
+    for tok in tokens:
+        if tok.kind == "name" and tok.value in mapping and (prev is None or prev.syntax not in (".", ":", "::")):
+            out.append(body[last : tok.start])
+            out.append(mapping[tok.value])
+            last = tok.end
+        if tok.kind != "comment":
+            prev = tok
+    out.append(body[last:])
+    return "".join(out)
+
+
+def _splice(base: _Layout, alt: _Layout, index: int) -> str | None:
+    """Base text with function ``index``'s parameters and body taken from ``alt``."""
+    if index not in base.span or index not in alt.span:
+        return None
+    b0, b1 = base.span[index]
+    a0, a1 = alt.span[index]
+    body = alt.text[a0:a1]
+    old, new = alt.upvalues.get(index, []), base.upvalues.get(index, [])
+    if len(old) == len(new):
+        body = _rename(body, {o: n for o, n in zip(old, new) if o and n and o != n})
+    return base.text[:b0] + body + base.text[b1:]
+
+
+def merge_functions(
+    orig: Chunk, compiler: Path, candidates: list[tuple[str, bytes]], results: list[dict], best: int, table: list[dict]
+) -> dict:
+    """Patch the best script with better-scoring functions from the other candidates."""
+    current = results[best]
+    if current.get("error"):
+        return {"score": current["score"], "base": current["candidate"], "swapped": {}, "tried": 0, "source": None}
+    base_src = candidates[best][1]
+    base = _layout(orig, compiler, base_src)
+    alts: dict[int, _Layout | None] = {}
+    swapped: Counter = Counter()
+    tried = 0
+    if base is not None:
+        cur_scores = {f["index"]: f["score"] for f in current["functions"]}
+        for index in _preorder(orig):  # source order: a parent is tried before its children
+            if tried >= MERGE_MAX_TRIES:
+                break
+            here = cur_scores.get(index, 0.0)
+            # best other candidate for this function
+            best_other = None
+            for ci, res in enumerate(results):
+                f = next((x for x in res["functions"] if x["index"] == index), None)
+                if f and not res.get("error") and f["score"] > here + MIN_GAIN:
+                    if best_other is None or f["score"] > best_other[1]:
+                        best_other = (ci, f["score"])
+            if best_other is None:
+                continue
+            ci = best_other[0]
+            if ci not in alts:
+                alts[ci] = _layout(orig, compiler, candidates[ci][1])
+            if alts[ci] is None:
+                continue
+            text = _splice(base, alts[ci], index)
+            if text is None:
+                continue
+            tried += 1
+            res = check_source(orig, compiler, text.encode("utf-8"))
+            if res.get("error") or res["score"] <= current["score"] + 1e-6:
+                continue
+            new_base = _layout(orig, compiler, text.encode("utf-8"))
+            if new_base is None:
+                continue
+            base, current = new_base, res
+            cur_scores = {f["index"]: f["score"] for f in current["functions"]}
+            swapped[results[ci]["candidate"]] += 1
+    merged_source = base.text.encode("utf-8") if swapped and base is not None else None
+    return {
+        "score": current["score"],
+        "base": results[best]["candidate"],
+        "swapped": dict(swapped),
+        "tried": tried,
+        "counts": current["counts"],
+        "functions": current["functions"] if swapped else None,
+        "source": merged_source,
     }
 
 
@@ -738,8 +1014,64 @@ def _inside(root: Path, relative: str | None) -> Path | None:
     return path if path.is_file() else None
 
 
-def score_export(root: Path, compiler: Path, alts: list[tuple[str, Path]], progress=None) -> dict:
+def _tally(totals: Counter, result: dict) -> None:
+    """Add one script's per-function and merge numbers to ``totals``."""
+    totals["scored"] += 1
+    totals["best:" + bucket(result["bestScore"] or 0.0)] += 1
+    for row in result["functions"]:
+        totals["fn:total"] += 1
+        if row["winner"] and row["margin"] == 0:
+            totals["fn:tie"] += 1  # first candidate keeps it, but nobody "won"
+        elif row["winner"]:
+            totals["fn:win:" + row["winner"]] += 1
+        for name in row["exactBy"]:
+            totals["fn:exact:" + name] += 1
+        if len(row["exactBy"]) == 1:
+            totals["fn:onlyExact:" + row["exactBy"][0]] += 1
+        if not row["exactBy"]:
+            totals["fn:noneExact"] += 1
+        if row["score"] < DIFFERS:
+            totals["fn:allFar"] += 1
+    merged = result.get("merged")
+    if merged and merged.get("swapped"):
+        totals["merged:improvedScripts"] += 1
+        totals["merged:functionsSwapped"] += sum(merged["swapped"].values())
+    final = merged["score"] if merged else result["bestScore"] or 0.0
+    totals["final:" + bucket(final)] += 1
+
+
+def _script_entry(result: dict) -> tuple[dict, bytes | None]:
+    entry = {
+        "best": result["best"],
+        "bestScore": result["bestScore"],
+        "functionWinners": result["functionWinners"],
+        "functions": result["functions"],
+        "candidates": [
+            {
+                "candidate": c["candidate"],
+                "score": c["score"],
+                "error": c.get("error"),
+                "optLevel": c.get("optLevel"),
+                "counts": c["counts"],
+                "functions": c["functions"],
+            }
+            for c in result["candidates"]
+        ],
+    }
+    source = None
+    merged = result.get("merged")
+    if merged:
+        source = merged.get("source")
+        entry["merged"] = {k: merged.get(k) for k in ("score", "base", "swapped", "tried", "counts", "functions")}
+    return entry, source
+
+
+def score_export(
+    root: Path, compiler: Path, alts: list[tuple[str, Path]], progress=None, merge: bool = False
+) -> tuple[dict, dict[str, bytes]]:
+    """Score every script of an export. Returns the report and, with ``merge``, merged sources by robloxPath."""
     scripts = []
+    merged_sources: dict[str, bytes] = {}
     totals = Counter()
     for n, rec in enumerate(_read_manifest(root)):
         bc_path = _inside(root, rec.get("bytecodeFile"))
@@ -755,48 +1087,83 @@ def score_export(root: Path, compiler: Path, alts: list[tuple[str, Path]], progr
         src = _inside(root, rec.get("sourceFile"))
         if src is not None:
             candidates.append((rec.get("decompiler") or "potassium", src.read_bytes()))
-        stem = bc_path.stem
-        for name, folder in alts:
-            for ext in (".luau", ".lua"):
-                alt = folder / f"{stem}{ext}"
-                if alt.is_file():
-                    candidates.append((name, alt.read_bytes()))
-                    break
+        candidates.extend(_alt_sources(alts, bc_path.stem))
         if not candidates:
             totals["noCandidate"] += 1
             continue
-        result = pick(orig, compiler, candidates)
-        entry = {
-            "robloxPath": rec.get("robloxPath"),
-            "bytecodeFile": rec.get("bytecodeFile"),
-            "sourceFile": rec.get("sourceFile"),
-            "best": result["best"],
-            "bestScore": result["bestScore"],
-            "functionWinners": result["functionWinners"],
-            "candidates": [
-                {
-                    "candidate": c["candidate"],
-                    "score": c["score"],
-                    "error": c.get("error"),
-                    "optLevel": c.get("optLevel"),
-                    "counts": c["counts"],
-                    "functions": c["functions"],
-                }
-                for c in result["candidates"]
-            ],
-        }
+        result = pick(orig, compiler, candidates, merge=merge)
+        entry, merged_source = _script_entry(result)
+        entry = {"robloxPath": rec.get("robloxPath"), "bytecodeFile": rec.get("bytecodeFile"),
+                 "sourceFile": rec.get("sourceFile"), **entry}  # fmt: skip
+        if merged_source is not None and rec.get("robloxPath"):
+            merged_sources[rec["robloxPath"]] = merged_source
         scripts.append(entry)
-        totals["scored"] += 1
-        totals["best:" + bucket(result["bestScore"] or 0.0)] += 1
+        _tally(totals, result)
         if result["best"] and src is not None and result["best"] != candidates[0][0]:
             totals["altBeatsPrimary"] += 1
         if progress and n % 50 == 0:
             progress(n)
+    return {"schema": SCHEMA, "totals": dict(sorted(totals.items())), "scripts": scripts}, merged_sources
+
+
+def _alt_sources(alts: list[tuple[str, Path]], stem: str) -> list[tuple[str, bytes]]:
+    out = []
+    for name, folder in alts:
+        for ext in (".luau", ".lua"):
+            alt = folder / f"{stem}{ext}"
+            if alt.is_file():
+                out.append((name, alt.read_bytes()))
+                break
+    return out
+
+
+BYTECODE_SUFFIXES = (".bin", ".luauc", ".bytecode")
+
+
+def score_folder(
+    folder: Path, compiler: Path, alts: list[tuple[str, Path]], merge: bool = True, out: Path | None = None
+) -> dict:
+    """Bench mode: every bytecode file in ``folder`` against same-stem sources from each ``--alt`` folder.
+
+    No source names or text are printed or stored, only scores. With ``out``,
+    the merged sources are written there as ``<stem>.luau``.
+    """
+    totals = Counter()
+    scripts = []
+    for bc_path in sorted(p for p in folder.iterdir() if p.suffix in BYTECODE_SUFFIXES and p.is_file()):
+        try:
+            orig = parse(bc_path.read_bytes())
+        except DecodeError:
+            totals["unreadableBytecode"] += 1
+            continue
+        candidates = _alt_sources(alts, bc_path.stem)
+        missing = [name for name, _ in alts if name not in {c[0] for c in candidates}]
+        for name in missing:
+            totals["noOutput:" + name] += 1
+        if not candidates:
+            totals["noCandidate"] += 1
+            continue
+        result = pick(orig, compiler, candidates, merge=merge)
+        entry, merged_source = _script_entry(result)
+        scripts.append({"bytecode": bc_path.name, **entry})
+        _tally(totals, result)
+        totals["scriptWin:" + (result["best"] or "none")] += 1
+        if out is not None:
+            out.mkdir(parents=True, exist_ok=True)
+            best_source = merged_source or dict(candidates).get(result["best"])
+            if best_source is not None:
+                (out / f"{bc_path.stem}.luau").write_bytes(best_source)
     return {"schema": SCHEMA, "totals": dict(sorted(totals.items())), "scripts": scripts}
 
 
-def write_best(root: Path, report: dict, alts: list[tuple[str, Path]], out: Path) -> int:
-    """Copy the export to ``out`` with each script pointed at its best-scoring source."""
+def write_best(
+    root: Path, report: dict, alts: list[tuple[str, Path]], out: Path, merged: dict[str, bytes] | None = None
+) -> int:
+    """Copy the export to ``out`` with each script pointed at its best-scoring source.
+
+    A merged source (best script patched with better functions) wins over every
+    single candidate, because it only exists when it scored higher.
+    """
     if out.exists() and any(out.iterdir()):
         raise SystemExit(f"{out} is not empty")
     alt_dirs = dict(alts)
@@ -818,7 +1185,17 @@ def write_best(root: Path, report: dict, alts: list[tuple[str, Path]], out: Path
                     shutil.copy2(src, dst)
         entry = best_by_path.get(rec.get("robloxPath"))
         winner = entry and entry["best"]
-        if winner and winner in alt_dirs and entry["bytecodeFile"]:
+        merged_source = (merged or {}).get(rec.get("robloxPath"))
+        if merged_source is not None and entry and entry.get("bytecodeFile"):
+            stem = Path(entry["bytecodeFile"]).stem
+            rel = f"sources/roundtrip-merged/{stem}.luau"
+            (out / rel).parent.mkdir(parents=True, exist_ok=True)
+            (out / rel).write_bytes(merged_source)
+            rec["sourceFile"] = rel
+            rec["status"] = "decompiled"
+            rec["decompiler"] = "merged:" + "+".join([entry["merged"]["base"], *sorted(entry["merged"]["swapped"])])
+            changed += 1
+        elif winner and winner in alt_dirs and entry["bytecodeFile"]:
             stem = Path(entry["bytecodeFile"]).stem
             for ext in (".luau", ".lua"):
                 alt = alt_dirs[winner] / f"{stem}{ext}"
@@ -861,11 +1238,19 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("sources", type=Path, nargs="+")
     p.add_argument("--names", help="comma-separated candidate names")
     p.add_argument("--json", type=Path)
+    p.add_argument("--merge", type=Path, metavar="OUT.luau", help="write the best script patched with better functions")
     e = sub.add_parser("export")
     e.add_argument("root", type=Path)
     e.add_argument("--alt", action="append", default=[], metavar="NAME=DIR")
     e.add_argument("--out", type=Path, help="report path (default EXPORT_DIR/roundtrip.json)")
     e.add_argument("--write-best", type=Path, metavar="OUT_DIR")
+    e.add_argument("--merge", action="store_true", help="also patch each best script with better functions")
+    f = sub.add_parser("folder")
+    f.add_argument("root", type=Path, help="folder of bytecode files (.bin, .luauc, .bytecode)")
+    f.add_argument("--alt", action="append", default=[], metavar="NAME=DIR")
+    f.add_argument("--out", type=Path, help="report path (default ROOT/roundtrip-folder.json)")
+    f.add_argument("--write-merged", type=Path, metavar="OUT_DIR", help="write the chosen source per file")
+    f.add_argument("--no-merge", action="store_true")
     args = ap.parse_args(argv)
 
     try:
@@ -888,11 +1273,23 @@ def main(argv: list[str] | None = None) -> int:
             if len(names) != len(args.sources):
                 print("--names must name every source", file=sys.stderr)
                 return 2
-            result = pick(orig, compiler, [(n, s.read_bytes()) for n, s in zip(names, args.sources)])
+            result = pick(
+                orig, compiler, [(n, s.read_bytes()) for n, s in zip(names, args.sources)], merge=bool(args.merge)
+            )
             for cand in result["candidates"]:
                 _print_counts(cand["candidate"], cand)
             print(f"best: {result['best']}  function winners: {result['functionWinners']}")
+            merged = result.get("merged")
+            if args.merge and merged:
+                source = merged.pop("source")
+                if source is not None:
+                    args.merge.write_bytes(source)
+                    print(f"merged: score {merged['score']:.3f}  functions swapped in: {merged['swapped']}")
+                else:
+                    print("merged: no function swap raised the score; nothing written")
         if args.json:
+            if isinstance(result.get("merged"), dict):
+                result["merged"].pop("source", None)
             args.json.write_text(json.dumps(result, indent=1, ensure_ascii=False), "utf-8")
         return 0
 
@@ -903,7 +1300,19 @@ def main(argv: list[str] | None = None) -> int:
             print(f"--alt {item!r}: expected NAME=EXISTING_DIR", file=sys.stderr)
             return 2
         alts.append((name, Path(folder)))
-    report = score_export(args.root, compiler, alts, progress=lambda n: print(f"  {n} scripts...", file=sys.stderr))
+    if args.cmd == "folder":
+        if not alts:
+            print("folder needs at least one --alt NAME=DIR", file=sys.stderr)
+            return 2
+        report = score_folder(args.root, compiler, alts, merge=not args.no_merge, out=args.write_merged)
+        out = args.out or args.root / "roundtrip-folder.json"
+        out.write_text(json.dumps(report, indent=1, ensure_ascii=False), "utf-8")
+        for key, value in report["totals"].items():
+            print(f"{key}: {value}")
+        return 0
+    report, merged = score_export(
+        args.root, compiler, alts, progress=lambda n: print(f"  {n} scripts...", file=sys.stderr), merge=args.merge
+    )
     out = args.out or args.root / "roundtrip.json"
     out.write_text(json.dumps(report, indent=1, ensure_ascii=False), "utf-8")
     for key, value in report["totals"].items():
@@ -911,7 +1320,7 @@ def main(argv: list[str] | None = None) -> int:
     if not report["scripts"] and report["totals"].get("noBytecode"):
         print("no script kept its bytecode: export again with DumpBytecodeAlways = true")
     if args.write_best:
-        changed = write_best(args.root, report, alts, args.write_best)
+        changed = write_best(args.root, report, alts, args.write_best, merged)
         print(f"wrote {args.write_best} ({changed} scripts switched to another decompiler)")
     return 0
 

@@ -1,0 +1,182 @@
+"""Measure the per-function ensemble of luau_roundtrip.py on a ground-truth corpus.
+
+For every corpus file: run it with ``luau`` for the expected result, compile it
+at -O0/-O1/-O2, decompile each bytecode with every decompiler found under
+``--bin`` (same layout and ``decompilers.json`` as ``dev/bench``), then
+
+* score each decompiler's output with the round-trip check, per function;
+* build the ensemble source (best script, better functions swapped in);
+* run every output and the ensemble with ``luau`` and compare exit code and stdout
+  with the original, so a round-trip score is checked against real behaviour.
+
+Prints a Markdown table; ``--json`` keeps the numbers. Counts only, no source.
+
+Usage:
+    python -I dev/scripts/roundtrip_bench.py --bench-dir dev/bench --bin BIN \\
+        --luau BIN/luau/luau --luau-compile BIN/luau/luau-compile \\
+        --only tovek,fission --corpus dev/bench/corpus [--corpus conformance] [--json out.json]
+
+functionsWon counts functions where that decompiler scored strictly highest;
+ties are counted once as "tied".
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import luau_roundtrip as rt  # noqa: E402
+
+
+def _load_bench(bench_dir: Path):
+    spec = importlib.util.spec_from_file_location("decompiler_bench", bench_dir / "decompiler_bench.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--bench-dir", type=Path, required=True, help="folder with decompiler_bench.py and decompilers.json")
+    ap.add_argument("--bin", type=Path, required=True)
+    ap.add_argument("--luau", required=True)
+    ap.add_argument("--luau-compile", required=True)
+    ap.add_argument("--only", help="comma-separated decompiler names (order = tie order)")
+    ap.add_argument("--corpus", type=Path, action="append", required=True)
+    ap.add_argument("--opt", default="1,2", help="Roblox ships -O1/-O2; the check recompiles at those")
+    ap.add_argument("--timeout", type=float, default=10.0)
+    ap.add_argument("--run-timeout", type=float, default=5.0)
+    ap.add_argument("--jobs", type=int, default=4)
+    ap.add_argument("--json", type=Path)
+    ap.add_argument("--md", type=Path)
+    args = ap.parse_args(argv)
+
+    bench = _load_bench(args.bench_dir)
+    only = args.only.split(",") if args.only else None
+    tools, missing = bench.load_tools(args.bench_dir / "decompilers.json", args.bin, set(only) if only else None)
+    if only:
+        tools.sort(key=lambda t: only.index(t.name))
+    if not tools:
+        print("no decompiler binaries found", file=sys.stderr)
+        return 2
+    compiler = Path(args.luau_compile)
+    work = Path(tempfile.mkdtemp(prefix="rtbench_"))
+    bc_dir = work / "bc"
+    bc_dir.mkdir()
+
+    # 1. expected behaviour and bytecode
+    cases: dict[str, tuple[str, tuple[int, bytes]]] = {}  # stem -> (file name to run as, expected)
+    for d in args.corpus:
+        for src in sorted(d.glob("*.luau")):
+            exp_dir = work / "expected" / d.name
+            exp_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy(src, exp_dir / src.name)
+            expected = bench.run_script(args.luau, exp_dir, src.name, args.run_timeout)
+            if expected is None or expected[0] != 0:
+                continue
+            for o in (int(x) for x in args.opt.split(",")):
+                proc = subprocess.run([args.luau_compile, "--binary", f"-O{o}", "-g1", str(src)], capture_output=True, check=False)
+                if proc.returncode != 0 or not proc.stdout or proc.stdout[0] == 0:
+                    continue
+                stem = f"{d.name}__O{o}__{src.stem}"
+                (bc_dir / f"{stem}.bin").write_bytes(proc.stdout)
+                cases[stem] = (src.name, expected)
+    print(f"{len(cases)} bytecode cases, decompilers: {[t.name for t in tools]}, missing: {missing}", file=sys.stderr)
+
+    # 2. decompile
+    alts = []
+    for tool in tools:
+        out_dir = work / "out" / tool.name
+        out_dir.mkdir(parents=True)
+
+        def one(stem: str, tool=tool, out_dir=out_dir) -> None:
+            out = out_dir / f"{stem}.luau"
+            r = bench.run_tool(tool, bc_dir / f"{stem}.bin", out, args.timeout)
+            if not r.produced and out.exists():
+                out.unlink()
+
+        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            list(pool.map(one, sorted(cases)))
+        alts.append((tool.name, out_dir))
+
+    # 3. round-trip per function + ensemble
+    chosen = work / "ensemble"
+    report = rt.score_folder(bc_dir, compiler, alts, merge=True, out=chosen)
+
+    # 4. behaviour of every output and of the ensemble
+    def behaves(source: Path, stem: str) -> bool:
+        name, expected = cases[stem]
+        run_dir = work / "run" / source.parent.name / stem
+        run_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy(source, run_dir / name)
+        return bench.run_script(args.luau, run_dir, name, args.run_timeout) == expected
+
+    rows: dict[str, Counter] = {}
+    by_stem = {Path(s["bytecode"]).stem: s for s in report["scripts"]}
+    for name, folder in [*alts, ("ensemble", chosen)]:
+        c = rows.setdefault(name, Counter())
+        for stem in cases:
+            src = folder / f"{stem}.luau"
+            c["cases"] += 1
+            if not src.is_file():
+                continue
+            c["output"] += 1
+            ok = behaves(src, stem)
+            c["behaves"] += ok
+            entry = by_stem.get(stem)
+            if entry is None:
+                continue
+            if name == "ensemble":
+                score = (entry.get("merged") or {}).get("score", entry["bestScore"])
+            else:
+                score = next((x["score"] for x in entry["candidates"] if x["candidate"] == name), 0.0)
+            exact = score >= rt.EXACT
+            c["roundTripExact"] += exact
+            c["exactButMisbehaves"] += exact and not ok
+    totals = report["totals"]
+    for name, _ in alts:
+        rows[name]["functionsWon"] = totals.get("fn:win:" + name, 0)
+        rows[name]["functionsExact"] = totals.get("fn:exact:" + name, 0)
+        rows[name]["functionsOnlyExact"] = totals.get("fn:onlyExact:" + name, 0)
+        rows[name]["scriptWins"] = totals.get("scriptWin:" + name, 0)
+    def final_functions(entry: dict) -> list[dict]:
+        merged = entry.get("merged") or {}
+        if merged.get("functions"):
+            return merged["functions"]
+        return next((c["functions"] for c in entry["candidates"] if c["candidate"] == entry["best"]), [])
+
+    rows["ensemble"]["functionsExact"] = sum(
+        1 for entry in report["scripts"] for f in final_functions(entry) if f["score"] >= rt.EXACT
+    )
+
+    cols = ["cases", "output", "behaves", "roundTripExact", "exactButMisbehaves", "functionsWon", "functionsExact",
+            "functionsOnlyExact", "scriptWins"]  # fmt: skip
+    lines = ["| source | " + " | ".join(cols) + " |", "|---|" + "---|" * len(cols)]
+    for name, c in rows.items():
+        lines.append(f"| {name} | " + " | ".join(str(c.get(k, 0)) for k in cols) + " |")
+    fn = (f"functions {totals.get('fn:total', 0)}, tied {totals.get('fn:tie', 0)}, none exact {totals.get('fn:noneExact', 0)}, "
+          f"all below 0.6 {totals.get('fn:allFar', 0)}, scripts improved by swaps "
+          f"{totals.get('merged:improvedScripts', 0)}, functions swapped in {totals.get('merged:functionsSwapped', 0)}")  # fmt: skip
+    md = "\n".join(lines) + "\n\n" + fn + "\n"
+    print(md)
+    if args.md:
+        args.md.write_text(md, "utf-8")
+    if args.json:
+        args.json.write_text(json.dumps({"rows": rows, "totals": totals}, indent=1), "utf-8")
+    shutil.rmtree(work, ignore_errors=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

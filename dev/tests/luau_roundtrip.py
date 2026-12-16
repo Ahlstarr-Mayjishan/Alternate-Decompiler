@@ -157,7 +157,7 @@ class ExportFolder(unittest.TestCase):
         by_source = {(FIX / f"{n}.luau").read_bytes(): (FIX / f"{n}.bin").read_bytes()
                      for n in ("sample", "sample-renamed", "sample-inverted", "sample-swapped")}  # fmt: skip
         self._real = rt.compile_source
-        rt.compile_source = lambda compiler, source, level: (by_source.get(source), None if source in by_source else "compile-error: stub")
+        rt.compile_source = lambda compiler, source, level, debug=1: (by_source.get(source), None if source in by_source else "compile-error: stub")
 
     def tearDown(self):
         rt.compile_source = self._real
@@ -165,7 +165,7 @@ class ExportFolder(unittest.TestCase):
 
     def test_alt_wins_and_best_folder_points_to_it(self):
         before = sorted((p.relative_to(self.export), p.read_bytes()) for p in self.export.rglob("*") if p.is_file())
-        report = rt.score_export(self.export, Path("stub"), [("tovek", self.alt)])
+        report, _ = rt.score_export(self.export, Path("stub"), [("tovek", self.alt)])
         self.assertEqual(report["totals"]["scored"], 1)
         self.assertEqual(report["totals"]["noBytecode"], 1)
         self.assertEqual(report["totals"]["altBeatsPrimary"], 1)
@@ -183,7 +183,7 @@ class ExportFolder(unittest.TestCase):
 
     def test_compile_error_scores_zero(self):
         (self.export / "sources" / "abc.luau").write_text("local x = ", "utf-8")
-        report = rt.score_export(self.export, Path("stub"), [])
+        report, _ = rt.score_export(self.export, Path("stub"), [])
         cand = report["scripts"][0]["candidates"][0]
         self.assertEqual(cand["score"], 0.0)
         self.assertTrue(cand["error"].startswith("compile-error"))
@@ -192,7 +192,7 @@ class ExportFolder(unittest.TestCase):
         recs = [json.loads(x) for x in (self.export / "manifest.partial.jsonl").read_text("utf-8").splitlines()]
         recs[0]["bytecodeFile"] = "../outside.bin"
         (self.export / "manifest.partial.jsonl").write_text("\n".join(map(json.dumps, recs)), "utf-8")
-        report = rt.score_export(self.export, Path("stub"), [])
+        report, _ = rt.score_export(self.export, Path("stub"), [])
         self.assertEqual(report["totals"].get("scored", 0), 0)
 
     def test_cli_prints_counts_only(self):
@@ -209,6 +209,125 @@ class ExportFolder(unittest.TestCase):
         self.assertIn("scored: 1", text)
         self.assertNotIn("ReplicatedStorage", text)
         self.assertTrue((self.export / "roundtrip.json").is_file())
+
+
+class Ensemble(unittest.TestCase):
+    """Per-function table and merge. compile_source is stubbed by the committed fixtures."""
+
+    def setUp(self):
+        self.by_source = {(FIX / f"{n}.luau").read_bytes(): (FIX / f"{n}.bin").read_bytes()
+                          for n in ("sample", "sample-renamed", "sample-inverted", "sample-swapped")}  # fmt: skip
+        self._real = rt.compile_source
+        rt.compile_source = lambda compiler, source, level, debug=1: (
+            self.by_source.get(source), None if source in self.by_source else "compile-error: stub")  # fmt: skip
+        self.inverted = (FIX / "sample-inverted.luau").read_bytes()  # loop() is wrong
+        self.swapped = (FIX / "sample-swapped.luau").read_bytes()  # damage() is wrong
+        self.tmp = Path(tempfile.mkdtemp(prefix="roundtrip-ens-"))
+
+    def tearDown(self):
+        rt.compile_source = self._real
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_function_spans(self):
+        text = (
+            "local s = 'function end' -- function in a comment\n"
+            "local f = function(a) if a then return [[end]] end end\n"
+            "function t.m:x(b) repeat b += 1 until b > 3 while b do break end return function() end end\n"
+        )
+        spans = rt.function_spans(text)
+        self.assertEqual([text[a:b].split(")", 1)[0] for a, b in spans], ["(a", "(b", "("])
+        self.assertTrue(all(text[a:b].endswith("end") for a, b in spans))
+        self.assertIsNone(rt.function_spans("local f = function() if x then end"))  # unbalanced
+
+    def test_rename_keeps_fields_and_methods(self):
+        body = "(p) u1 = u1 + p.u1 + t:u1(u1) return u1 end"
+        self.assertEqual(rt._rename(body, {"u1": "v1"}), "(p) v1 = v1 + p.u1 + t:u1(v1) return v1 end")
+
+    def test_function_table_names_winner_and_confidence(self):
+        res = rt.pick(load("sample.bin"), Path("stub"), [("a", self.inverted), ("b", self.swapped)])
+        rows = {f["name"]: f for f in res["functions"]}
+        self.assertEqual(rows["damage"]["winner"], "a")
+        self.assertEqual(rows["damage"]["exactBy"], ["a"])
+        self.assertEqual(rows["loop"]["winner"], "b")
+        self.assertEqual(rows["loop"]["confidence"], "high")
+        self.assertGreater(rows["loop"]["margin"], 0)
+        self.assertEqual(res["functionWinners"], {"a": 3, "b": 1})
+        self.assertNotIn("merged", res)
+
+    def test_tally_counts_ties_apart_from_wins(self):
+        from collections import Counter
+
+        res = rt.pick(load("sample.bin"), Path("stub"), [("a", self.inverted), ("b", self.swapped)])
+        totals = Counter()
+        rt._tally(totals, res)
+        # damage: only a is right, loop: only b is right, the other two functions tie
+        self.assertEqual(totals["fn:win:a"], 1)
+        self.assertEqual(totals["fn:win:b"], 1)
+        self.assertEqual(totals["fn:tie"], 2)
+        self.assertEqual(totals["fn:exact:a"], 3)
+        self.assertEqual(totals["fn:total"], 4)
+
+    def test_merge_takes_each_function_from_the_decompiler_that_got_it_right(self):
+        res = rt.pick(load("sample.bin"), Path("stub"), [("a", self.inverted), ("b", self.swapped)], merge=True)
+        self.assertLess(res["bestScore"], 1.0)
+        merged = res["merged"]
+        self.assertEqual(merged["score"], 1.0)
+        self.assertEqual(merged["base"], "a")
+        self.assertEqual(merged["swapped"], {"b": 1})
+        self.assertEqual(merged["source"], (FIX / "sample.luau").read_bytes())
+
+    def test_merge_keeps_the_best_script_when_no_swap_helps(self):
+        res = rt.pick(load("sample.bin"), Path("stub"), [("a", self.swapped), ("b", b"local x = ")], merge=True)
+        self.assertEqual(res["merged"]["swapped"], {})
+        self.assertIsNone(res["merged"]["source"])
+        self.assertEqual(res["merged"]["score"], res["bestScore"])
+
+    def test_folder_mode_counts_wins_and_writes_merged_sources(self):
+        bc = self.tmp / "bc"
+        bc.mkdir()
+        (bc / "s1.bin").write_bytes((FIX / "sample.bin").read_bytes())
+        for name, data in (("a", self.inverted), ("b", self.swapped)):
+            (self.tmp / name).mkdir()
+            (self.tmp / name / "s1.luau").write_bytes(data)
+        buf = io.StringIO()
+        real_find = rt.find_compiler
+        rt.find_compiler = lambda explicit=None: Path("stub")
+        try:
+            with contextlib.redirect_stdout(buf):
+                code = rt.main(["folder", str(bc), "--alt", f"a={self.tmp / 'a'}", "--alt", f"b={self.tmp / 'b'}",
+                                "--write-merged", str(self.tmp / "out")])  # fmt: skip
+        finally:
+            rt.find_compiler = real_find
+        self.assertEqual(code, 0)
+        totals = json.loads((bc / "roundtrip-folder.json").read_text("utf-8"))["totals"]
+        self.assertEqual(totals["fn:total"], 4)
+        self.assertEqual(totals["fn:onlyExact:a"], 1)
+        self.assertEqual(totals["fn:onlyExact:b"], 1)
+        self.assertEqual(totals["merged:improvedScripts"], 1)
+        self.assertEqual(totals["final:exact"], 1)
+        self.assertEqual((self.tmp / "out" / "s1.luau").read_bytes(), (FIX / "sample.luau").read_bytes())
+        self.assertNotIn("damage", buf.getvalue())
+
+    def test_export_merge_points_the_manifest_at_the_merged_source(self):
+        export = self.tmp / "export"
+        (export / "sources").mkdir(parents=True)
+        (export / "bytecode").mkdir()
+        (export / "bytecode" / "abc.bin").write_bytes((FIX / "sample.bin").read_bytes())
+        (export / "sources" / "abc.luau").write_bytes(self.inverted)
+        rec = {"robloxPath": "ReplicatedStorage.Module", "sourceFile": "sources/abc.luau",
+               "bytecodeFile": "bytecode/abc.bin", "bytecodeRobloxEncoded": False, "decompiler": "potassium"}  # fmt: skip
+        (export / "manifest.partial.jsonl").write_text(json.dumps(rec) + "\n", "utf-8")
+        alt = self.tmp / "tovek"
+        alt.mkdir()
+        (alt / "abc.luau").write_bytes(self.swapped)
+        report, merged = rt.score_export(export, Path("stub"), [("tovek", alt)], merge=True)
+        self.assertEqual(report["scripts"][0]["merged"]["score"], 1.0)
+        out = self.tmp / "best"
+        self.assertEqual(rt.write_best(export, report, [("tovek", alt)], out, merged), 1)
+        got = json.loads((out / "manifest.partial.jsonl").read_text("utf-8").splitlines()[0])
+        self.assertEqual(got["decompiler"], "merged:potassium+tovek")
+        self.assertEqual((out / got["sourceFile"]).read_bytes(), (FIX / "sample.luau").read_bytes())
+        self.assertEqual((export / "sources" / "abc.luau").read_bytes(), self.inverted, "input must not change")
 
 
 @unittest.skipUnless(COMPILER, "luau-compile not found")
@@ -235,6 +354,17 @@ class WithCompiler(unittest.TestCase):
             ("b", (FIX / "sample-renamed.luau").read_bytes()),
         ])  # fmt: skip
         self.assertEqual(res["best"], "b")
+
+    def test_merge_renames_captured_locals_to_the_base_names(self):
+        orig_src = b"local count = 0\nlocal step = 2\nlocal function bump(n)\n\tcount = count + n * step\n\treturn count\nend\nreturn bump, step\n"
+        base = b"local v1 = 0\nlocal v2 = 2\nlocal function v3(p1)\n    v1 = v1 - p1 * v2\n    return v1\nend\nreturn v3, v2\n"
+        other = b"local u1 = 1\nlocal u2 = 2\nlocal function u3(a)\n    u1 = u1 + a * u2\n    return u1\nend\nreturn u3, u2\n"
+        binary, err = rt.compile_source(COMPILER, orig_src, 1)
+        self.assertIsNone(err)
+        res = rt.pick(rt.parse(binary, roblox_encoded=False), COMPILER, [("a", base), ("b", other)], merge=True)
+        self.assertEqual(res["best"], "a")
+        self.assertEqual(res["merged"]["score"], 1.0)
+        self.assertIn(b"v1 = v1 + a * v2", res["merged"]["source"])
 
 
 if __name__ == "__main__":
