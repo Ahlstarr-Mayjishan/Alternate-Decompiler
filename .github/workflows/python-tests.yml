@@ -77,6 +77,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: python -I -B tests\live_probe.py
 
+      - name: bytecode-names-audit
+        if: ${{ !cancelled() }}
+        run: python -I -B tests\bytecode_names_audit.py
+
       - name: luau-roundtrip
         if: ${{ !cancelled() }}
         run: python -I -B tests\luau_roundtrip.py

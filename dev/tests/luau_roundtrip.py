@@ -208,6 +208,49 @@ class ExportFolder(unittest.TestCase):
         self.assertTrue((self.export / "roundtrip.json").is_file())
 
 
+def with_userdata_type(data, type_name, param_tag_from, param_tag_to):
+    """Register one tagged userdata type in the header and retag one parameter."""
+    r = rt.Reader(data)
+    assert r.u8() == 14 and r.u8() == 3
+    strings = [r.take(r.varint()) for _ in range(r.varint())]
+    ref = strings.index(type_name.encode()) + 1
+    assert data[r.pos] == 0  # empty userdata remap list
+    head, tail = data[: r.pos], data[r.pos :]
+    sig = bytes([5, 2, param_tag_from, 3])  # function(userdata?, string)
+    assert tail.count(sig) == 1
+    tail = tail.replace(sig, bytes([5, 2, param_tag_to, 3]))
+    return head + bytes([1, ref]) + tail  # index 0 + 1, name ref; then the old terminator
+
+
+class Types(unittest.TestCase):
+    def test_parameter_and_local_types(self):
+        c = load("typed.bin")
+        add = next(p for p in c.protos if p.name == "add")
+        greet = next(p for p in c.protos if p.name == "greet")
+        self.assertEqual(add.types.params, ["number", "number"])
+        self.assertEqual(add.types.locals, ["number"])
+        self.assertEqual(greet.types.params, ["userdata?", "string"])
+        self.assertIsNone(load("sample.bin").protos[0].types)
+
+    def test_tagged_userdata_gets_its_name(self):
+        data = with_userdata_type((FIX / "typed.bin").read_bytes(), "Vector3", 0x87, 0xC0)
+        greet = next(p for p in rt.parse(data).protos if p.name == "greet")
+        self.assertEqual(greet.types.params, ["Vector3?", "string"])
+
+    def test_types_command(self):
+        buf = io.StringIO()
+        out = Path(tempfile.mkdtemp(prefix="roundtrip-types-")) / "types.json"
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(rt.main(["types", str(FIX / "typed.bin"), str(FIX / "sample.bin"), "--json", str(out)]), 0)
+        report = json.loads(out.read_text("utf-8"))
+        self.assertEqual(report["totals"]["scriptsWithTypes"], 1)
+        self.assertEqual(report["totals"]["functionsWithTypes"], 2)
+        self.assertEqual(report["types"]["number"], 3)
+        self.assertIn("functionsWithTypes: 2", buf.getvalue())
+        self.assertNotIn("greet", buf.getvalue())
+        shutil.rmtree(out.parent, ignore_errors=True)
+
+
 @unittest.skipUnless(COMPILER, "luau-compile not found")
 class WithCompiler(unittest.TestCase):
     def test_check_source_round_trips(self):

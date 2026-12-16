@@ -21,6 +21,7 @@ Commands (stdout prints counts only, never source text or names):
     check  BYTECODE SOURCE                score one decompiled file
     pick   BYTECODE SOURCE [SOURCE...]    score several candidates, name the best
     export EXPORT_DIR [--alt NAME=DIR]... score a Native Exporter folder
+    types  BYTECODE_OR_DIR...             list parameter and local types kept in bytecode
 
 ``export`` needs an export made with ``DumpBytecodeAlways = true`` so every
 script keeps its bytecode next to Potassium's source. ``--alt NAME=DIR`` adds
@@ -37,6 +38,12 @@ Usage:
     python -I dev/scripts/luau_roundtrip.py pick   dump.bin a.luau b.luau [--names potassium,tovek]
     python -I dev/scripts/luau_roundtrip.py export EXPORT_DIR [--alt tovek=DIR] [--out roundtrip.json]
         [--write-best OUT_DIR]
+    python -I dev/scripts/luau_roundtrip.py types BYTECODE_DIR [--json types.json]
+
+Types: the compiler keeps a typeinfo block only for scripts compiled with types
+(``--!native`` in Roblox, ``-t1`` in luau-compile). ``types`` reports what is
+there: parameter, upvalue and local types such as ``number`` or ``Vector3``.
+These are facts from the bytecode, usable as type hints in decompiled code.
 """
 
 from __future__ import annotations
@@ -63,6 +70,7 @@ from bytecode_names_audit import (  # noqa: E402  (same folder, standalone scrip
     Reader,
     _valid_version,
     normalize,
+    parse_typeinfo,
 )
 
 SCHEMA = "luau-roundtrip/1"
@@ -142,15 +150,14 @@ TYPE_NAMES = {
     0: "nil", 1: "boolean", 2: "number", 3: "string", 4: "table", 5: "function", 6: "thread",
     7: "userdata", 8: "vector", 9: "buffer", 10: "integer", 11: "class", 12: "object", 15: "any",
 }  # fmt: skip
-LBC_TYPE_FUNCTION = 5
 LBC_TYPE_OPTIONAL_BIT = 0x80
 LBC_TYPE_TAGGED_USERDATA_BASE = 64
 
 
-def type_name(tag: int) -> str:
+def type_name(tag: int, userdata: dict[int, str] | None = None) -> str:
     base = tag & ~LBC_TYPE_OPTIONAL_BIT
     if LBC_TYPE_TAGGED_USERDATA_BASE <= base < LBC_TYPE_TAGGED_USERDATA_BASE + 32:
-        name = "userdata"
+        name = (userdata or {}).get(base - LBC_TYPE_TAGGED_USERDATA_BASE, "userdata")
     else:
         name = TYPE_NAMES.get(base, f"t{base}")
     return name + ("?" if tag & LBC_TYPE_OPTIONAL_BIT else "")
@@ -165,11 +172,11 @@ class TypeInfo:
 
     params: list[str] = field(default_factory=list)
     upvalues: list[str] = field(default_factory=list)
-    locals: int = 0
+    locals: list[str] = field(default_factory=list)
 
     @property
     def informative(self) -> bool:
-        return any(t != "any" for t in self.params + self.upvalues) or self.locals > 0
+        return any(t != "any" for t in self.params + self.upvalues + self.locals)
 
 
 @dataclass
@@ -196,32 +203,15 @@ class Chunk:
     decode_key: int = 1
 
 
-def _parse_typeinfo(blob: bytes, types_version: int, nups_hint: int) -> TypeInfo | None:
-    if not blob:
-        return None
-    r = Reader(blob)
-    info = TypeInfo()
+def _parse_typeinfo(blob: bytes, types_version: int, userdata: dict[int, str]) -> TypeInfo | None:
     try:
-        if types_version == 1:
-            sig = blob  # [FUNCTION, numparams, types...]
-        else:
-            size_func = r.varint()
-            size_ups = r.varint()
-            size_locals = r.varint()
-            sig = r.take(size_func)
-            ups = r.take(size_ups)
-            info.upvalues = [type_name(b) for b in ups[: nups_hint or len(ups)]]
-            for _ in range(size_locals):  # type, register, startpc, length
-                r.u8()
-                r.u8()
-                r.varint()
-                r.varint()
-            info.locals = size_locals
-        if len(sig) >= 2 and sig[0] == LBC_TYPE_FUNCTION:
-            info.params = [type_name(b) for b in sig[2 : 2 + sig[1]]]
+        raw = parse_typeinfo(blob, types_version)
     except DecodeError:
         return None
-    return info
+    if raw is None:
+        return None
+    names = [[type_name(t, userdata) for t in tags] for tags in (raw.params, raw.upvalues, raw.locals)]
+    return TypeInfo(*names)
 
 
 def _read_constants(r: Reader, count: int, strings: list[bytes]) -> list[object]:
@@ -288,7 +278,9 @@ def _read_constants(r: Reader, count: int, strings: list[bytes]) -> list[object]
     return out
 
 
-def _parse_proto(r: Reader, index: int, version: int, types_version: int, strings: list[bytes]) -> Proto:
+def _parse_proto(
+    r: Reader, index: int, version: int, types_version: int, strings: list[bytes], userdata: dict[int, str]
+) -> Proto:
     r.u8()  # maxstacksize
     num_params = r.u8()
     nups = r.u8()
@@ -298,7 +290,7 @@ def _parse_proto(r: Reader, index: int, version: int, types_version: int, string
     if version >= 4:
         flags = r.u8()
         if types_version:
-            types = _parse_typeinfo(r.take(r.varint()), types_version, nups)
+            types = _parse_typeinfo(r.take(r.varint()), types_version, userdata)
     size_code = r.varint()
     code = list(struct.unpack(f"<{size_code}I", r.take(size_code * 4)))
     consts = _read_constants(r, r.varint(), strings)
@@ -335,18 +327,21 @@ def parse(data: bytes, roblox_encoded: bool | None = None) -> Chunk:
         raise DecodeError(f"unsupported bytecode version {version}")
     types_version = r.u8() if version >= 4 else 0
     strings = [r.take(r.varint()) for _ in range(r.varint())]
+    userdata: dict[int, str] = {}  # tagged userdata types, e.g. a host's Vector3 or Instance
     if types_version == 3:
-        while r.u8() != 0:
-            r.varint()
+        while (tag := r.u8()) != 0:
+            ref = r.varint()
+            if 0 < ref <= len(strings):
+                userdata[tag - 1] = strings[ref - 1].decode("utf-8", "replace")
     protos: list[Proto] = []
     for idx in range(r.varint()):
         if version >= 12:
             size = r.varint()
             start = r.pos
             r.skip(size)
-            protos.append(_parse_proto(Reader(data, start, start + size), idx, version, types_version, strings))
+            protos.append(_parse_proto(Reader(data, start, start + size), idx, version, types_version, strings, userdata))
         else:
-            protos.append(_parse_proto(r, idx, version, types_version, strings))
+            protos.append(_parse_proto(r, idx, version, types_version, strings, userdata))
     main = r.varint()
     if not 0 <= main < len(protos):
         raise DecodeError("main function index out of range")
@@ -836,6 +831,58 @@ def write_best(root: Path, report: dict, alts: list[tuple[str, Path]], out: Path
     return changed
 
 
+# --------------------------------------------------------------------------- types
+
+
+def type_report(files: list[Path]) -> dict:
+    """Function types kept in bytecode: hints for decompiled code (parameter and local types)."""
+    totals: Counter = Counter()
+    type_counts: Counter = Counter()
+    scripts = []
+    for f in files:
+        totals["files"] += 1
+        try:
+            chunk = parse(f.read_bytes())
+        except (DecodeError, OSError):
+            totals["unreadable"] += 1
+            continue
+        totals["scripts"] += 1
+        functions = []
+        for p in chunk.protos:
+            totals["functions"] += 1
+            if not p.types:
+                continue
+            totals["functionsWithTypeInfo"] += 1
+            if not p.types.informative:
+                continue
+            totals["functionsWithTypes"] += 1
+            type_counts.update(t for t in p.types.params + p.types.upvalues + p.types.locals if t != "any")
+            functions.append(
+                {
+                    "index": p.index,
+                    "name": p.name,
+                    "line": p.line,
+                    "params": p.types.params,
+                    "upvalues": p.types.upvalues,
+                    "locals": [t for t in p.types.locals if t != "any"],
+                }
+            )
+        if functions:
+            totals["scriptsWithTypes"] += 1
+            scripts.append({"file": str(f), "functions": functions})
+    return {"schema": SCHEMA, "totals": dict(sorted(totals.items())), "types": dict(type_counts.most_common()), "scripts": scripts}
+
+
+def _bytecode_files(paths: list[Path]) -> list[Path]:
+    out: list[Path] = []
+    for p in paths:
+        if p.is_dir():
+            out.extend(f for f in sorted(p.rglob("*")) if f.is_file() and f.suffix.lower() in (".bin", ".luac", ".bytecode"))
+        else:
+            out.append(p)
+    return out
+
+
 # --------------------------------------------------------------------------- CLI
 
 
@@ -861,12 +908,25 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("sources", type=Path, nargs="+")
     p.add_argument("--names", help="comma-separated candidate names")
     p.add_argument("--json", type=Path)
+    t = sub.add_parser("types", help="list the types kept in bytecode (needs no compiler)")
+    t.add_argument("paths", type=Path, nargs="+")
+    t.add_argument("--json", type=Path)
     e = sub.add_parser("export")
     e.add_argument("root", type=Path)
     e.add_argument("--alt", action="append", default=[], metavar="NAME=DIR")
     e.add_argument("--out", type=Path, help="report path (default EXPORT_DIR/roundtrip.json)")
     e.add_argument("--write-best", type=Path, metavar="OUT_DIR")
     args = ap.parse_args(argv)
+
+    if args.cmd == "types":
+        report = type_report(_bytecode_files(args.paths))
+        for key, value in report["totals"].items():
+            print(f"{key}: {value}")
+        if report["types"]:
+            print("types: " + ", ".join(f"{k} {v}" for k, v in list(report["types"].items())[:12]))
+        if args.json:
+            args.json.write_text(json.dumps(report, indent=1, ensure_ascii=False), "utf-8")
+        return 0
 
     try:
         compiler = find_compiler(args.luau_compile)
