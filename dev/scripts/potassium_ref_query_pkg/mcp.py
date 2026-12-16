@@ -20,7 +20,7 @@ SERVER_INSTRUCTIONS = (
 _ALL_TOOLS = [
     {
         "name": "get_game_brain",
-        "description": "Get an executive architectural overview of the exported Roblox game: stats, PageRank core hub modules, top active remotes, execution flows, most-called symbols, top `featureClusters` (subsystem, script/remote counts, entry script, top module), `decompileHealth` summary, mechanics counts, live gameContext, `argTypeGaps` (one line: unknown argument slots by reason plus runtime listener states), and `clientPacing` (one line: remotes the game's own client code paces; a known-safe pace, NOT the server limit).",
+        "description": "Get an executive architectural overview of the exported Roblox game: stats, PageRank core hub modules, top active remotes, execution flows, most-called symbols, top `featureClusters` (subsystem, script/remote counts, entry script, top module), `decompileHealth` summary, `changesSinceLastExport` (scripts/remotes added, removed or changed since the previous export of the same place in this folder, or the --previous snapshot), mechanics counts, live gameContext, `argTypeGaps` (one line: unknown argument slots by reason plus runtime listener states), and `clientPacing` (one line: remotes the game's own client code paces; a known-safe pace, NOT the server limit).",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
@@ -318,6 +318,7 @@ _CONSOLIDATED = {
     "get_runtime_snapshot": "lookup(section=runtime)",
     "get_decompile_health": "lookup(section=health)",
     "get_feature_clusters": "get_game_brain(featureClusters)",
+    "get_update_diff": "get_game_brain(changesSinceLastExport)",
 }
 
 # lookup(section=...) -> (legacy tool, its filter argument or None, its default limit)
@@ -1044,7 +1045,7 @@ def _live_status(holder: _IndexHolder) -> dict:
     else:
         out["liveDiff"] = None
         out["agent"] = {"connected": False, "reason": live_probe.NOT_AVAILABLE}
-        out["hint"] = 'Static workspace (no live-status.json). Use get_update_diff {"old_workspace": "<previous converted workspace>", "as_markdown": true} to compare updates.'
+        out["hint"] = 'Static workspace (no live-status.json). get_game_brain shows changesSinceLastExport; get_update_diff {"old_workspace": "<previous converted workspace>", "as_markdown": true} gives the full semantic diff.'
     return out
 
 
@@ -1208,7 +1209,7 @@ def _prompt_text(name: str, args: dict) -> str:
         first = (
             f"1. get_update_diff {_j({'old_workspace': old, 'as_markdown': True})} - semantic diff against the previous workspace."
             if old else
-            '1. get_live_status {} in Live Mode (read liveDiff); otherwise get_update_diff {"old_workspace": "<previous converted workspace>", "as_markdown": true}.'
+            '1. get_live_status {} in Live Mode (read liveDiff); otherwise get_game_brain {} (read changesSinceLastExport), and for balance-value and command diffs get_update_diff {"old_workspace": "<previous converted workspace>", "as_markdown": true}.'
         )
         steps = [
             first,

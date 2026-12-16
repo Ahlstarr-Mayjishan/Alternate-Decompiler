@@ -25,7 +25,6 @@ from .ui_map import render_ui_map_markdown
 # Visible MCP tools, in MCP_TOOLS order (kept in sync by tests/reference_analysis.py).
 MCP_VISIBLE_TOOLS = (
     "get_game_brain",
-    "get_update_diff",
     "get_anti_cheat_map",
     "get_protocol",
     "trace",
@@ -257,7 +256,12 @@ def render(directory, export, graph, hashes):
         change_entries.append(f"## {'CẢNH BÁO WATCH — ' if item['watch'] else ''}{md(item['path'])}\n\n{item['kind']} ({item['collection']}): {md(detail)}")
     change_pages = pages(directory, "changes/list", "Chi tiết thay đổi", change_entries)
     message = "Không có thay đổi đã xác định." if graph["comparisonProvided"] else "Chưa cung cấp snapshot cũ. Lần này tạo baseline; không diễn giải tất cả file thành mới thêm."
-    change_doc = f"# Changes\n\n{message if not graph['changes'] else str(len(graph['changes'])) + ' thay đổi; watchlist được xếp trước.'}\n\n[Chi tiết đầy đủ]({quote(change_pages[0])}).\n\n"
+    source_note = ""
+    if graph.get("comparisonSource") == "auto-same-place":
+        source_note = " So với lần export trước trong cùng thư mục (cùng PlaceId)."
+    elif graph.get("comparisonSkipped"):
+        source_note = f" Không so với lần trước: {md(graph['comparisonSkipped'])}."
+    change_doc = f"# Changes\n\n{message if not graph['changes'] else str(len(graph['changes'])) + ' thay đổi; watchlist được xếp trước.'}{source_note}\n\n[Chi tiết đầy đủ]({quote(change_pages[0])}).\n\n"
     change_preview = []
     if graph["comparisonProvided"] and graph["changes"]:
         rem_added = [c["path"] for c in graph["changes"] if c["collection"] == "remotes" and c["kind"] == "added"]
