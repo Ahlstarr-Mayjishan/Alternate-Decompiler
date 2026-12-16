@@ -31,7 +31,7 @@ _ALL_TOOLS = [
             "properties": {
                 "query": {"type": "string", "description": "Optional remote path, name, or command substring filter."},
                 "limit": {"type": "integer", "description": "Max remotes to return (default 10).", "default": 10},
-                "untyped": {"type": "boolean", "description": "Only network remotes with unresolved argument slots (typedSlots < totalSlots), busiest first: the ones worth a live watch. Adds `unknownReasons` {reason: slots} over all untyped remotes and why each remote is unknown.", "default": False},
+                "untyped": {"type": "boolean", "description": "Only network remotes with unresolved argument slots (typedSlots + absentSlots < totalSlots), busiest first: the ones worth a live watch. Adds `unknownReasons` {reason: slots} over all untyped remotes and why each remote is unknown.", "default": False},
             },
         },
     },
@@ -312,7 +312,7 @@ _CONSOLIDATED = {
 _COMPOSITE_TOOLS = [
     {
         "name": "get_protocol",
-        "description": "Network protocol lookup. kind=remote: RemoteEvent/Function/Bindable senders, one merged per-direction `signature` (observed > static/usage > literal; `signatureSources` O/S/U/L/?), commands, handlers, spy samples; untyped=true lists only remotes with unresolved argument slots and says why (`unknownReason`, totals in `unknownReasons`); S->C items carry `listener` {static, runtime}; `payloadKeys`/`payloadSignature` name the keys of table payloads per slot; `clientPacing`/`pacing` give the game's own client send pace (known safe, NOT the server limit) and `liveTiming`/`observedVsClient` the measured pace when outgoing capture ran. kind=packet: binary buffer packets (Blink/ByteNet/Zap/custom) as PacketID -> event -> direction -> field schema.",
+        "description": "Network protocol lookup. kind=remote: RemoteEvent/Function/Bindable senders, one merged per-direction `signature` (observed > static/usage > literal; `signatureSources` O/S/U/L/A/?, A = slot never sent), commands, handlers, spy samples; untyped=true lists only remotes with unresolved argument slots and says why (`unknownReason`, totals in `unknownReasons`); S->C items carry `listener` {static, runtime}; `payloadKeys`/`payloadSignature` name the keys of table payloads per slot; `clientPacing`/`pacing` give the game's own client send pace (known safe, NOT the server limit) and `liveTiming`/`observedVsClient` the measured pace when outgoing capture ran. kind=packet: binary buffer packets (Blink/ByteNet/Zap/custom) as PacketID -> event -> direction -> field schema.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -320,7 +320,7 @@ _COMPOSITE_TOOLS = [
                 "query": {"type": "string", "description": "Remote/command substring, or packet name/namespace/id.", "default": ""},
                 "direction": {"type": "string", "description": "kind=packet only: C->S, S->C, both.", "default": ""},
                 "limit": {"type": "integer", "default": 10},
-                "untyped": {"type": "boolean", "description": "kind=remote only: only remotes with typedSlots < totalSlots, busiest first, with `unknownReasons` (why the slots are unknown).", "default": False},
+                "untyped": {"type": "boolean", "description": "kind=remote only: only remotes with typedSlots + absentSlots < totalSlots, busiest first, with `unknownReasons` (why the slots are unknown).", "default": False},
             },
         },
     },

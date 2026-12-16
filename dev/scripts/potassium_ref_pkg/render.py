@@ -375,7 +375,7 @@ def render(directory, export, graph, hashes):
             if key in msig["signature"]:
                 dir_bits.append(f"`{label} {md(msig['signature'][key])}` src `{msig['signatureSources'][key]}`")
         if msig["totalSlots"]:
-            dir_bits.append(f"typed {msig['typedSlots']}/{msig['totalSlots']}")
+            dir_bits.append(f"typed {msig['typedSlots']}/{msig['totalSlots']}" + (f", absent {msig['absentSlots']}" if msig.get("absentSlots") else ""))
         dir_note = " · " + " · ".join(dir_bits) if dir_bits else ""
         cmd_note = ""
         if pitem["commands"]:

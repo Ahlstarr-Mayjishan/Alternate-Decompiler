@@ -119,12 +119,12 @@ def _sig_direction(method, observed, static, static_src, sends, offset_of, live_
         elif _sig_union(lits, i):
             t, src = _sig_union(lits, i), "L"
         elif absent_from is not None and i >= absent_from:
-            t, src = "nil", "O"
+            t, src = "nil", "A"  # known not to be sent; not an observed type, so it is not counted as typed
             absent.append(i + 1)
             optional = False  # an absent slot is not "optional": no trailing `?`
         else:
             t, src = "?", "?"
-        typed += src != "?"
+        typed += src not in ("?", "A")
         if len(t) > 40:
             t = t[:39] + "…"
         parts.append(t + ("?" if optional else ""))
@@ -137,7 +137,9 @@ def merge_remote_signature(item):
     """One merged signature per direction: observed > static/usage > literal shape per slot.
 
     Returns {signature:{c2s,s2c,local}, signatureSources:{...}, typedSlots, totalSlots}; directions without sites are omitted.
-    Source letters per slot: O observed, S static, U usage, L literal, ? unknown. Trailing `?` on a type marks an optional slot."""
+    When live evidence shows trailing slots are never sent, `absent` lists them per direction and `absentSlots` counts them;
+    they are neither typed nor unknown, so typedSlots + absentSlots <= totalSlots.
+    Source letters per slot: O observed, S static, U usage, L literal, A absent, ? unknown. Trailing `?` on a type marks an optional slot."""
     cls = item.get("className") or ""
     sends, listeners = item.get("sends") or [], item.get("listeners") or []
     spy = item.get("liveSpy") or {}
@@ -189,6 +191,7 @@ def merge_remote_signature(item):
     result = {"signature": out_sig, "signatureSources": out_src, "typedSlots": typed, "totalSlots": total}
     if out_absent:
         result["absent"] = out_absent
+        result["absentSlots"] = sum(len(v) for v in out_absent.values())
     return result
 
 
@@ -1235,20 +1238,20 @@ class GameRefIndex:
 
     @staticmethod
     def _untyped_protocol(query: str, hits: list, limit: int, live_any: bool = False) -> dict:
-        """Network remotes with unresolved argument slots (typedSlots < totalSlots), busiest first: candidates for a live watch."""
+        """Network remotes with unresolved argument slots (typedSlots + absentSlots < totalSlots), busiest first: candidates for a live watch."""
         rows, reason_counts = [], {}
         for p in hits:
             if p.get("className") not in NETWORK_REMOTE_CLASSES:
                 continue
             m = GameRefIndex._signature_extras(p, live_any, hint=False)
-            if m["typedSlots"] >= m["totalSlots"]:
+            if m["typedSlots"] + m.get("absentSlots", 0) >= m["totalSlots"]:
                 continue
             for direction, reason in (m.get("unknownReason") or {}).items():
                 n = (m["signatureSources"].get(direction) or "").count("?")
                 reason_counts[reason] = reason_counts.get(reason, 0) + n
             spy = p.get("liveSpy") or {}
             rows.append((
-                (-int(spy.get("count") or 0), -(len(p.get("sends", [])) + len(p.get("listeners", []))), m["typedSlots"] - m["totalSlots"], str(p.get("logicalPath", "")), str(p.get("id", ""))),
+                (-int(spy.get("count") or 0), -(len(p.get("sends", [])) + len(p.get("listeners", []))), m["typedSlots"] + m.get("absentSlots", 0) - m["totalSlots"], str(p.get("logicalPath", "")), str(p.get("id", ""))),
                 {
                     "id": p.get("id"),
                     "logicalPath": p.get("logicalPath"),
