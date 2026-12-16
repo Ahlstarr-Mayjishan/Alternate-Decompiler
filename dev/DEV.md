@@ -39,6 +39,7 @@ dev/
     │   ├── privacy.py            # Account-name normalization (LocalPlayer/OtherPlayer tokens), final text scrub, attribute value redaction
     │   ├── model.py              # Dataclasses, normalization, clone dedup, package filter
     │   ├── luau_parser.py        # Stripper, balanced args, require/call/mechanic extractors
+    │   ├── knowledge.py          # Roblox ecosystem data: library fingerprints (Wally/npm/markers), roblox-ts TS.import, name loaders, tag components
     │   ├── resolver.py           # Cross-module constant/table-field export & path resolution
     │   ├── analyzer.py           # File analysis, barrel re-exports, spy-log merge, gameContext
     │   ├── semantics.py          # State Bus XREFs, OOP Class Catalog, Asset XREFs, Decompile Health

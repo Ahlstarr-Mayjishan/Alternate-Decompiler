@@ -12,6 +12,7 @@ from .argtypes import (PROVENANCE as ARG_TYPE_PROVENANCE, USAGE_PROVENANCE, FORW
                        merge_payload_keys, merge_slot_types)
 from .arch_detect import build_unique_remote_name_map, detect_network_architecture, extract_module_oop_remote_wrappers, extract_service_rpc_map
 from .data_schemas import build_data_schemas
+from .knowledge import detect_library
 from .model import FORMAT, HEADER_LINES, REMOTES, SCRIPTS, VERSION, RefError, is_roblox_core_segments, no_links, normalize_player_segments, read_bytes, read_json, regular
 from .semantics import aggregate_semantics
 from .surface import (build_interaction_surface, fuse_live_listener, fuse_live_shape, fuse_live_timing, live_listener_map, live_remote_lookup,
@@ -146,7 +147,8 @@ def _is_library_node(node):
         low = seg.lower()
         if low in _LIBRARY_SEGMENTS or low.startswith(_LIBRARY_PREFIXES):
             return True
-    return False
+    library = detect_library(node)  # known library copied outside a package folder (knowledge.py)
+    return library is not None and library["confidence"] == "high"
 
 
 def _is_template_script_path(segments):

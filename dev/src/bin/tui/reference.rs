@@ -33,6 +33,10 @@ const ANALYZER_PKG_FILES: &[(&str, &[u8])] = &[
         include_bytes!("../../../scripts/potassium_ref_pkg/luau_parser.py"),
     ),
     (
+        "potassium_ref_pkg/knowledge.py",
+        include_bytes!("../../../scripts/potassium_ref_pkg/knowledge.py"),
+    ),
+    (
         "potassium_ref_pkg/resolver.py",
         include_bytes!("../../../scripts/potassium_ref_pkg/resolver.py"),
     ),
