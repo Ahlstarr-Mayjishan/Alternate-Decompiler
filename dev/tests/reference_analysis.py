@@ -2337,6 +2337,58 @@ return Sched
             idx._db.close()
 
 
+    def test_mcp_prewarm_stages_a_loaded_index_and_main_thread_swaps_it(self):
+        import time
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_query_pkg import mcp as mcp_mod
+        self.fixture.add("grapple", "Grapple", "specials", 'local Action = game:GetService("ReplicatedStorage").Remotes.Action\nAction:FireServer("Launch", 42)\nreturn {}\n')
+        self.fixture.write().graph()
+        holder = mcp_mod._IndexHolder(self.fixture.root)
+        try:
+            self.assertIsNone(holder._prewarm_thread)
+            self.assertFalse(holder.index._full_loaded)
+            # Same data: the staged warm copy replaces the cold index without a reload notice.
+            self.assertTrue(holder._prewarm_once())
+            self.assertFalse(holder._prewarm_once(), "one staged copy per signature")
+            cold = holder.index
+            idx = holder.get()
+            self.assertIsNot(idx, cold)
+            self.assertTrue(idx._full_loaded and holder.warm)
+            self.assertIsNotNone(getattr(idx, "_cached_typed_graph", None))
+            self.assertEqual((holder.reloads, holder.changed), (0, False))
+            self.assertFalse(holder._prewarm_once(), "nothing to do while the live index is warm")
+            before = json.dumps(mcp_mod._dispatch_tool(idx, "get_game_brain", {}), sort_keys=True)
+            # New export: the warm index for the new signature is swapped in as a normal reload.
+            self.fixture.add("extra", "Extra", "specials", "return {}\n")
+            self.fixture.write().graph()
+            self.assertTrue(holder._prewarm_once())
+            idx2 = holder.get()
+            self.assertTrue(idx2._full_loaded and holder.warm)
+            self.assertEqual((holder.reloads, holder.changed), (1, True))
+            self.assertNotEqual(before, json.dumps(mcp_mod._dispatch_tool(idx2, "get_game_brain", {}), sort_keys=True))
+        finally:
+            holder.close()
+        threaded = mcp_mod._IndexHolder(self.fixture.root, prewarm=True, prewarm_interval=0.05)
+        try:
+            self.assertTrue(threaded._prewarm_thread.daemon)
+            deadline = time.time() + 10
+            while threaded._staged is None and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(threaded.get()._full_loaded)
+        finally:
+            threaded.close()
+        self.assertFalse(threaded._prewarm_thread.is_alive())
+        old_env = os.environ.get(mcp_mod.PREWARM_ENV)
+        try:
+            os.environ[mcp_mod.PREWARM_ENV] = "0"
+            self.assertFalse(mcp_mod._prewarm_enabled())
+            del os.environ[mcp_mod.PREWARM_ENV]
+            self.assertTrue(mcp_mod._prewarm_enabled())
+        finally:
+            if old_env is not None:
+                os.environ[mcp_mod.PREWARM_ENV] = old_env
+
+
     def test_brain_summaries_are_precomputed_and_match_query_time_fallback(self):
         sys.path.insert(0, str(ROOT / "scripts"))
         from potassium_ref_query_pkg.index import GameRefIndex

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import threading
 from . import live_probe
 from .index import MCP_PROTOCOL_VERSION, VERSION, BUDGET_DEFAULT_BYTES, GameRefIndex, QueryError, clamp_budget_bytes, fit_to_budget  # noqa: F401  (MCP_PROTOCOL_VERSION kept for compat)
 
@@ -879,13 +880,39 @@ def _ref_dir_of(active: Path) -> Path:
     return active if active.name == "_ref" and (active / "graph.json").is_file() else active / "_ref"
 
 
-class _IndexHolder:
-    """Owns the current GameRefIndex and hot-reloads it when the converted workspace (or live generation) changes."""
+def _close_index(index) -> None:
+    try:
+        if index is not None and index._db is not None:
+            index._db.close()
+    except Exception:
+        pass
 
-    def __init__(self, path: str | Path):
+
+PREWARM_ENV = "POTASSIUM_MCP_PREWARM"
+PREWARM_INTERVAL = 2.0
+
+
+def _prewarm_enabled() -> bool:
+    return os.environ.get(PREWARM_ENV, "1").strip().lower() not in {"0", "false", "no", "off"}
+
+
+class _IndexHolder:
+    """Owns the current GameRefIndex and hot-reloads it when the converted workspace (or live generation) changes.
+
+    With prewarm on (the MCP server's default; POTASSIUM_MCP_PREWARM=0 turns it off), a daemon thread watches the same
+    signature every PREWARM_INTERVAL seconds and builds the next index with graph.json and the typed graph already loaded.
+    It only stages that index; the main thread swaps it in on its next get(), so self.index is only ever touched by one
+    thread and nothing is written to stdout from the background."""
+
+    def __init__(self, path: str | Path, prewarm: bool = False, prewarm_interval: float = PREWARM_INTERVAL):
         self.path = Path(os.path.abspath(str(path)))
         self.reloads = 0
         self.changed = False
+        self.warm = False
+        self._staged = None  # (signature, active, live, warm GameRefIndex) built by the prewarm thread
+        self._staged_lock = threading.Lock()
+        self._prewarm_thread = None
+        self._stop = threading.Event()
         self._live: dict | None = None
         self._active: Path | None = None
         self.index: GameRefIndex | None = None
@@ -899,6 +926,60 @@ class _IndexHolder:
         self._active, self._live = active, live
         self._sig = self._signature(active, live)
         self._sync_overlay()
+        if prewarm:
+            self._prewarm_thread = threading.Thread(target=self._prewarm_loop, args=(prewarm_interval,), name="mcp-prewarm", daemon=True)
+            self._prewarm_thread.start()
+
+    def _prewarm_once(self) -> bool:
+        """Stage a fully loaded index for the current signature if neither the live index nor the staged one is warm for it."""
+        resolved = self._resolve()
+        if resolved is None:
+            return False
+        active, live = resolved
+        sig = self._signature(active, live)
+        if sig == self._sig and self.warm:
+            return False
+        with self._staged_lock:
+            if self._staged is not None and self._staged[0] == sig:
+                return False
+        # fast=False loads graph.json directly without opening query.sqlite, avoiding Windows file locks on re-export.
+        idx = GameRefIndex(active, fast=False)
+        idx._typed_graph()
+        if self._signature(active, live) != sig:  # files changed while loading: drop it, the next round retries
+            _close_index(idx)
+            return False
+        with self._staged_lock:
+            old, self._staged = self._staged, (sig, active, live, idx)
+        if old is not None:
+            _close_index(old[3])
+        return True
+
+    def _prewarm_loop(self, interval: float) -> None:
+        while not self._stop.is_set():
+            try:
+                self._prewarm_once()
+            except Exception:
+                pass  # a half-written export: the main thread's own reload path still works
+            self._stop.wait(interval)
+
+    def close(self) -> None:
+        """Stop the prewarm thread and close every index this holder opened (Windows cannot delete open files)."""
+        self._stop.set()
+        if self._prewarm_thread is not None:
+            self._prewarm_thread.join(timeout=30)
+        with self._staged_lock:
+            staged, self._staged = self._staged, None
+        if staged is not None:
+            _close_index(staged[3])
+        _close_index(self.index)
+
+    def _take_staged(self, sig):
+        with self._staged_lock:
+            staged = self._staged
+            if staged is None or staged[0] != sig:
+                return None
+            self._staged = None
+        return staged[3]
 
     @property
     def is_live(self) -> bool:
@@ -944,23 +1025,24 @@ class _IndexHolder:
                 return self.index
             active, live = resolved
             sig = self._signature(active, live)
+            warm = self._take_staged(sig)
             if sig == self._sig:
                 self._live = live
+                if warm is not None:  # same data, already loaded: swap without a reload notice
+                    old, self.index, self.warm = self.index, warm, True
+                    _close_index(old)
                 self._sync_overlay()
                 return self.index
-            new = GameRefIndex(active, fast=True)
+            new = warm if warm is not None else GameRefIndex(active, fast=True)
         except Exception:
             return self.index
         old = self.index
         self.index, self._sig, self._active, self._live = new, sig, active, live
+        self.warm = warm is not None
         self._sync_overlay()
         self.reloads += 1
         self.changed = True
-        try:
-            if old is not None and old._db is not None:
-                old._db.close()
-        except Exception:
-            pass
+        _close_index(old)
         return self.index
 
     def _sync_overlay(self) -> None:
@@ -1236,7 +1318,7 @@ def _get_prompt(params: dict) -> dict:
 
 
 def serve_mcp(workspace: str | Path) -> int:
-    holder = _IndexHolder(workspace)
+    holder = _IndexHolder(workspace, prewarm=_prewarm_enabled())
     stdin = sys.stdin.buffer
     stdout = sys.stdout.buffer
     initialized = False
@@ -1248,8 +1330,10 @@ def serve_mcp(workspace: str | Path) -> int:
         except Exception as err:
             sys.stderr.write(f"MCP read error: {err}\n")
             sys.stderr.flush()
+            holder.close()
             return 1
         if req is None:
+            holder.close()
             return 0
         method = req.get("method")
         req_id = req.get("id")
