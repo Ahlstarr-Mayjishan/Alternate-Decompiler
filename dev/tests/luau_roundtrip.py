@@ -82,8 +82,11 @@ class Parse(unittest.TestCase):
 
     def test_containers_from_the_names_audit_fixtures(self):
         plain = rt.parse((NAMES_FIX / "sample-g2.bin").read_bytes())
+        have_zstd = bool(sys.modules["bytecode_names_audit"]._zstd_backend())
         for name in ("sample-g2.rsb1.bin", "sample-g2.rsb1-scrambled.bin", "sample-g1.bin", "sample-g2-types.bin"):
             with self.subTest(name):
+                if "rsb1" in name and not have_zstd:
+                    self.skipTest("no zstd backend (Python 3.14+, zstandard, or libzstd)")
                 other = rt.parse((NAMES_FIX / name).read_bytes())
                 self.assertEqual(rt.compare(plain, other)["score"], 1.0)
 
