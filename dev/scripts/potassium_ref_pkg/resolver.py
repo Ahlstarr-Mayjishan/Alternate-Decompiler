@@ -3,6 +3,7 @@ import bisect
 import collections
 import dataclasses
 from .model import EVENT_APIS, SERVICES, Node, digest
+from .knowledge import resolve_rbxts_call, is_name_loader, resolve_loader_name
 
 FAMILY_KNIT = "Knit / Service-Proxy RPC"
 FAMILY_OOP = "OOP Remote Wrapper"
@@ -536,6 +537,8 @@ class Resolver:
                     if module.kind == "node" and self.export.nodes[module.value].cls == "ModuleScript":
                         return Resolved("module", module.value)
                 return Resolved("unknown", reason="require target is not a uniquely resolved exported ModuleScript")
+            if callee.kind == "binding" and not method and is_name_loader(self, callee):  # Nevermore `require("Maid")`
+                return resolve_loader_name(self, args)
             if target.kind == "builtin" and target.value in {"setmetatable", "table.freeze"} and args:
                 table = follow(args[0])
                 return table if table.kind == "table" else Resolved("unknown", reason="Returned table shape is unknown")
@@ -547,6 +550,10 @@ class Resolver:
                     if cls_arg.kind == "string" and cls_arg.value in {"BindableEvent", "BindableFunction"}:
                         return Resolved("local_bindable", cls_arg.value)
                 owner = follow(owner_expr)
+                if not method:  # roblox-ts runtime: TS.import(...) / TS.getModule(...) (knowledge.py)
+                    ts_target = resolve_rbxts_call(self, owner_expr, owner, name, args, follow)
+                    if ts_target is not None:
+                        return ts_target
                 if name == "GetService" and owner.kind == "game" and method and len(args) == 1:
                     service = follow(args[0])
                     if service.kind == "string":

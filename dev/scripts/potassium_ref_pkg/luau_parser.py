@@ -1,4 +1,6 @@
 """Bounded Luau lexer and recursive-descent AST parser."""
+from __future__ import annotations
+
 import dataclasses
 import re
 
@@ -64,7 +66,12 @@ def decode_string(raw, interpolated=False):
             raise ValueError("Unfinished escape")
         char = raw[pos]
         pos += 1
-        if char in escapes:
+        if char in "\r\n":
+            # Escaped line break: \ followed by CR, LF, CRLF or LFCR is one "\n".
+            if pos < length and raw[pos] in "\r\n" and raw[pos] != char:
+                pos += 1
+            result.extend(b"\n")
+        elif char in escapes:
             result.extend(escapes[char].encode("utf-8"))
         elif char == "z":
             while pos < length and raw[pos] in " \t\n\r\v\f":
@@ -95,7 +102,10 @@ def decode_string(raw, interpolated=False):
             result.append(int(digits))
         else:
             raise ValueError(f"Unsupported string escape: \\{char}")
-    return result.decode("utf-8")
+    # Luau strings are byte strings: "\255" is valid even though it is not UTF-8. Replace such
+    # bytes instead of rejecting the whole script; "replace" (not "surrogateescape") keeps the
+    # value encodable for the analyzer's UTF-8 JSON output.
+    return result.decode("utf-8", errors="replace")
 
 
 def _scan_interp_segment(text, pos, line, is_start):
@@ -108,9 +118,12 @@ def _scan_interp_segment(text, pos, line, is_start):
         if ch == "\\":
             if pos + 1 >= length:
                 raise SyntaxIssue("Unterminated interpolated string", Token("bad", "", at_line, seg_start, length))
-            if text[pos + 1] == "\n":
-                line += 1
+            nxt = text[pos + 1]
             pos += 2
+            if nxt in "\r\n":
+                line += 1
+                if pos < length and text[pos] in "\r\n" and text[pos] != nxt:
+                    pos += 1
         elif ch == "\n":
             raise SyntaxIssue("Unescaped newline in interpolated string", Token("bad", "", line, seg_start, pos))
         elif ch == "`":
@@ -146,6 +159,11 @@ def lex(text):
     long_match = _LONG.match
     append = tokens.append
     tok_cls = Token
+    if text.startswith("\ufeff"):
+        pos = 1
+    if text.startswith("#!", pos):
+        newline = text.find("\n", pos)
+        pos = length if newline < 0 else newline
     while pos < length:
         m = fast_match(text, pos)
         if m is not None:
@@ -320,6 +338,7 @@ class Parser:
         self.writes = []  # (target Expr, value Expr, position, function Expr) for every plain assignment
         self._blk_stack = []
         self._block_exit = False
+        self._last_continue = False
         self._pending_cond = None
         self._pending_loop = None
         self.last_blk = -1
@@ -402,16 +421,29 @@ class Parser:
         while self.current.kind != "eof" and self.current.syntax not in stops:
             before = self.pos
             first = self.current.syntax
+            self._last_continue = first == "continue" and self._continue_statement()
             self.statement()
             self.accept(";")
             if self.pos == before:
                 raise SyntaxIssue("Unsupported statement", self.current)
-            exits = first in {"return", "break", "continue"}
+            exits = first in {"return", "break"} or (first == "continue" and self._last_continue)
         self._blk_stack.pop()
         self.blk_end[bid] = self.current.start
         self._block_exit = exits
         self.last_blk = bid
         self.depth -= 1
+
+    _CONTINUE_EXPR_NEXT = frozenset({"=", ",", ".", "[", ":", "{", "::", "+=", "-=", "*=", "/=", "//=", "%=", "^=", "..="})
+
+    def _continue_statement(self):
+        """`continue` is a keyword only as a statement of its own: Luau reads `continue = 2`,
+        `continue.x = 1` and `continue(x)` as a variable named continue."""
+        if self.current.syntax != "continue":
+            return False
+        nxt = self.tokens[self.pos + 1]
+        if nxt.kind in {"string", "interp_start"} or nxt.syntax in self._CONTINUE_EXPR_NEXT:
+            return False
+        return not (nxt.syntax == "(" and nxt.line == self.current.line)
 
     def scoped_block(self, stops):
         self.scopes.append({})
@@ -573,6 +605,7 @@ class Parser:
                     self.functions.append((base, name, token.line, method))
                 elif owner.kind == "binding":
                     owner.data.mutated = True
+                    owner.data.assigned_values.append(Expr("computed", None, token, token.end))  # `function f()` on a local: not a typed value
                 elif owner.kind == "global":
                     self.top_globals[owner.data] = None
                     self.global_writes.add(owner.data)
@@ -620,6 +653,7 @@ class Parser:
                 self.functions.append((base, name, token.line, method))
             elif owner.kind == "binding":
                 owner.data.mutated = True
+                owner.data.assigned_values.append(Expr("computed", None, token, token.end))  # `function f()` on a local: not a typed value
             elif owner.kind == "global":
                 self.top_globals[owner.data] = None
                 self.global_writes.add(owner.data)
@@ -700,7 +734,7 @@ class Parser:
             self.scoped_block({"end"})
             self.expect("end")
             return
-        if self.accept("break") or self.accept("continue"):
+        if self.accept("break") or (self._continue_statement() and self.accept("continue")):
             self.exits.append((self.tokens[self.pos - 1].start, self.cur_fn))
             return
         if self.current.syntax == "export" and self.tokens[self.pos + 1].syntax == "type":
@@ -852,9 +886,25 @@ class Parser:
                 break
         while self.current.syntax in self.PRECEDENCE and self.PRECEDENCE[self.current.syntax] >= minimum:
             op = self.take().value
-            left_operand = expr
             precedence = self.PRECEDENCE[op]
-            right = self.expression(precedence if op in {"^", ".."} else precedence + 1)
+            if op in {"^", ".."}:
+                # Right-associative: read `a .. b .. c ...` as a flat list of operands (each bound
+                # tighter than `op`), then fold from the right. Recursing once per operand would hit
+                # the nesting limit on long decompiled concatenation chains.
+                operands = [expr, self.expression(precedence + 1)]
+                while self.current.syntax == op:
+                    self.take()
+                    operands.append(self.expression(precedence + 1))
+                right = operands.pop()
+                while len(operands) > 1:
+                    left = operands.pop()
+                    folded = Expr("computed", None, left.token, right.end)
+                    self.expr_ops[folded] = (op, left, right)
+                    right = folded
+                left_operand = expr
+            else:
+                left_operand = expr
+                right = self.expression(precedence + 1)
             if op in {"and", "or", "=="}:
                 expr = Expr("binop", (op, expr, right), expr.token, right.end)
                 if op == "==":

@@ -60,8 +60,13 @@ pub struct TovekConfig {
 }
 
 impl TovekConfig {
+    /// Automatic Tovek updates are opt-in: they download and run a new
+    /// executable from a third-party repository, and the checksum they verify
+    /// comes from that same release, so it cannot prove where the file came
+    /// from. Enable with `"tovekAutoUpdate": true` or
+    /// `POTASSIUM_TOVEK_AUTO_UPDATE=1`; `U` / `--update-tovek` still update on demand.
     pub fn auto_update_enabled(&self) -> bool {
-        self.tovek_auto_update.unwrap_or(true)
+        self.tovek_auto_update.unwrap_or(false)
     }
 
     pub fn style(&self) -> &str {
@@ -253,13 +258,8 @@ pub fn load_config(application: Option<&Path>, export_root: Option<&Path>) -> To
             config.tovek_path = Some(PathBuf::from(trimmed));
         }
     }
-    if let Ok(flag) = env::var("POTASSIUM_TOVEK_AUTO_UPDATE") {
-        let lower = flag.trim().to_ascii_lowercase();
-        if matches!(lower.as_str(), "0" | "false" | "no" | "off") {
-            config.tovek_auto_update = Some(false);
-        } else if matches!(lower.as_str(), "1" | "true" | "yes" | "on") {
-            config.tovek_auto_update = Some(true);
-        }
+    if let Some(on) = auto_update_env_override() {
+        config.tovek_auto_update = Some(on);
     }
     if let Ok(flag) = env::var("POTASSIUM_TOVEK_DISASM_FALLBACK") {
         let lower = flag.trim().to_ascii_lowercase();
@@ -287,6 +287,23 @@ pub fn load_config(application: Option<&Path>, export_root: Option<&Path>) -> To
         config.tovek_args = Some(vec!["-e".to_owned()]);
     }
     config
+}
+
+/// `POTASSIUM_TOVEK_AUTO_UPDATE` read as an explicit on/off switch; `None` when
+/// it is unset or not a recognised value. Shared by `load_config` and the TUI so
+/// both agree on whether automatic updates are enabled.
+pub fn auto_update_env_override() -> Option<bool> {
+    env::var("POTASSIUM_TOVEK_AUTO_UPDATE")
+        .ok()
+        .and_then(|flag| parse_on_off(&flag))
+}
+
+pub(crate) fn parse_on_off(flag: &str) -> Option<bool> {
+    match flag.trim().to_ascii_lowercase().as_str() {
+        "0" | "false" | "no" | "off" => Some(false),
+        "1" | "true" | "yes" | "on" => Some(true),
+        _ => None,
+    }
 }
 
 pub fn default_cache_dir(application: Option<&Path>, config: &TovekConfig) -> PathBuf {

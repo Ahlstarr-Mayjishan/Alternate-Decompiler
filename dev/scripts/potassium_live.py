@@ -353,8 +353,11 @@ def carry_totals(out, place_id, session, stream):
     carried = _carry_for(out, place_id)
     legacy_s = None
     if "shapesBySession" not in carried:  # carry written before per-session totals: the old base/total rule, once
-        same = session is not None and carried.get("session") == session and isinstance(carried.get("base"), list)
-        legacy_s = carried["base"] if same else carried.get("argShapes")
+        # `argShapes` already holds the writer session's lines. When that session is the current one or still has lines in the
+        # stream, it is recomputed from the stream below, so only `base` (everything before it) may be carried.
+        writer = carried.get("session")
+        writer_in_stream = isinstance(writer, str) and bool(writer) and (writer == session or any(r.get("session") == writer for r in stream))
+        legacy_s = carried["base"] if writer_in_stream and isinstance(carried.get("base"), list) else carried.get("argShapes")
     shape_per, shapes, shape_gone = session_totals(carried.get("shapesBySession"), stream, session, compact_evidence, legacy_s, carried.get("shapesFolded"))
     time_per, timing, time_gone = session_totals(carried.get("timingBySession"), stream, session, compact_timing, None, carried.get("timingFolded"))
     return shape_per, shapes, time_per, timing, (shape_gone, time_gone)

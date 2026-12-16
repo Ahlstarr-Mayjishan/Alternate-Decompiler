@@ -9,6 +9,7 @@ from urllib.parse import quote
 from .analyzer import _clean_inline
 from .data_schemas import attribute_pages, attribute_sections, attribute_summary, render_data_schemas_markdown, render_ui_tree_markdown, render_world_tree_markdown
 from .diagrams import build_graphs_markdown
+from .brain_precompute import precompute
 from .fast_index import write_query_sqlite
 from .graph import _is_library_node, _subsystem_name
 from .packets import render_packets_markdown
@@ -24,24 +25,13 @@ from .ui_map import render_ui_map_markdown
 # Visible MCP tools, in MCP_TOOLS order (kept in sync by tests/reference_analysis.py).
 MCP_VISIBLE_TOOLS = (
     "get_game_brain",
-    "get_mechanics",
-    "get_execution_flows",
-    "get_feature_clusters",
-    "inspect_data_table",
-    "get_state_bus",
-    "get_classes",
-    "get_decompile_health",
-    "render_subgraph",
-    "get_ui_map",
-    "get_update_diff",
     "get_anti_cheat_map",
-    "get_interaction_surface",
     "get_protocol",
     "trace",
     "search",
     "get_script",
+    "lookup",
     "get_feature_brief",
-    "get_runtime_snapshot",
     "get_live_status",
     "live_inspect",
     "live_watch",
@@ -266,7 +256,12 @@ def render(directory, export, graph, hashes):
         change_entries.append(f"## {'CẢNH BÁO WATCH — ' if item['watch'] else ''}{md(item['path'])}\n\n{item['kind']} ({item['collection']}): {md(detail)}")
     change_pages = pages(directory, "changes/list", "Chi tiết thay đổi", change_entries)
     message = "Không có thay đổi đã xác định." if graph["comparisonProvided"] else "Chưa cung cấp snapshot cũ. Lần này tạo baseline; không diễn giải tất cả file thành mới thêm."
-    change_doc = f"# Changes\n\n{message if not graph['changes'] else str(len(graph['changes'])) + ' thay đổi; watchlist được xếp trước.'}\n\n[Chi tiết đầy đủ]({quote(change_pages[0])}).\n\n"
+    source_note = ""
+    if graph.get("comparisonSource") == "auto-same-place":
+        source_note = " So với lần export trước trong cùng thư mục (cùng PlaceId)."
+    elif graph.get("comparisonSkipped"):
+        source_note = f" Không so với lần trước: {md(graph['comparisonSkipped'])}."
+    change_doc = f"# Changes\n\n{message if not graph['changes'] else str(len(graph['changes'])) + ' thay đổi; watchlist được xếp trước.'}{source_note}\n\n[Chi tiết đầy đủ]({quote(change_pages[0])}).\n\n"
     change_preview = []
     if graph["comparisonProvided"] and graph["changes"]:
         rem_added = [c["path"] for c in graph["changes"] if c["collection"] == "remotes" and c["kind"] == "added"]
@@ -375,7 +370,7 @@ def render(directory, export, graph, hashes):
             if key in msig["signature"]:
                 dir_bits.append(f"`{label} {md(msig['signature'][key])}` src `{msig['signatureSources'][key]}`")
         if msig["totalSlots"]:
-            dir_bits.append(f"typed {msig['typedSlots']}/{msig['totalSlots']}")
+            dir_bits.append(f"typed {msig['typedSlots']}/{msig['totalSlots']}" + (f", absent {msig['absentSlots']}" if msig.get("absentSlots") else ""))
         dir_note = " · " + " · ".join(dir_bits) if dir_bits else ""
         cmd_note = ""
         if pitem["commands"]:
@@ -695,7 +690,7 @@ def render(directory, export, graph, hashes):
         "4. [FLOWS.md](FLOWS.md) · [PROTOCOL.md](PROTOCOL.md) — Input/UI/Loop -> Remote chains, client/server contracts, literal commands, live spy payloads & handler signatures.\n"
         "5. [STATE-BUS.md](STATE-BUS.md) · [CLASSES.md](CLASSES.md) · [UI-MAP.md](UI-MAP.md) · [DATA-SCHEMAS.md](DATA-SCHEMAS.md) — Attribute/Tag XREFs (Owner+Type), de-hashed OOP classes, ScreenGui->Remote map & data table schemas.\n"
         "6. [WORLD-TREE.md](WORLD-TREE.md) · [UI-TREE.md](UI-TREE.md) · [MECHANICS.md](MECHANICS.md) — Live Workspace archetypes, PlayerGui tree, attributes, prompts, keybinds & RunService loops.\n"
-        "7. [AGENT-QUICKSTART.md](AGENT-QUICKSTART.md) — 21-tool MCP server (`--mcp`), ready-to-copy `mcp-snippet.json`, & sub-150ms SQLite CLI (`--query`, `--polish`, `--inspect-bytecode`, `--diff`).\n"
+        "7. [AGENT-QUICKSTART.md](AGENT-QUICKSTART.md) — MCP server (`--mcp`), ready-to-copy `mcp-snippet.json`, & sub-150ms SQLite CLI (`--query`, `--polish`, `--inspect-bytecode`, `--diff`).\n"
         "8. [REMOTES.md](REMOTES.md) · [INDEX.md](INDEX.md) · [CHANGES.md](CHANGES.md) · [UNRESOLVED.md](UNRESOLVED.md).\n\n"
     )
     brain_lines = []
@@ -1179,6 +1174,8 @@ def render(directory, export, graph, hashes):
     write_file(directory, "INTERACTION-SURFACE.md", render_interaction_surface_md(graph.get("interactionSurface") or {}, max_bytes=PAGE_BYTES - 256))
     # Clean the typed object (names in strings and keys, known UserId numbers) so graph.json and query.sqlite share it.
     graph = privacy.active().scrub_obj(graph)
+    # Brain summaries come from the scrubbed graph, so the query-side fallback for older workspaces gives the same result.
+    precompute(graph)
     hashes = privacy.active().scrub_obj(hashes)
     graph_raw = json_bytes(graph)
     write_file(directory, "graph.json", graph_raw)

@@ -427,6 +427,34 @@ return {}
         render = importlib.import_module("potassium_ref_pkg.render")
         self.assertEqual(tuple(t["name"] for t in mcp.MCP_TOOLS), render.MCP_VISIBLE_TOOLS)
 
+    # Byte budget for the tools/list reply (tool schemas count against small client budgets). Lower it when the surface shrinks.
+    TOOLS_LIST_MAX_BYTES = 16000
+
+    def test_mcp_tools_list_stays_within_byte_budget(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_query_pkg import mcp
+        sizes = {t["name"]: len(json.dumps(t, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) for t in mcp.MCP_TOOLS}
+        total = len(json.dumps({"tools": mcp.MCP_TOOLS}, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        table = ", ".join(f"{name}={size}" for name, size in sorted(sizes.items(), key=lambda kv: -kv[1]))
+        self.assertLessEqual(total, self.TOOLS_LIST_MAX_BYTES, f"tools/list is {total} bytes; per tool: {table}")
+
+    def test_agent_docs_name_only_visible_mcp_tools(self):
+        """Agent-facing docs recommend visible tools only (deprecated aliases stay callable but are not advertised), and state no tool count."""
+        import re
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_query_pkg import mcp
+        visible = {t["name"] for t in mcp.MCP_TOOLS}
+        tool_like = re.compile(r"`((?:get|find|read|inspect|render|analyze|search|live)_[a-z_]+|trace|search)`")
+        count_claim = re.compile(r"\b\d+[- ]tool|\b\d+ compact-JSON tools|\(\d+ tools\b")
+        for path in (ROOT / "src/bin/tui/mcp_setup.rs", ROOT / "START-HERE.txt", ROOT.parent / "START-HERE.txt", ROOT / "DEV.md",
+                     ROOT / "scripts/potassium_ref_pkg/render.py"):
+            text = path.read_text(encoding="utf-8-sig")
+            self.assertIsNone(count_claim.search(text), f"{path.name}: hard-coded tool count")
+            if path.suffix == ".py":
+                continue
+            for name in tool_like.findall(text):
+                self.assertIn(name, visible, f"{path.name} recommends `{name}`, which is not a visible MCP tool")
+
     def test_all_generated_markdown_links_are_relative_to_their_page(self):
         from urllib.parse import unquote
         import re
@@ -670,6 +698,53 @@ return {}
         self.assertIn("GrappleReplicator", brain_md)
         self.assertIn("ItemData", brain_md)
 
+    def test_same_place_rerun_compares_against_previous_export_automatically(self):
+        def export(source, place):
+            self.fixture.nodes = [n for n in self.fixture.nodes if n.get("id") != "grapple"]
+            self.fixture.add("grapple", "Grapple", "specials", source)
+            self.fixture.write()
+            mpath = self.fixture.root / "studio-import-manifest.json"
+            manifest = json.loads(mpath.read_text(encoding="utf-8"))
+            if place is not None:
+                manifest["placeId"] = place
+            mpath.write_text(json.dumps(manifest), encoding="utf-8")
+            return self.fixture.graph()
+
+        first = export("return {}\n", 4242)
+        self.assertFalse(first["comparisonProvided"])
+        self.assertNotIn("comparisonSource", first)
+        self.assertEqual(json.loads((self.fixture.root / "_ref/hashes.json").read_text(encoding="utf-8"))["placeId"], 4242)
+        second = export("return { Fire = function() end }\n", 4242)
+        self.assertTrue(second["comparisonProvided"])
+        self.assertEqual(second["comparisonSource"], "auto-same-place")
+        self.assertIn(("content", "scripts"), {(c["kind"], c["collection"]) for c in second["changes"]})
+        self.assertIn("cùng PlaceId", (self.fixture.root / "_ref/CHANGES.md").read_text(encoding="utf-8"))
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_query_pkg.index import GameRefIndex
+        idx = GameRefIndex(self.fixture.root, fast=True)
+        try:
+            summary = idx._changes_summary()
+            diff = idx.get_update_diff()
+            self.assertFalse(idx._full_loaded, "change summaries come from query.sqlite")
+            self.assertEqual((summary["source"], summary["count"]), ("auto-same-place", len(second["changes"])))
+            self.assertEqual(diff["comparisonSource"], "auto-same-place")
+            self.assertEqual(diff["changeCount"], len(second["changes"]))
+            self.assertEqual(idx.get_game_brain()["changesSinceLastExport"], summary)
+        finally:
+            if idx._db:
+                idx._db.close()
+        # Another place in the same folder: no comparison, and the reason is kept.
+        third = export("return {}\n", 999)
+        self.assertFalse(third["comparisonProvided"])
+        self.assertIn("another or an unknown place", third["comparisonSkipped"])
+        # No PlaceId: nothing automatic (and fixture runs stay byte-identical).
+        fourth = export("return {}\n", None)
+        self.assertFalse(fourth["comparisonProvided"])
+        self.assertNotIn("comparisonSkipped", fourth)
+        # An explicit --previous still wins.
+        explicit = self.fixture.graph(previous=self.fixture.root)
+        self.assertEqual(explicit["comparisonSource"], "explicit")
+
     def test_game_context_live_snapshot_renders(self):
         self.fixture.write()
         manifest_path = self.fixture.root / "studio-import-manifest.json"
@@ -790,7 +865,7 @@ return {}
         proc = subprocess.run([sys.executable, str(query_script), "mcp", str(self.fixture.root)], input=stdin_jsonl, capture_output=True, text=True, check=True)
         responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
         self.assertEqual([r["id"] for r in responses], [1, 2, 3, 4, 5])
-        self.assertEqual(len(responses[1]["result"]["tools"]), 25)
+        self.assertEqual(len(responses[1]["result"]["tools"]), 14)
         self.assertIn("DoSwing", responses[2]["result"]["content"][0]["text"])
         self.assertIn("Game Brain", responses[4]["result"]["contents"][0]["text"])
 
@@ -1488,7 +1563,7 @@ return {}
         self.assertEqual(cls_res["count"], 1)
         # Still never needed to deserialize graph.json!
         self.assertFalse(fast_idx._full_loaded)
-        self.assertEqual(len(MCP_TOOLS), 25)
+        self.assertEqual(len(MCP_TOOLS), 14)
         if fast_idx._db:
             fast_idx._db.close()
 
@@ -2248,6 +2323,16 @@ return Sched
             self.assertLess(time.perf_counter() - start, 0.3, tool["name"])
             json.dumps(result)
             self.assertTrue(tool["description"] and tool["inputSchema"]["type"] == "object", tool["name"])
+        folded_calls = [("lookup", {"section": section}) for section in mcp_mod._LOOKUP_SECTIONS]
+        folded_calls += [("trace", {"mode": "subgraph", "query": "Guard"}), ("get_script", {"view": "data", "query": "Guard"})]
+        for name, args in folded_calls:
+            start = time.perf_counter()
+            try:
+                result = mcp_mod._dispatch_tool(idx, name, args)
+            except QueryError:
+                result = {}
+            self.assertLess(time.perf_counter() - start, 0.3, (name, args))
+            json.dumps(result)
         if idx._db:
             idx._db.close()
 
@@ -2304,16 +2389,56 @@ return Sched
                 os.environ[mcp_mod.PREWARM_ENV] = old_env
 
 
-    def test_mcp_consolidation_keeps_deprecated_aliases_with_identical_results(self):
+    def test_brain_summaries_are_precomputed_and_match_query_time_fallback(self):
         sys.path.insert(0, str(ROOT / "scripts"))
         from potassium_ref_query_pkg.index import GameRefIndex
+        from potassium_ref_query_pkg import brain_precompute as query_side
+        self.assertEqual((ROOT / "scripts/potassium_ref_pkg/brain_precompute.py").read_bytes(),
+                         (ROOT / "scripts/potassium_ref_query_pkg/brain_precompute.py").read_bytes())
+        self.fixture.add("util_mod", "Util", "root", "local M = {}\nfunction M.Hit(n) return n end\nreturn M\n", "ModuleScript")
+        self.fixture.add("grapple", "Grapple", "specials",
+            'local Util = require(game:GetService("ReplicatedStorage").Util)\nUtil.Hit(1)\n'
+            'local Action = game:GetService("ReplicatedStorage").Remotes.Action\nAction:FireServer("Launch", 42)\nreturn {}\n')
+        self.fixture.write().graph()
+        graph = json.loads((self.fixture.root / "_ref/graph.json").read_text(encoding="utf-8"))
+        self.assertIn("featureClusters", graph)
+        self.assertIn("topCalledSymbols", graph)
+        # The stored summaries equal a fresh computation over the stored graph (the fallback for older workspaces).
+        self.assertEqual(graph["featureClusters"], query_side.feature_clusters(graph))
+        self.assertEqual(graph["topCalledSymbols"], query_side.top_called_symbols(graph))
+        idx = GameRefIndex(self.fixture.root, fast=True)
+        try:
+            clusters = idx.get_feature_clusters(3)
+            brain_clusters = idx._brain_clusters()
+            self.assertFalse(idx._full_loaded, "feature clusters must come from query.sqlite")
+            self.assertGreaterEqual(clusters["clusterCount"], 1)
+            self.assertLessEqual(clusters["clusterCount"], 3)
+            self.assertEqual(brain_clusters[0]["cluster"], clusters["clusters"][0]["cluster"])
+            brain = idx.get_game_brain()
+            self.assertEqual(brain["topCalledSymbols"], graph["topCalledSymbols"])
+            self.assertIn("uniqueScripts", brain["decompileHealth"])
+            self.assertTrue(brain["featureClusters"])
+            # Older workspace: no precomputed keys, same answers.
+            idx._ensure_full_graph()
+            idx._graph.pop("featureClusters")
+            idx._graph.pop("topCalledSymbols")
+            self.assertEqual(idx.get_feature_clusters(3), clusters)
+            self.assertEqual(idx.get_game_brain()["topCalledSymbols"], graph["topCalledSymbols"])
+        finally:
+            if idx._db:
+                idx._db.close()
+
+
+    def test_mcp_consolidation_keeps_deprecated_aliases_with_identical_results(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_query_pkg.index import GameRefIndex, QueryError
         from potassium_ref_query_pkg import mcp as mcp_mod
         self.fixture.add("ac_client", "Guard", "specials", 'local x = 1\nreturn x\n', "LocalScript")
         self.fixture.write()
         self.fixture.graph()
         idx = GameRefIndex(self.fixture.root, fast=True)
         visible = {t["name"] for t in mcp_mod.MCP_TOOLS}
-        self.assertTrue({"get_protocol", "trace", "search", "get_script"} <= visible)
+        self.assertTrue({"get_protocol", "trace", "search", "get_script", "lookup"} <= visible)
         for old in mcp_mod._CONSOLIDATED:
             self.assertNotIn(old, visible)
         pairs = [
@@ -2326,6 +2451,17 @@ return Sched
             ("search_scripts", {"pattern": "local"}, "search", {"mode": "text", "query": "local"}),
             ("get_script_dossier", {"script": "Guard"}, "get_script", {"view": "dossier", "query": "Guard"}),
             ("read_script_lines", {"script": "Guard", "start_line": 1, "end_line": 5}, "get_script", {"view": "lines", "query": "Guard", "start_line": 1, "end_line": 5}),
+            ("inspect_data_table", {"script": "Guard", "key_filter": "x"}, "get_script", {"view": "data", "query": "Guard", "key_filter": "x"}),
+            ("render_subgraph", {"query": "Guard", "format": "mermaid"}, "trace", {"mode": "subgraph", "query": "Guard", "format": "mermaid"}),
+            ("get_mechanics", {"category": "tags", "query": "", "limit": 7}, "lookup", {"section": "mechanics", "filter": "tags", "limit": 7}),
+            ("get_mechanics", {}, "lookup", {"section": "mechanics"}),
+            ("get_execution_flows", {"query": "Guard"}, "lookup", {"section": "flows", "query": "Guard"}),
+            ("get_state_bus", {}, "lookup", {"section": "state_bus"}),
+            ("get_classes", {"query": "Guard"}, "lookup", {"section": "classes", "query": "Guard"}),
+            ("get_ui_map", {}, "lookup", {"section": "ui"}),
+            ("get_interaction_surface", {"domain": "Combat"}, "lookup", {"section": "surface", "filter": "Combat"}),
+            ("get_runtime_snapshot", {"kind": "connections"}, "lookup", {"section": "runtime", "filter": "connections"}),
+            ("get_decompile_health", {"query": "Guard"}, "lookup", {"section": "health", "query": "Guard"}),
         ]
         for old, old_args, new, new_args in pairs:
             self.assertEqual(
@@ -2333,6 +2469,8 @@ return Sched
                 json.dumps(mcp_mod._dispatch_tool(idx, new, new_args), sort_keys=True),
                 (old, new),
             )
+        with self.assertRaises(QueryError):
+            mcp_mod._dispatch_tool(idx, "lookup", {"section": "nope"})
         if idx._db:
             idx._db.close()
 
@@ -2368,7 +2506,7 @@ return Sched
         old = {r["id"]: r for r in self._mcp_session(self.fixture.root, [], protocol="1999-01-01")}
         self.assertEqual(old[1]["result"]["protocolVersion"], "2025-11-25")
         tools = out[2]["result"]["tools"]
-        self.assertEqual(len(tools), 25)
+        self.assertEqual(len(tools), 14)
         self.assertTrue(all(t["annotations"]["readOnlyHint"] is True for t in tools))
         self.assertEqual([p["name"] for p in out[3]["result"]["prompts"]], ["audit-anticheat", "onboard-game", "patch-diff", "reverse-feature"])
         text = out[4]["result"]["messages"][0]["content"]["text"]
@@ -2699,8 +2837,9 @@ return Sched
             self.assertEqual(index_mod.clamp_budget_bytes(None), 12000)
             small = {"query": "q", "items": [1, 2, 3]}
             self.assertIs(index_mod.fit_to_budget(small, 12000), small)
-            for name in ("get_mechanics", "get_state_bus", "get_ui_map", "get_interaction_surface", "get_protocol", "get_game_brain"):
-                tool = next(t for t in mcp_mod.MCP_TOOLS if t["name"] == name)
+            schemas = mcp_mod._ALL_TOOLS + mcp_mod._COMPOSITE_TOOLS + mcp_mod._BRAIN_TOOLS
+            for name in ("get_mechanics", "get_state_bus", "get_ui_map", "get_interaction_surface", "get_protocol", "get_game_brain", "lookup"):
+                tool = next(t for t in schemas if t["name"] == name)
                 self.assertEqual(tool["inputSchema"]["properties"]["budget_bytes"]["default"], 12000)
         finally:
             if idx._db:
@@ -3222,6 +3361,21 @@ class RenderFixTests(unittest.TestCase):
         self.assertEqual(fields["Tilt"], "CFrame.Angles(3.14, 0, 0)")
         self.assertEqual(fields["Label"], '"Hi, there"')
 
+    def test_class_line_numbers_use_line_index(self):
+        from types import SimpleNamespace as NS
+        from potassium_ref_pkg import semantics
+        text = ("-- héllo\r\nlocal Gun = {}\nGun.__index = Gun\n\n"
+                "function Gun.new(owner)\n\treturn setmetatable({Owner = owner}, Gun)\nend\n"
+                "-- 日本語\r\nfunction Gun:Fire(target, power)\nend\n\nfunction Gun:Reload()\nend\n")
+        offsets = semantics._newline_offsets(text)
+        for pos in range(len(text) + 1):
+            self.assertEqual(semantics._line_at(offsets, pos), text.count("\n", 0, pos) + 1, pos)
+        self.assertEqual(semantics._newline_offsets("no newline"), [])
+        node = NS(text=text, missing=False, name="Gun", segments=("ReplicatedStorage", "Gun"))
+        (cls,) = semantics.extract_script_semantics(node)["classes"]
+        self.assertEqual(cls["line"], 3)
+        self.assertEqual([(c["name"], c["line"]) for c in cls["constructors"]], [("new", 5)])
+        self.assertEqual([(m["name"], m["line"]) for m in cls["methods"]], [("Fire", 9), ("Reload", 12)])
 
 class Wave20PrivacyTests(unittest.TestCase):
     """Wave 20: account-name normalization, attribute redaction, entities, anti-cheat noise, PATH-MAP, pools, schemas."""
@@ -3821,11 +3975,15 @@ class Wave20PrivacyTests(unittest.TestCase):
 
     def test_display_stoplist_matches_the_exporter(self):
         from potassium_ref_pkg import privacy as pv
-        luau = (Path(__file__).resolve().parents[1] / "Potassium Decompiler.luau").read_text(encoding="utf-8")
-        start = luau.index("local displayNameSkip = {}")
-        block = luau[start:luau.index("]]):gmatch", start)]
-        words = set(block.split("[[", 1)[1].split())
-        self.assertEqual(words, set(pv.DISPLAY_STOPLIST), sorted(words ^ set(pv.DISPLAY_STOPLIST)))
+        dev = Path(__file__).resolve().parents[1]
+        # the exporter and Live Mode (both copies) must skip the same DisplayNames, or live paths stop matching the graph
+        for luau_path in (dev / "Potassium Decompiler.luau", dev / "scripts" / "Potassium Live.luau",
+                          dev.parent / "Roblox scripts" / "Potassium Live.luau"):
+            luau = luau_path.read_text(encoding="utf-8")
+            start = luau.index("local displayNameSkip = {}")
+            block = luau[start:luau.index("]]):gmatch", start)]
+            words = set(block.split("[[", 1)[1].split())
+            self.assertEqual(words, set(pv.DISPLAY_STOPLIST), (luau_path.name, sorted(words ^ set(pv.DISPLAY_STOPLIST))))
 
 
 def main():

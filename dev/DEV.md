@@ -39,6 +39,7 @@ dev/
     │   ├── privacy.py            # Account-name normalization (LocalPlayer/OtherPlayer tokens), final text scrub, attribute value redaction
     │   ├── model.py              # Dataclasses, normalization, clone dedup, package filter
     │   ├── luau_parser.py        # Stripper, balanced args, require/call/mechanic extractors
+    │   ├── knowledge.py          # Roblox ecosystem data: library fingerprints (Wally/npm/markers), roblox-ts TS.import, name loaders, tag components
     │   ├── resolver.py           # Cross-module constant/table-field export & path resolution
     │   ├── analyzer.py           # File analysis, barrel re-exports, spy-log merge, gameContext
     │   ├── semantics.py          # State Bus XREFs, OOP Class Catalog, Asset XREFs, Decompile Health
@@ -47,10 +48,10 @@ dev/
     │   ├── render.py             # GAME-BRAIN, GRAPHS, FLOWS, PROTOCOL, STATE-BUS, CLASSES, MECHANICS
     │   └── storage.py            # Atomic JSON/Markdown writers, watch mode, CLI orchestration
     ├── potassium_ref_query.py    # Thin entrypoint for --query and --mcp
-    └── potassium_ref_query_pkg/  # 24-tool AI query engine + compact stdio MCP server
+    └── potassium_ref_query_pkg/  # AI query engine + compact stdio MCP server
         ├── graph_ops.py          # TypedGraph: render_subgraph, find_shortest_path, analyze_impact
         ├── index.py              # WorkspaceIndex (clusters, callers, table, statebus, classes, dossier, health)
-        ├── mcp.py                # Compact JSON-RPC 2.0 stdio MCP server (25 tools incl. 5 live probes (`live_probe.py`, needs the Live Mode agent) + 4 prompts + every _ref/*.md as a resource, hot-reload; template `ref:///{section}/{page}` serves paginated `_ref/<section>/*.md` sub-pages, never `readable/`)
+        ├── mcp.py                # Compact JSON-RPC 2.0 stdio MCP server (tools incl. 5 live probes (`live_probe.py`, needs the Live Mode agent) + 4 prompts + every _ref/*.md as a resource, hot-reload; template `ref:///{section}/{page}` serves paginated `_ref/<section>/*.md` sub-pages, never `readable/`)
         └── cli.py                # CLI dispatch (`--query <ws> <subcommand> [--compact]`)
 ```
 

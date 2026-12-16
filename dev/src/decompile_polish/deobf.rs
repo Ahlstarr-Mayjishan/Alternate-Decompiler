@@ -7,7 +7,7 @@
 //!   (e.g. `"\072\101\108\108\111"` -> `"\072\101\108\108\111" --[[ "Hello" ]]`)
 //!   and constant `bit32.bxor(a, b)` calls without modifying runtime semantics.
 
-use super::cleanup::floor_char_boundary;
+use super::cleanup::{block_comment, floor_char_boundary, starts_with_block_comment};
 use super::lexer::{Token, TokenKind, unquote_simple_string};
 use serde::Serialize;
 
@@ -185,9 +185,12 @@ pub fn annotate_obfuscated_literals(src: &str, tokens: &[Token]) -> (String, usi
             && let Some(decoded) = decode_escaped_string_literal(tok.slice(src))
         {
             let trailing = &src[tok.end..floor_char_boundary(src, tok.end + 12)];
-            if !trailing.trim_start().starts_with("--[[") {
-                let safe = decoded.replace("]]", "] ]").replace('"', "\\\"");
-                insertions.push((tok.end, format!(" --[[ \"{safe}\" ]]")));
+            if !starts_with_block_comment(trailing) {
+                let safe = decoded.replace('"', "\\\"");
+                insertions.push((
+                    tok.end,
+                    format!(" {}", block_comment(&format!("\"{safe}\""))),
+                ));
             }
             i += 1;
             continue;
@@ -209,14 +212,17 @@ pub fn annotate_obfuscated_literals(src: &str, tokens: &[Token]) -> (String, usi
         {
             let end_pos = tokens[sig[i + 7]].end;
             let trailing = &src[end_pos..floor_char_boundary(src, end_pos + 12)];
-            if !trailing.trim_start().starts_with("--[[") {
+            if !starts_with_block_comment(trailing) {
                 let val = a ^ b;
                 let char_hint = if (32..=126).contains(&val) {
                     format!(" '{}'", (val as u8) as char)
                 } else {
                     String::new()
                 };
-                insertions.push((end_pos, format!(" --[[ {val}{char_hint} ]]")));
+                insertions.push((
+                    end_pos,
+                    format!(" {}", block_comment(&format!("{val}{char_hint}"))),
+                ));
             }
             i += 8;
             continue;
@@ -259,9 +265,12 @@ pub fn annotate_obfuscated_literals(src: &str, tokens: &[Token]) -> (String, usi
                 {
                     let end_pos = tokens[sig[p + 1]].end;
                     let trailing = &src[end_pos..floor_char_boundary(src, end_pos + 12)];
-                    if !trailing.trim_start().starts_with("--[[") {
-                        let safe = joined.replace("]]", "] ]").replace('"', "\\\"");
-                        insertions.push((end_pos, format!(" --[[ \"{safe}\" ]]")));
+                    if !starts_with_block_comment(trailing) {
+                        let safe = joined.replace('"', "\\\"");
+                        insertions.push((
+                            end_pos,
+                            format!(" {}", block_comment(&format!("\"{safe}\""))),
+                        ));
                     }
                 }
                 i = p + 2;
@@ -301,9 +310,12 @@ pub fn annotate_obfuscated_literals(src: &str, tokens: &[Token]) -> (String, usi
                 {
                     let end_pos = tokens[sig[last_idx]].end;
                     let trailing = &src[end_pos..floor_char_boundary(src, end_pos + 12)];
-                    if !trailing.trim_start().starts_with("--[[") {
-                        let safe = joined.replace("]]", "] ]").replace('"', "\\\"");
-                        insertions.push((end_pos, format!(" --[[ \"{safe}\" ]]")));
+                    if !starts_with_block_comment(trailing) {
+                        let safe = joined.replace('"', "\\\"");
+                        insertions.push((
+                            end_pos,
+                            format!(" {}", block_comment(&format!("\"{safe}\""))),
+                        ));
                     }
                 }
                 i = last_idx + 1;
