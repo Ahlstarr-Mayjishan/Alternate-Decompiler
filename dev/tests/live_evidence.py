@@ -596,6 +596,21 @@ class ListenerOverlayTests(OverlayBase, unittest.TestCase):
             self.assertIn("OnClientEvent(string, nil)", md)
 
 
+    def test_rebuild_keeps_the_latest_listener_state_when_two_paths_match(self):
+        # Two records reach the same remote (its own path and a by-name match elsewhere); the later observation must win
+        # even though observation times are not written to graph.json and the newer record sorts first by path.
+        with tempfile.TemporaryDirectory() as tmp:
+            plain = build_fixture(Path(tmp) / "plain")
+            shutil.rmtree(plain / "_ref")
+            listeners = [listener(ACTION, "released", at=2000), listener("Workspace/Zed/Action", "connected", at=1000)]
+            (plain / "live-evidence.json").write_text(json.dumps({"argShapes": [], "listenerState": listeners}), encoding="utf-8")
+            ref.run(plain)
+            built = json.loads((plain / "_ref" / "graph.json").read_text(encoding="utf-8"))
+            action = next(p for p in built["protocol"] if p["logicalPath"].endswith("Remotes/Action"))
+            self.assertEqual(action["liveListener"]["state"], "released")
+            self.assertNotIn("2000", json.dumps(built["mechanics"]["gameContext"]))
+
+
 class SweepAndAgentContractTests(probe_tests.Base):
     def test_live_watch_all_summarises_top_40_with_totals(self):
         rows = [{"path": f"ReplicatedStorage/R{i:02d}", "className": "RemoteEvent", "count": i + 1, "arities": [1], "types": ["string"]} for i in range(60)]
