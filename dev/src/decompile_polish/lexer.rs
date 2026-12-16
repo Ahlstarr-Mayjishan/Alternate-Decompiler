@@ -88,12 +88,28 @@ fn scan_quoted(bytes: &[u8], start: usize, quote: u8) -> usize {
         if b == quote {
             return i + 1;
         }
-        if b == b'\n' && quote != b'`' {
+        if b == b'\n' {
             return i;
         }
         i += 1;
     }
     bytes.len()
+}
+
+/// Scan one literal segment of an interpolated (backtick) string, starting right after the
+/// opening `` ` `` or the `}` that closes an expression. Returns `(end, opened_expression)`:
+/// the segment ends after the closing `` ` `` (false) or after a `{` that opens an expression (true).
+fn scan_interp_segment(bytes: &[u8], from: usize) -> (usize, bool) {
+    let mut i = from;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i = (i + 2).min(bytes.len()),
+            b'`' => return (i + 1, false),
+            b'{' => return (i + 1, true),
+            _ => i += 1,
+        }
+    }
+    (bytes.len(), false)
 }
 
 /// Tokenize a Luau source string losslessly so concatenating all token slices
@@ -102,6 +118,9 @@ pub fn tokenize(src: &str) -> Vec<Token> {
     let bytes = src.as_bytes();
     let mut tokens = Vec::with_capacity(src.len() / 4 + 8);
     let mut i = 0usize;
+    // One entry per open interpolation expression `{ ... }` inside a backtick string: the
+    // count of ordinary `{` braces still open inside that expression.
+    let mut interp_braces: Vec<usize> = Vec::new();
 
     while i < bytes.len() {
         let start = i;
@@ -150,8 +169,47 @@ pub fn tokenize(src: &str) -> Vec<Token> {
             continue;
         }
 
-        // Quoted string or interpolated string literal
-        if b == b'"' || b == b'\'' || b == b'`' {
+        // Interpolated string: each literal segment (`` `...{ ``, `` }...{ ``, `` }...` ``) is one
+        // String token and the expressions between them are ordinary tokens, so renamers see
+        // the identifiers inside `{...}`.
+        if b == b'`' {
+            let (end, opened) = scan_interp_segment(bytes, i + 1);
+            i = end;
+            if opened {
+                interp_braces.push(0);
+            }
+            tokens.push(Token {
+                kind: TokenKind::String,
+                start,
+                end: i,
+            });
+            continue;
+        }
+        if let Some(open) = interp_braces.last_mut() {
+            if b == b'{' {
+                *open += 1;
+            } else if b == b'}' {
+                if *open > 0 {
+                    *open -= 1;
+                } else {
+                    interp_braces.pop();
+                    let (end, opened) = scan_interp_segment(bytes, i + 1);
+                    i = end;
+                    if opened {
+                        interp_braces.push(0);
+                    }
+                    tokens.push(Token {
+                        kind: TokenKind::String,
+                        start,
+                        end: i,
+                    });
+                    continue;
+                }
+            }
+        }
+
+        // Quoted string literal
+        if b == b'"' || b == b'\'' {
             i = scan_quoted(bytes, i, b);
             tokens.push(Token {
                 kind: TokenKind::String,
@@ -183,11 +241,23 @@ pub fn tokenize(src: &str) -> Vec<Token> {
 
         // Number literal
         if b.is_ascii_digit() || (b == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)) {
+            // In hex literals `e`/`E` is a digit, so only `p`/`P` takes a sign (`0x1E+v1` is
+            // `0x1E + v1`); binary literals take no exponent at all.
+            let radix = if b == b'0' {
+                bytes.get(i + 1).map(u8::to_ascii_lowercase)
+            } else {
+                None
+            };
+            let exponent: &[u8] = match radix {
+                Some(b'x') => b"pP",
+                Some(b'b') => b"",
+                _ => b"eE",
+            };
             i += 1;
             while i < bytes.len()
                 && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
             {
-                if matches!(bytes[i], b'e' | b'E' | b'p' | b'P')
+                if exponent.contains(&bytes[i])
                     && matches!(bytes.get(i + 1), Some(b'+') | Some(b'-'))
                 {
                     i += 2;
@@ -255,4 +325,65 @@ pub fn unquote_simple_string(raw: &str) -> Option<String> {
         return None;
     }
     Some(inner.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kinds_and_text(src: &str) -> Vec<(TokenKind, &str)> {
+        tokenize(src)
+            .into_iter()
+            .filter(|t| t.kind != TokenKind::Whitespace)
+            .map(|t| (t.kind, &src[t.start..t.end]))
+            .collect()
+    }
+
+    fn lossless(src: &str) {
+        let joined: String = tokenize(src).iter().map(|t| t.slice(src)).collect();
+        assert_eq!(joined, src);
+    }
+
+    #[test]
+    fn hex_e_is_a_digit_not_an_exponent() {
+        let toks = kinds_and_text("x = 0x1E+v1 + 1e+5 + 0x1p+4 + 0b10+v2");
+        assert!(toks.contains(&(TokenKind::Number, "0x1E")));
+        assert!(toks.contains(&(TokenKind::Ident, "v1")));
+        assert!(toks.contains(&(TokenKind::Number, "1e+5")));
+        assert!(toks.contains(&(TokenKind::Number, "0x1p+4")));
+        assert!(toks.contains(&(TokenKind::Number, "0b10")));
+        assert!(toks.contains(&(TokenKind::Ident, "v2")));
+    }
+
+    #[test]
+    fn interpolated_string_expressions_are_tokens() {
+        let src = "print(`count {#v1:GetPlayers()} in {v1.Name} {{}} {f({a = 1})}`)";
+        lossless(src);
+        let toks = kinds_and_text(src);
+        assert_eq!(
+            toks.iter()
+                .filter(|t| *t == &(TokenKind::Ident, "v1"))
+                .count(),
+            2
+        );
+        assert!(toks.contains(&(TokenKind::String, "`count {")));
+        assert!(toks.contains(&(TokenKind::String, "} in {")));
+        assert!(toks.contains(&(TokenKind::Ident, "a")));
+        assert_eq!(toks.last(), Some(&(TokenKind::Punct, ")")));
+    }
+
+    #[test]
+    fn nested_interpolation_and_escapes_stay_lossless() {
+        for src in [
+            "x = `a {`b {c}`} d`",
+            "x = `\\{not {y}\\``",
+            "x = `{ \"}\" }` .. v1",
+            "x = `unterminated {v1",
+            "x = `{--[[ } ]] v1}`",
+        ] {
+            lossless(src);
+        }
+        let toks = kinds_and_text("x = `{ \"}\" }` .. v1");
+        assert_eq!(toks.last(), Some(&(TokenKind::Ident, "v1")));
+    }
 }

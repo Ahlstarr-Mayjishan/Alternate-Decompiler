@@ -330,12 +330,29 @@ pub fn inject_inferred_param_comments(src: &str, sigs: &[InferredFunctionSig]) -
     if by_line.is_empty() {
         return (src.to_owned(), 0);
     }
-    let lines: Vec<&str> = src.lines().collect();
+    // Lines that begin inside a multi-line string or block comment (`[[...]]`, `--[[...]]`):
+    // a comment line inserted there would become part of the string or comment.
+    let mut inside: Vec<(usize, usize)> = super::lexer::tokenize(src)
+        .into_iter()
+        .filter(|t| matches!(t.kind, TokenKind::String | TokenKind::Comment))
+        .map(|t| (t.start, t.end))
+        .collect();
+    inside.retain(|&(start, end)| src[start..end].contains('\n'));
+    let mut span = 0usize;
+    // `split_inclusive` keeps each line's own ending, so CRLF files stay CRLF.
+    let lines: Vec<&str> = src.split_inclusive('\n').collect();
     let mut out = String::with_capacity(src.len() + by_line.len() * 64);
     let mut inserted = 0usize;
+    let mut offset = 0usize;
     for (idx, line) in lines.iter().enumerate() {
         let lineno = idx + 1;
-        if let Some(sig) = by_line.get(&lineno) {
+        while span < inside.len() && inside[span].1 <= offset {
+            span += 1;
+        }
+        let starts_inside = span < inside.len() && inside[span].0 < offset;
+        if let Some(sig) = by_line.get(&lineno)
+            && !starts_inside
+        {
             let prev_has_tag = idx > 0 && lines[idx - 1].contains("@inferred-params");
             if !prev_has_tag {
                 let indent: String = line
@@ -347,18 +364,42 @@ pub fn inject_inferred_param_comments(src: &str, sigs: &[InferredFunctionSig]) -
                     .iter()
                     .map(|p| format!("{}: {}", p.name, p.inferred_type))
                     .collect();
+                let newline = if line.ends_with("\r\n") { "\r\n" } else { "\n" };
                 out.push_str(&indent);
                 out.push_str("-- @inferred-params ");
                 out.push_str(&summary.join(", "));
-                out.push('\n');
+                out.push_str(newline);
                 inserted += 1;
             }
         }
         out.push_str(line);
-        out.push('\n');
-    }
-    if !src.ends_with('\n') && out.ends_with('\n') {
-        out.pop();
+        offset += line.len();
     }
     (out, inserted)
+}
+
+#[cfg(test)]
+mod lesson_tests {
+    use crate::decompile_polish::polish_luau_source_with_options;
+
+    #[test]
+    fn annotation_never_lands_inside_a_long_string() {
+        let src = "local s = [[\nabc]] local function f(p1) p1:FireServer(1) end\nlocal function g(p1) p1:FireServer(2) end\n";
+        let out = polish_luau_source_with_options(src, true).source;
+        assert!(
+            out.starts_with("local s = [[\nabc]] local function f("),
+            "{out}"
+        );
+        assert_eq!(out.matches("@inferred-params").count(), 1, "{out}");
+        let again = polish_luau_source_with_options(&out, true).source;
+        assert_eq!(again, out);
+    }
+
+    #[test]
+    fn annotation_keeps_crlf_line_endings() {
+        let src = "local x = 1\r\nlocal function g(p1) p1:FireServer(2) end\r\n";
+        let out = polish_luau_source_with_options(src, true).source;
+        assert!(out.contains("@inferred-params"), "{out}");
+        assert!(!out.replace("\r\n", "").contains('\n'), "{out:?}");
+    }
 }

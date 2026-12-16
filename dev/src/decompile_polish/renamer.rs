@@ -145,6 +145,75 @@ pub(super) fn significant_indices(tokens: &[Token]) -> Vec<usize> {
         .collect()
 }
 
+/// For each position in `sig`, true when that token is a table-constructor key
+/// (`{ key = ... }`, `{ a = 1, key = ... }`): an identifier right after `{`, `,` or `;`,
+/// followed by `=`, whose innermost open bracket is `{` with no block (`function`, `do`,
+/// `then`, ...) opened since. `a, v1 = 1, 2` and `f(); v1 = nil` are plain assignments.
+pub(super) fn table_key_flags(src: &str, tokens: &[Token], sig: &[usize]) -> Vec<bool> {
+    let mut flags = vec![false; sig.len()];
+    // b'{', b'(', b'[' for brackets, b'B' for a block closed by `end` / `until`.
+    let mut stack: Vec<u8> = Vec::new();
+    let mut pending_do = 0usize; // `while`/`for` headers whose `do` is not a block of its own
+    for p in 0..sig.len() {
+        let tok = &tokens[sig[p]];
+        let s = tok.slice(src);
+        if tok.kind == TokenKind::Ident
+            && stack.last() == Some(&b'{')
+            && p > 0
+            && matches!(tokens[sig[p - 1]].slice(src), "{" | "," | ";")
+            && sig.get(p + 1).map(|&t| tokens[t].slice(src)) == Some("=")
+        {
+            flags[p] = true;
+        }
+        if tok.kind == TokenKind::Punct {
+            match s {
+                "{" => stack.push(b'{'),
+                "(" => stack.push(b'('),
+                "[" => stack.push(b'['),
+                "}" | ")" | "]" => {
+                    let want = match s {
+                        "}" => b'{',
+                        ")" => b'(',
+                        _ => b'[',
+                    };
+                    if stack.contains(&want) {
+                        while let Some(top) = stack.pop() {
+                            if top == want {
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if tok.kind == TokenKind::Keyword {
+            match s {
+                "function" | "if" | "repeat" => stack.push(b'B'),
+                "while" | "for" => {
+                    stack.push(b'B');
+                    pending_do += 1;
+                }
+                "do" => {
+                    if pending_do > 0 {
+                        pending_do -= 1;
+                    } else {
+                        stack.push(b'B');
+                    }
+                }
+                "end" | "until" if stack.contains(&b'B') => {
+                    while let Some(top) = stack.pop() {
+                        if top == b'B' {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    flags
+}
+
 pub(super) fn tok_str<'a>(
     src: &'a str,
     tokens: &[Token],
@@ -658,12 +727,13 @@ pub fn rename_anonymous_locals(src: &str, tokens: &[Token]) -> RenameOutcome {
 
     // Apply token-level replacement, strictly skipping:
     // - tokens immediately after `.` or `:` (member/method access),
-    // - table literal keys (`{ key = ... }` or `, key = ...` where previous sig token is `{` / `,` / `;` and next sig token is `=`).
+    // - table literal keys (`{ key = ... }`, `{ a = 1, key = ... }`; see `table_key_flags`).
     let mut sig_pos_by_tok: HashMap<usize, usize> = HashMap::with_capacity(sig.len());
     for (sp, &tok_idx) in sig.iter().enumerate() {
         sig_pos_by_tok.insert(tok_idx, sp);
     }
 
+    let table_keys = table_key_flags(src, tokens, &sig);
     let mut out = String::with_capacity(src.len() + 256);
     for (tok_idx, tok) in tokens.iter().enumerate() {
         if tok.kind == TokenKind::Ident
@@ -675,9 +745,8 @@ pub fn rename_anonymous_locals(src: &str, tokens: &[Token]) -> RenameOutcome {
             } else {
                 None
             };
-            let next = tok_str(src, tokens, &sig, sp + 1);
             let is_member = matches!(prev, Some("." | ":"));
-            let is_table_key = matches!(prev, Some("{" | "," | ";")) && next == Some("=");
+            let is_table_key = table_keys[sp];
             if !is_member && !is_table_key {
                 out.push_str(replacement);
                 continue;
@@ -690,5 +759,47 @@ pub fn rename_anonymous_locals(src: &str, tokens: &[Token]) -> RenameOutcome {
         source: out,
         renames,
         anon_local_decls,
+    }
+}
+
+#[cfg(test)]
+mod lesson_tests {
+    use crate::decompile_polish::polish_luau_source;
+
+    #[test]
+    fn renames_inside_interpolated_strings() {
+        let src = "local v1 = game:GetService(\"Players\")\nprint(`count {#v1:GetPlayers()} in {v1.Name}`)\n";
+        let out = polish_luau_source(src).source;
+        assert_eq!(
+            out,
+            "local Players = game:GetService(\"Players\")\nprint(`count {#Players:GetPlayers()} in {Players.Name}`)\n"
+        );
+    }
+
+    #[test]
+    fn multiple_assignment_targets_are_not_table_keys() {
+        let src = "local v1 = game:GetService(\"Players\")\nlocal a\na, v1 = 1, 2\nf(); v1 = nil\n";
+        let out = polish_luau_source(src).source;
+        assert_eq!(
+            out,
+            "local Players = game:GetService(\"Players\")\nlocal a\na, Players = 1, 2\nf(); Players = nil\n"
+        );
+    }
+
+    #[test]
+    fn table_keys_stay_even_after_blocks_and_calls() {
+        let src = "local v1 = game:GetService(\"Players\")\nlocal t = { v1 = 1, f(x, y), [k] = 2; v1 = 3, cb = function() local a; v1 = 4 end, v1 = 5 }\n";
+        let out = polish_luau_source(src).source;
+        assert_eq!(
+            out,
+            "local Players = game:GetService(\"Players\")\nlocal t = { v1 = 1, f(x, y), [k] = 2; v1 = 3, cb = function() local a; Players = 4 end, v1 = 5 }\n"
+        );
+    }
+
+    #[test]
+    fn hex_literal_does_not_hide_a_rename() {
+        let src = "local v1 = game:GetService(\"Players\")\nprint(0x1E+v1)\n";
+        let out = polish_luau_source(src).source;
+        assert!(out.ends_with("print(0x1E+Players)\n"), "{out}");
     }
 }

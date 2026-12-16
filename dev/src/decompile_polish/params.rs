@@ -5,7 +5,7 @@
 //! new name collides with nothing in the function body and is not re-declared by nested scopes.
 
 use super::lexer::{Token, TokenKind};
-use super::renamer::{significant_indices, tok_kind, tok_str};
+use super::renamer::{significant_indices, table_key_flags, tok_kind, tok_str};
 use std::collections::{HashMap, HashSet};
 
 const MAX_BODY_TOKENS: usize = 200_000;
@@ -42,6 +42,7 @@ fn member_evidence(member: &str) -> Option<&'static str> {
 /// Returns the rewritten source and the number of renamed parameters.
 pub fn rename_parameters(src: &str, tokens: &[Token]) -> (String, usize) {
     let sig = significant_indices(tokens);
+    let table_keys = table_key_flags(src, tokens, &sig);
     let s = |p: usize| tok_str(src, tokens, &sig, p).unwrap_or("");
 
     // Match `function ... end` extents with a block stack.
@@ -238,10 +239,9 @@ pub fn rename_parameters(src: &str, tokens: &[Token]) -> (String, usize) {
             }
             let Some(new) = map.get(s(q)) else { continue };
             let prev = s(q - 1);
-            let next = s(q + 1);
             let in_params = q < body_start;
             let is_member = matches!(prev, "." | ":");
-            let is_key = matches!(prev, "{" | "," | ";") && next == "=" && !in_params;
+            let is_key = table_keys[q] && !in_params;
             if is_member || is_key {
                 continue;
             }
