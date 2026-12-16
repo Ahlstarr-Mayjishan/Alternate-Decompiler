@@ -636,6 +636,28 @@ class ReceiverStateTests(unittest.TestCase):
             live.write_carry(out, 1, "S44", got[0], got[1], [], got[2], got[3], got[4])
             self.assertEqual(live.carry_totals(out, 1, "S44", stream)[3][0]["sends"], 45)  # and again after the carry was rewritten
 
+    def test_legacy_carry_from_an_earlier_session_is_not_counted_twice(self):
+        """A carry written before per-session totals (Wave 18 and older) by session A, read after the agent restarted as B and kept
+        appending to the same evidence file: A's lines are recomputed from the stream, so only the carry's `base` may be added."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+
+            def line(sid):
+                return {"kind": "argShape", "path": "Game.R", "className": "RemoteEvent", "direction": "S->C", "count": 1, "arities": [1],
+                        "types": ["string"], "session": sid}
+
+            older = live.compact_evidence([line("Z")] * 4)  # from before session A, no longer in the stream
+            stream_a = [line("A")] * 10
+            carry = {"placeId": 1, "session": "A", "argShapes": live.compact_evidence(older + stream_a), "base": older}
+            (out / "live-evidence-carry.json").write_text(json.dumps(carry), encoding="utf-8")
+            stream = stream_a + [line("B")] * 5
+            self.assertEqual(live.carry_totals(out, 1, "B", stream)[1][0]["count"], 19)  # 4 + 10 + 5, not 4 + 10 + 10 + 5
+            # the writer session's lines are gone (file reset): the carried total is the only copy of them
+            self.assertEqual(live.carry_totals(out, 1, "B", [line("B")] * 5)[1][0]["count"], 19)
+            # same session as the writer: unchanged rule
+            self.assertEqual(live.carry_totals(out, 1, "A", stream_a)[1][0]["count"], 14)
+
     def test_compact_timing_rules(self):
         base = {"kind": "timing", "direction": "C->S", "className": "RemoteEvent", "path": "A/B"}
         rows = live.compact_timing([
