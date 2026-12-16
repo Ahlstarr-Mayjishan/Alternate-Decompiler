@@ -9,6 +9,7 @@ from urllib.parse import quote
 from .analyzer import _clean_inline
 from .data_schemas import attribute_pages, attribute_sections, attribute_summary, render_data_schemas_markdown, render_ui_tree_markdown, render_world_tree_markdown
 from .diagrams import build_graphs_markdown
+from .brain_precompute import precompute
 from .fast_index import write_query_sqlite
 from .graph import _is_library_node, _subsystem_name
 from .packets import render_packets_markdown
@@ -24,7 +25,6 @@ from .ui_map import render_ui_map_markdown
 # Visible MCP tools, in MCP_TOOLS order (kept in sync by tests/reference_analysis.py).
 MCP_VISIBLE_TOOLS = (
     "get_game_brain",
-    "get_feature_clusters",
     "get_update_diff",
     "get_anti_cheat_map",
     "get_protocol",
@@ -1170,6 +1170,8 @@ def render(directory, export, graph, hashes):
     write_file(directory, "INTERACTION-SURFACE.md", render_interaction_surface_md(graph.get("interactionSurface") or {}, max_bytes=PAGE_BYTES - 256))
     # Clean the typed object (names in strings and keys, known UserId numbers) so graph.json and query.sqlite share it.
     graph = privacy.active().scrub_obj(graph)
+    # Brain summaries come from the scrubbed graph, so the query-side fallback for older workspaces gives the same result.
+    precompute(graph)
     hashes = privacy.active().scrub_obj(hashes)
     graph_raw = json_bytes(graph)
     write_file(directory, "graph.json", graph_raw)

@@ -102,6 +102,7 @@ def write_query_sqlite(stage: Path, graph: dict, graph_bytes: bytes) -> Path:
             "decompileHealth",
             "dedup",
             "executionDomains",
+            "featureClusters",
             "flows",
             "hubs",
             "interactionSurface",
@@ -115,6 +116,7 @@ def write_query_sqlite(stage: Path, graph: dict, graph_bytes: bytes) -> Path:
             "protocol",
             "stateBus",
             "stats",
+            "topCalledSymbols",
             "uiMap",
             "verifiedLiveFlows",
         ):
