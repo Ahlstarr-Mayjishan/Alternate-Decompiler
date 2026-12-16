@@ -170,16 +170,16 @@ fn write_agent_guides(
 # Roblox Game Codebase — AI Agent Guide\n\n\
 This converted Rojo workspace comes with a pre-indexed static knowledge graph (`_ref/graph.json`),\n\
 verified Mermaid diagrams (`_ref/GRAPHS.md`), live world/UI snapshots (`_ref/WORLD-TREE.md`, `_ref/UI-TREE.md`),\n\
-data table union schemas (`_ref/DATA-SCHEMAS.md`), and a **20-tool local MCP server** (`{SERVER_NAME}`).\n\n\
+data table union schemas (`_ref/DATA-SCHEMAS.md`), and a local MCP server (`{SERVER_NAME}`).\n\n\
 ## 1. Use the `{SERVER_NAME}` MCP Server First (Saves 80%+ Tokens)\n\n\
 Auto-configured in `.mcp.json` (Claude Code / Antigravity / OpenCode / Windsurf), `.cursor/mcp.json` (Cursor),\n\
 `.vscode/mcp.json` (VS Code / Copilot / Cline), `.roo/mcp.json` (Roo Code), and `mcp-snippet.json`.\n\n\
 Preferred tool workflow:\n\
-1. `get_game_brain` / `get_feature_clusters` / `get_ui_map` — map the game architecture, UI controllers & core gameplay modules.\n\
-2. `render_subgraph` / `find_shortest_path` / `analyze_impact` — draw exact verified graphs & trace causal chains.\n\
-3. `get_script_dossier` — one-shot full dossier for any script (context, deps, remotes, state bus, OOP classes, pitfalls, outline).\n\
-4. `get_remote_protocol` / `find_remote_callers_deep` / `get_state_bus` / `get_classes` — inspect C->S/S->C contracts, Attribute/Tag Owner+Type XREFs, and OOP classes.\n\
-5. `inspect_data_table` / `get_update_diff` / `read_script_lines` — read union schemas, semantic patch diffs, or targeted line ranges without opening huge files.\n\n\
+1. `get_game_brain` — architecture overview: hubs, top remotes, flows, mechanics counts.\n\
+2. `get_feature_brief` — one call per feature question: remotes, packets, flows, state keys and source slices.\n\
+3. `get_protocol` / `trace` — C->S/S->C remote and packet contracts; dependencies, callers, impact and shortest paths.\n\
+4. `get_script` / `search` — one script's dossier or exact line range; symbol and text search.\n\
+5. `get_live_status` — Live Mode generation and what changed. The server lists every tool in `tools/list`; older tool names stay callable.\n\n\
 ## 2. CLI Fallback (When MCP Is Disabled)\n\n\
 ```powershell\n\
 \"{exe_str}\" --query \"{ws_str}\" overview --compact\n\
@@ -200,7 +200,7 @@ Preferred tool workflow:\n\
         "{AUTO_MARKER}\n\
 # Claude Code Workspace Instructions\n\n\
 - Use the pre-configured **`{SERVER_NAME}`** MCP server (`.mcp.json`) for all game architecture, Remote, State Bus, OOP Class, Data Schema, and graph queries before grepping raw files.\n\
-- Read `AGENTS.md` and `_ref/AGENT-QUICKSTART.md` for the full 20-tool workflow and CLI fallback commands.\n"
+- Read `AGENTS.md` and `_ref/AGENT-QUICKSTART.md` for the tool workflow and CLI fallback commands.\n"
     );
     if write_owned_markdown(&workspace.join("CLAUDE.md"), &claude_md)? {
         written.push("CLAUDE.md".to_owned());

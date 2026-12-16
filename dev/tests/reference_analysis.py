@@ -427,6 +427,34 @@ return {}
         render = importlib.import_module("potassium_ref_pkg.render")
         self.assertEqual(tuple(t["name"] for t in mcp.MCP_TOOLS), render.MCP_VISIBLE_TOOLS)
 
+    # Byte budget for the tools/list reply (tool schemas count against small client budgets). Lower it when the surface shrinks.
+    TOOLS_LIST_MAX_BYTES = 21000
+
+    def test_mcp_tools_list_stays_within_byte_budget(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_query_pkg import mcp
+        sizes = {t["name"]: len(json.dumps(t, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) for t in mcp.MCP_TOOLS}
+        total = len(json.dumps({"tools": mcp.MCP_TOOLS}, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        table = ", ".join(f"{name}={size}" for name, size in sorted(sizes.items(), key=lambda kv: -kv[1]))
+        self.assertLessEqual(total, self.TOOLS_LIST_MAX_BYTES, f"tools/list is {total} bytes; per tool: {table}")
+
+    def test_agent_docs_name_only_visible_mcp_tools(self):
+        """Agent-facing docs recommend visible tools only (deprecated aliases stay callable but are not advertised), and state no tool count."""
+        import re
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_query_pkg import mcp
+        visible = {t["name"] for t in mcp.MCP_TOOLS}
+        tool_like = re.compile(r"`((?:get|find|read|inspect|render|analyze|search|live)_[a-z_]+|trace|search)`")
+        count_claim = re.compile(r"\b\d+[- ]tool|\b\d+ compact-JSON tools|\(\d+ tools\b")
+        for path in (ROOT / "src/bin/tui/mcp_setup.rs", ROOT / "START-HERE.txt", ROOT.parent / "START-HERE.txt", ROOT / "DEV.md",
+                     ROOT / "scripts/potassium_ref_pkg/render.py"):
+            text = path.read_text(encoding="utf-8-sig")
+            self.assertIsNone(count_claim.search(text), f"{path.name}: hard-coded tool count")
+            if path.suffix == ".py":
+                continue
+            for name in tool_like.findall(text):
+                self.assertIn(name, visible, f"{path.name} recommends `{name}`, which is not a visible MCP tool")
+
     def test_all_generated_markdown_links_are_relative_to_their_page(self):
         from urllib.parse import unquote
         import re
