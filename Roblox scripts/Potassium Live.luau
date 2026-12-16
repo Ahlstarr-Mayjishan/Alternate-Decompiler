@@ -651,10 +651,10 @@ local function refreshPlayerNames()
 		if type(name) == "string" and name ~= "" then
 			rememberPlayerKey(playerNames, name)
 		end
-		if type(display) == "string" and #display >= 3 and not displayNameSkip[string.lower(display)] then
+		if type(display) == "string" and #display >= 3 and not displayNameSkip[string.lower(display :: any)] then
 			rememberPlayerKey(playerNames, display)
 		end
-		if type(userId) == "number" and userId > 0 and userId == math.floor(userId) then
+		if type(userId) == "number" and userId > 0 and userId == math.floor(userId :: any) then
 			rememberPlayerKey(playerIds, string.format("%d", userId))
 		end
 	end
