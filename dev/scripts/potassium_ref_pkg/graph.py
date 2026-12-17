@@ -12,7 +12,7 @@ from .argtypes import (PROVENANCE as ARG_TYPE_PROVENANCE, USAGE_PROVENANCE, FORW
                        merge_payload_keys, merge_slot_types)
 from .arch_detect import build_unique_remote_name_map, detect_network_architecture, extract_module_oop_remote_wrappers, extract_service_rpc_map
 from .data_schemas import build_data_schemas
-from .knowledge import detect_library
+from .knowledge import build_app_state, build_player_data, detect_library
 from .model import FORMAT, HEADER_LINES, REMOTES, SCRIPTS, VERSION, RefError, is_roblox_core_segments, no_links, normalize_player_segments, read_bytes, read_json, regular
 from .semantics import aggregate_semantics
 from .surface import (build_interaction_surface, fuse_live_listener, fuse_live_shape, fuse_live_timing, live_listener_map, live_remote_lookup,
@@ -1043,6 +1043,11 @@ def build_graph(export, watch, previous, spy_events=None):
             if cur in scripts and scripts[cur].get("exports"):
                 sdata["exports"] = list(scripts[cur]["exports"])
     sem_bundle = aggregate_semantics(export, scripts, hubs, clone_to_canonical, _is_library_node)
+    _skip = {sid for sid in scripts if sid in clone_set or _is_library_node(export.nodes[sid])}
+    for _key, _value in (("appState", build_app_state(export, scripts, all_module_calls, _skip)),
+                         ("playerData", build_player_data(export, scripts, _skip))):
+        if _value:
+            sem_bundle["stateBus"][_key] = _value  # app state stores (Rodux/Reflex/Charm) and player data sync (Profile/Replica)
     ui_map = build_ui_map(export, scripts, flows, sem_bundle["stateBus"], clone_to_canonical)
     mech_loops.sort(key=lambda x: (x["api"], export.nodes[x["script"]].logical, x["line"]))
     mech_tables.sort(key=lambda x: (x["isLibrary"], -x["entries"], x["logicalPath"], x["id"]))

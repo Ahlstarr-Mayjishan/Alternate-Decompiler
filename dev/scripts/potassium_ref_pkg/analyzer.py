@@ -1,7 +1,7 @@
 """Per-script static analyzer: requires, remotes, protocol payloads, exports, and mechanics."""
 import json
 import re
-from .knowledge import detect_library, module_call_target, tag_component_from_call
+from .knowledge import detect_library, extract_app_patterns, module_call_target, tag_component_from_call
 from .argtypes import make_arg_type_inferer, make_listener_usage_inferer, static_arg_slots
 from .pacing import make_pacer
 from .luau_parser import Expr, Parser, SyntaxIssue
@@ -887,6 +887,12 @@ def analyze_script(export, node, parse_cache=None):
             result["exportsStatus"] = "unknown"
             issue("exports", parser.returns[0][0].token.line if parser.returns[0] else 1, "Returned value/table is dynamic or re-exported; exports are not guessed")
     mech["pitfalls"] = _detect_static_pitfalls(node, parser)
+
+    def parse_module(mid):
+        mod = export.nodes.get(mid)
+        return None if mod is None or mod.missing else _cached_parse(mod, parse_cache)[0]
+
+    result.update(extract_app_patterns(resolver, parser, node, result["remotes"], parse_module))  # codeUi / appState / playerData
     listener_types = None
     for ev in proto_events:
         params = ev.get("params")

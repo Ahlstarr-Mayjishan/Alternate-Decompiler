@@ -68,6 +68,12 @@ def build_ui_map(export, scripts_map, flows, state_bus, clone_to_canonical) -> l
         if node.id in clone_set:
             continue
         sg = _screen_gui_of(list(node.segments))
+        code_ui = (scripts_map.get(node.id) or {}).get("codeUi")
+        if code_ui and any(seg.lower() in _LIB_SEGMENTS for seg in node.segments):
+            code_ui = None
+        if not sg and code_ui:  # UI built in code (React/Fusion/Vide/Iris): group by its mount name, else by framework
+            named = [r["name"] for r in code_ui["roots"] if r.get("name")]
+            sg = named[0] if named else f"{'/'.join(code_ui['frameworks'])} UI (code)"
         if not sg:
             continue
         bucket = by_gui.setdefault(
@@ -80,6 +86,7 @@ def build_ui_map(export, scripts_map, flows, state_bus, clone_to_canonical) -> l
                 "triggers": set(),
                 "staticButtons": set(),
                 "attributes": set(),
+                "frameworks": set(),
                 "liveButtons": live_buttons_by_gui.get(sg, [])[:30],
             },
         )
@@ -97,6 +104,19 @@ def build_ui_map(export, scripts_map, flows, state_bus, clone_to_canonical) -> l
                 if bname and len(found_btns) < 20:
                     found_btns.add(bname)
 
+        code_entry = None
+        if code_ui:
+            bucket["frameworks"].update(code_ui["frameworks"])
+            code_btns = []
+            for b in code_ui["buttons"]:
+                rec = {"label": b["label"], "class": b["class"], "line": b["line"]}
+                if b.get("remotes"):
+                    rec["remotes"] = sorted(export.nodes[t].logical for t in b["remotes"] if t in export.nodes)
+                code_btns.append(rec)
+                if len(found_btns) < 20:
+                    found_btns.add(b["label"])
+            code_entry = {"frameworks": code_ui["frameworks"], "elements": code_ui["elements"],
+                          "components": code_ui["components"], "buttons": code_btns[:16], "roots": code_ui["roots"]}
         bucket["remotesSent"].update(rem_sent)
         bucket["remotesListened"].update(rem_list)
         bucket["triggers"].update(trigs)
@@ -112,6 +132,7 @@ def build_ui_map(export, scripts_map, flows, state_bus, clone_to_canonical) -> l
             "triggers": trigs[:8],
             "remotesSent": rem_sent[:12],
             "remotesListened": rem_list[:8],
+            **({"codeUi": code_entry} if code_entry else {}),
         })
 
     # Include ScreenGuis that only appeared in live uiButtons snapshot
@@ -125,6 +146,7 @@ def build_ui_map(export, scripts_map, flows, state_bus, clone_to_canonical) -> l
                 "triggers": set(),
                 "staticButtons": set(),
                 "attributes": set(),
+                "frameworks": set(),
                 "liveButtons": btns[:30],
             }
 
@@ -140,6 +162,7 @@ def build_ui_map(export, scripts_map, flows, state_bus, clone_to_canonical) -> l
             "staticButtons": sorted(data["staticButtons"])[:24],
             "liveButtons": data["liveButtons"],
             "attributes": sorted(data["attributes"])[:16],
+            **({"builtWith": sorted(data["frameworks"])} if data["frameworks"] else {}),
             "scripts": data["scripts"][:24],
         })
     out.sort(key=lambda x: (-(len(x["remotesSent"]) * 3 + x["scriptCount"] + len(x["liveButtons"])), x["screenGui"]))
@@ -169,6 +192,14 @@ def render_ui_map_markdown(ui_map: list[dict], md_fn, quote_fn, shorten_path_fn,
         lines.append(f"## {md_fn(g['screenGui'])} ({g['scriptCount']} scripts -> `{md_fn(rem_s)}`)\n")
         if btn_s:
             lines.append(f"- **Buttons**: `{md_fn(btn_s)}`")
+        if g.get("builtWith"):
+            code_scripts = [sc for sc in g["scripts"] if sc.get("codeUi")]
+            n_el = sum(sum(sc["codeUi"]["elements"].values()) for sc in code_scripts)
+            lines.append(f"- **Built in code**: {md_fn(', '.join(g['builtWith']))} ({n_el} elements in {len(code_scripts)} scripts)")
+            for sc in code_scripts[:3]:
+                for b in sc["codeUi"]["buttons"][:4]:
+                    target = f" -> `{md_fn(', '.join(disambig_fn(b['remotes'])[:3]))}`" if b.get("remotes") else ""
+                    lines.append(f"  - `{md_fn(clean_fn(b['label'], 26))}` ({b['class']}, line {b['line']}){target}")
         if g["attributes"]:
             lines.append("- **Attributes**: " + ", ".join(f"`{md_fn(clean_fn(a, 28))}`" for a in g["attributes"][:6]))
         for sc in g["scripts"][:4]:

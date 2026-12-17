@@ -1008,6 +1008,7 @@ def render(directory, export, graph, hashes):
                 f"- `{md(_clean_inline(item['key'], 42))}`{badge} ({item['writerCount']}W / {item['readerCount']}R / {item['listenerCount']}L) "
                 f"— writes: `{md(w_s)}` -> reads/listens: `{md(r_s)}`"
             )
+    bus_preview.extend(_app_state_lines(sbus.get("appState")) + _player_data_lines(sbus.get("playerData")))
     if not bus_preview:
         bus_preview.append("- No Attribute or CollectionService Tag state buses detected.")
     write_file(directory, "STATE-BUS.md", bounded_preview(bus_doc, bus_preview))
@@ -1192,3 +1193,56 @@ def render(directory, export, graph, hashes):
     write_file(directory, ".generation.json", json_bytes({"format": FORMAT, "formatVersion": 1, "files": files}))
 
 
+def _short_list(items, limit=8, width=24):
+    items = list(items)
+    text = ", ".join(shorten(str(x), width) for x in items[:limit])
+    return text + (f" (+{len(items) - limit})" if len(items) > limit else "")
+
+
+def _app_state_lines(app):
+    """STATE-BUS.md: Rodux / Reflex / Charm stores and who dispatches which action."""
+    if not app:
+        return []
+    out = [f"## App state ({app.get('storeTotal', 0)} stores · {app.get('dispatchTotal', 0)} dispatches)\n"]
+    for st in app.get("stores", [])[:24]:
+        head = f"{st['framework']} {st['kind']}" + (f" `{md(st['name'])}`" if st.get("name") else "")
+        bits = [f"in `{md(shorten_path(st['script'], 40))}`"]
+        if st.get("stateKeys"):
+            bits.append(f"state: `{md(_short_list(st['stateKeys']))}`")
+        if st.get("actions"):
+            bits.append(f"actions: `{md(_short_list(st['actions']))}`")
+        if st.get("slices"):
+            bits.append(f"slices: `{md(_short_list(st['slices']))}`")
+        if st.get("remotes") or st.get("direction"):
+            bits.append(f"sync {st.get('direction', '')} {_short_list(st.get('remotes') or [])}".rstrip())
+        out.append(f"- {head} — " + " · ".join(bits))
+    for d in app.get("dispatches", [])[:24]:
+        to = d.get("target") or d.get("via")
+        where = f" -> `{md(shorten_path(to, 34))}`" if to else ""
+        handled = f" · handled by `{md(_short_list(p.split('/')[-1] for p in d['handledBy']))}`" if d.get("handledBy") else ""
+        out.append(f"- `{md(d['action'])}` {d['op']} from `{md(shorten_path(d['from'], 34))}:{d['line']}`{where}{handled}")
+    out.append("")
+    return out
+
+
+def _player_data_lines(pd):
+    """STATE-BUS.md: ProfileStore/ProfileService stores and Replica classes (what the server writes, what clients hear)."""
+    if not pd:
+        return []
+    out = ["## Player data (profiles + replicas)\n"]
+    for st in pd.get("profileStores", [])[:12]:
+        keys = f" — template: `{md(_short_list(st.get('templateKeys') or []))}`" if st.get("templateKeys") else ""
+        out.append(f"- {st['framework']} store `{md(st.get('name') or '?')}` in `{md(shorten_path(st['script'], 40))}`{keys}")
+    for c in pd.get("replicaClasses", [])[:16]:
+        bits = []
+        if c.get("dataKeys"):
+            bits.append(f"data: `{md(_short_list(c['dataKeys']))}`")
+        if c.get("serverWrites"):
+            bits.append(f"server writes: `{md(_short_list(c['serverWrites']))}`")
+        if c.get("clientListens"):
+            bits.append(f"client listens: `{md(_short_list(c['clientListens']))}`")
+        if c.get("clientScripts"):
+            bits.append(f"clients: `{md(_short_list(p.split('/')[-1] for p in c['clientScripts']))}`")
+        out.append(f"- Replica `{md(c['class'])}`" + (" — " + " · ".join(bits) if bits else ""))
+    out.append("")
+    return out

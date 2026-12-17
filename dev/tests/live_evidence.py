@@ -4,6 +4,7 @@ import importlib.util
 import inspect
 import json
 import re
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -291,6 +292,22 @@ class OverlayTests(OverlayBase, unittest.TestCase):
                 # evidence of another place is never shown
                 self.write_overlay(out, 5, [shape(ACTION, "S->C", 3, [2], ["string", "number"])], place=99)
                 self.assertNotIn("evidenceOverlay", self.action(holder)[1])
+            finally:
+                close_index(holder.index)
+
+    def test_same_size_rewrite_within_one_tick_is_read_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = self.make(tmp)
+            holder = self.mcp._IndexHolder(out)
+            try:
+                self.write_overlay(out, 1, [shape(ACTION, "S->C", 9, [1], ["string"])])
+                self.assertEqual(self.action(holder)[1]["evidenceOverlay"]["rev"], 1)
+                path = out / "live-evidence.json"
+                before = os.stat(path)
+                self.write_overlay(out, 2, [shape(ACTION, "S->C", 9, [1], ["string"])])  # same length as rev 1
+                os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))  # as if written in the same tick
+                self.assertEqual(os.stat(path).st_size, before.st_size)
+                self.assertEqual(self.action(holder)[1]["evidenceOverlay"]["rev"], 2)
             finally:
                 close_index(holder.index)
 
