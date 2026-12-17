@@ -1241,7 +1241,7 @@ def _tally(totals: Counter, result: dict) -> None:
     totals["final:" + bucket(final)] += 1
 
 
-def _script_entry(result: dict) -> tuple[dict, bytes | None]:
+def _script_entry(result: dict, texts: bool = False) -> tuple[dict, bytes | None]:
     entry = {
         "best": result["best"],
         "bestScore": result["bestScore"],
@@ -1265,6 +1265,9 @@ def _script_entry(result: dict) -> tuple[dict, bytes | None]:
     if merged:
         source = merged.get("source")
         entry["merged"] = {k: merged.get(k) for k in ("score", "base", "swapped", "tried", "skipped", "counts", "functions")}
+        if merged.get("noGain"):  # source text only when asked (bench diagnosis on public test code)
+            entry["merged"]["noGain"] = [n if texts else {k: v for k, v in n.items() if not k.endswith("Text")}
+                                         for n in merged["noGain"]]  # fmt: skip
     return entry, source
 
 
@@ -1323,11 +1326,13 @@ BYTECODE_SUFFIXES = (".bin", ".luauc", ".bytecode")
 
 
 def score_folder(
-    folder: Path, compiler: Path, alts: list[tuple[str, Path]], merge: bool = True, out: Path | None = None
+    folder: Path, compiler: Path, alts: list[tuple[str, Path]], merge: bool = True, out: Path | None = None,
+    texts: bool = False,
 ) -> dict:
     """Bench mode: every bytecode file in ``folder`` against same-stem sources from each ``--alt`` folder.
 
-    No source names or text are printed or stored, only scores. With ``out``,
+    No source names or text are printed or stored, only scores (``texts`` keeps the
+    function text of failed swaps, for bench diagnosis only). With ``out``,
     the merged sources are written there as ``<stem>.luau``.
     """
     totals = Counter()
@@ -1346,7 +1351,7 @@ def score_folder(
             totals["noCandidate"] += 1
             continue
         result = pick(orig, compiler, candidates, merge=merge)
-        entry, merged_source = _script_entry(result)
+        entry, merged_source = _script_entry(result, texts)
         scripts.append({"bytecode": bc_path.name, **entry})
         _tally(totals, result)
         totals["scriptWin:" + (result["best"] or "none")] += 1

@@ -124,7 +124,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # 3. round-trip per function + ensemble
     chosen = work / "ensemble"
-    report = rt.score_folder(bc_dir, compiler, alts, merge=True, out=chosen)
+    report = rt.score_folder(bc_dir, compiler, alts, merge=True, out=chosen, texts=args.diagnose)
 
     # 4. behaviour of every output and of the ensemble
     def behaves(source: Path, stem: str) -> bool:
@@ -252,7 +252,7 @@ def diagnose(report: dict, bc_dir: Path, compiler: Path, alts: list[tuple[str, P
                     f"fn {note['fnBefore']} -> alt {note['fnAlt']} -> spliced {note['fnAfter']}; "
                     f"script {note['scriptBefore']} -> {note['scriptAfter']}; dropped {note['dropped']}; "
                     f"upvalues base {note['upvalues'][0]} alt {note['upvalues'][1]}",
-                    "```lua", "-- base --", *note["baseText"].splitlines()[:12], "-- alt --", *note["altText"].splitlines()[:12], "```",
+                    "```lua", "-- base --", *note.get("baseText", "").splitlines()[:12], "-- alt --", *note.get("altText", "").splitlines()[:12], "```",
                 ]  # fmt: skip
         # (3) functions no output matches: why the closest one differs
         closest: dict[int, tuple[float, str]] = {}
