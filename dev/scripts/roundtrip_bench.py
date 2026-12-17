@@ -61,6 +61,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json", type=Path)
     ap.add_argument("--md", type=Path)
     args = ap.parse_args(argv)
+    # luau runs with cwd set to each case folder, so relative paths would break
+    args.luau = str(Path(args.luau).resolve()) if Path(args.luau).exists() else args.luau
+    args.luau_compile = str(Path(args.luau_compile).resolve()) if Path(args.luau_compile).exists() else args.luau_compile
 
     bench = _load_bench(args.bench_dir)
     only = args.only.split(",") if args.only else None
