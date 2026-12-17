@@ -77,6 +77,25 @@ class DebugLevels(unittest.TestCase):
                     self.assertIn(expected, locals_)
 
 
+class TypeInfoCounts(unittest.TestCase):
+    def test_types_only_where_compiled_with_types(self):
+        plain, _ = chunk("sample-g2.bin")
+        self.assertFalse(any(p.types for p in plain.protos))
+        typed, _ = chunk("sample-g2-types.bin")
+        self.assertEqual([p.types.params for p in typed.protos][:3], [[2, 2, 2], [2], [4, 2]])  # number, table
+
+    def test_audit_totals(self):
+        t = tool.audit([FIX / "sample-g2.bin", FIX / "sample-g2-types.bin"])["totals"]
+        self.assertEqual(
+            (t["functionsWithTypeInfo"], t["functionsWithTypedParams"], t["typedLocals"], t["scriptsWithTypes"]),
+            (6, 3, 2, 1),
+        )
+
+    def test_any_is_not_a_type_hint(self):
+        info = tool.parse_typeinfo(bytes([4, 0, 1, 5, 2, 15, 0x8F, 15, 0, 0, 0]), 3)
+        self.assertEqual((info.params, info.typed_params, info.locals, info.typed_locals), ([15, 0x8F], 0, [15], 0))
+
+
 class Containers(unittest.TestCase):
     def test_wrapped_g2_matches_raw(self):
         if not tool._zstd_backend():
