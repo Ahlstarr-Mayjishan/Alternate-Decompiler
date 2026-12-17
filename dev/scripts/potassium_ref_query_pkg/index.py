@@ -1929,6 +1929,32 @@ class GameRefIndex:
     ) -> dict:
         return self._typed_graph().analyze_impact(query, depth, direction, include_libraries)
 
+    def get_areas(self, query: str = "", limit: int = 40) -> dict:
+        """Coverage map: one row per area (network, UI, state, player data, ECS...) with its depth, what this game has
+        there, the _ref pages and the MCP call, plus the detected library copies (name, version, category, root)."""
+        areas = self._meta("areas", None)
+        libraries = self._meta("libraries", []) or []
+        if areas is None:
+            return {"query": query, "areas": [], "libraries": [],
+                    "hint": "This workspace predates the area map; rebuild it with --reindex to get _ref/README.md and this section."}
+        q = query.strip().lower()
+        lim = max(1, min(int(limit), 100))
+        matched = [a for a in areas if a.get("id", "").lower() == q] or [
+            a for a in areas if not q or q in a.get("id", "").lower() or q in a.get("title", "").lower()
+            or any(q in name.lower() for name in a.get("libraries", []))]
+        categories = {c for a in matched for c in a.get("categories", [])}
+        libs = [lib for lib in libraries if not q or lib.get("category") in categories
+                or q in (lib.get("name", "") + " " + (lib.get("package") or "")).lower()]
+        return {
+            "query": query,
+            "areaTotal": len(areas),
+            "areas": matched,
+            "libraryTotal": len(libraries),
+            "libraries": libs[:lim],
+            "note": "depth=analyzer: a dedicated pass reads the game's own use (found = items). depth=library-only: only which library, "
+                    "version and folder are known; scripts under a library root are vendor code and can be skipped.",
+        }
+
     def get_ui_map(self, query: str = "", limit: int = 30) -> dict:
         """Query ScreenGui -> Button -> Script -> Remote hierarchy."""
         ui_map = self._meta("uiMap", []) or []

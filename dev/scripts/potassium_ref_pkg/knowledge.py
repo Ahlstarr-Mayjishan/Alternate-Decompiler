@@ -484,3 +484,119 @@ def tag_component_from_call(resolver, call, script_name):
                 label, _ = _class_label(resolver, args[0], script_name)
                 return {"tag": tag, "framework": "Flamework", "component": label}
     return None
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Areas: the subjects a dev or an AI agent looks for, and where the output keeps each one. `found` counts what a
+# dedicated analyzer pass built (None = no such pass: the area is covered by library detection only, i.e. which
+# library, version and folder, not how the game uses it). `_ref/README.md`, `libraries/` and MCP
+# `lookup {"section": "areas"}` all read graph["areas"] and graph["libraries"]. To add an area, add one row here.
+
+LIBRARIES_PAGE = "libraries/list.md"
+AREAS = [
+    {"id": "network", "title": "Mạng (network)", "categories": ["network"],
+     "pages": ["REMOTES.md", "PROTOCOL.md", "PACKETS.md"], "mcp": 'get_protocol {"kind": "remote"} or {"kind": "packet"}'},
+    {"id": "modules", "title": "Module và require", "categories": [],
+     "pages": ["INDEX.md", "GRAPHS.md", "UNRESOLVED.md"], "mcp": 'trace {"mode": "dependencies", "query": "<script>"}'},
+    {"id": "framework", "title": "Framework: Knit, Flamework, Component", "categories": ["framework"],
+     "pages": ["CLASSES.md", "GAME-BRAIN.md"], "mcp": 'lookup {"section": "classes"}'},
+    {"id": "tags", "title": "Tag và attribute", "categories": [],
+     "pages": ["STATE-BUS.md"], "mcp": 'lookup {"section": "state_bus"}'},
+    {"id": "ui", "title": "Giao diện (UI)", "categories": ["ui"],
+     "pages": ["UI-MAP.md", "UI-TREE.md"], "mcp": 'lookup {"section": "ui"}'},
+    {"id": "mechanics", "title": "Bán hàng, phím bấm, dịch vụ, vòng lặp", "categories": [],
+     "pages": ["MECHANICS.md", "INTERACTION-SURFACE.md"], "mcp": 'lookup {"section": "mechanics"}'},
+    {"id": "flows", "title": "Luồng chạy từ script vào", "categories": [],
+     "pages": ["FLOWS.md"], "mcp": 'lookup {"section": "flows"}'},
+    {"id": "config", "title": "Bảng dữ liệu cấu hình", "categories": [],
+     "pages": ["DATA-SCHEMAS.md"], "mcp": 'lookup {"section": "mechanics", "filter": "tables"}'},
+    {"id": "state", "title": "Quản lý trạng thái: Rodux, Reflex, Charm", "categories": ["state"]},
+    {"id": "player-data", "title": "Dữ liệu người chơi: ProfileStore, Replica", "categories": ["data"]},
+    {"id": "ecs", "title": "ECS: Matter, jecs", "categories": ["ecs"]},
+    {"id": "gameplay", "title": "Hitbox, đạn, vùng: FastCast, ZonePlus", "categories": ["gameplay"]},
+    {"id": "motion", "title": "Chuyển động: Spring, Flipper, Otter", "categories": ["motion"]},
+    {"id": "admin", "title": "Admin và lệnh: Cmdr", "categories": ["admin"]},
+    {"id": "type-check", "title": "Kiểm kiểu lúc chạy: t", "categories": ["type-check"]},
+    {"id": "shared", "title": "Thư viện dùng chung: Promise, Signal, dọn dẹp, test", "categories": ["async", "events", "cleanup", "utility", "test", "unknown"]},
+]
+
+
+def _size(value):
+    return len(value) if isinstance(value, (list, dict)) else 0
+
+
+def _area_found(area_id, graph):
+    """Count of items a dedicated pass found for the area, with a short label; None when the area has no pass."""
+    if area_id == "network":
+        remotes, packets = _size(graph.get("remotes")), _size(graph.get("packets"))
+        return remotes + packets, f"{remotes} remote, {packets} packet"
+    if area_id == "modules":
+        n = sum(1 for e in graph.get("edges") or () if e.get("kind") == "require")
+        return n, f"{n} require"
+    if area_id == "framework":
+        n = _size(graph.get("classes"))
+        return n, f"{n} class"
+    if area_id == "tags":
+        bus = graph.get("stateBus") or {}
+        attrs, tags = _size(bus.get("attributes")), _size(bus.get("tags"))
+        return attrs + tags, f"{attrs} attribute, {tags} tag"
+    if area_id == "ui":
+        n = _size(graph.get("uiMap"))
+        return n, f"{n} ScreenGui"
+    if area_id == "mechanics":
+        mech = graph.get("mechanics") or {}
+        parts = {k: _size(mech.get(k)) for k in ("marketplaceIds", "keybinds", "services", "loops")}
+        return sum(parts.values()), f"{parts['marketplaceIds']} product ID, {parts['keybinds']} phím, {parts['services']} dịch vụ, {parts['loops']} vòng lặp"
+    if area_id == "flows":
+        n = _size(graph.get("flows"))
+        return n, f"{n} luồng"
+    if area_id == "config":
+        n = _size(graph.get("dataSchemas"))
+        return n, f"{n} bảng"
+    return None
+
+
+def summarize_libraries(export, scripts):
+    """One row per library copy (name + package + version): its top module, script count and best evidence."""
+    groups = {}
+    for sid, item in scripts.items():
+        lib = item.get("library")
+        if not lib or sid not in export.nodes:
+            continue
+        key = (lib.get("category") or "unknown", lib["name"], lib.get("package") or "", lib.get("version") or "")
+        logical = export.nodes[sid].logical
+        row = groups.get(key)
+        if row is None:
+            row = groups[key] = {"name": lib["name"], "category": key[0], "package": key[2] or None, "version": key[3] or None,
+                                 "confidence": lib.get("confidence", "high"), "evidence": lib.get("evidence", ""),
+                                 "root": logical, "scripts": 0}
+        row["scripts"] += 1
+        if (len(logical), logical) < (len(row["root"]), row["root"]):
+            row["root"], row["evidence"] = logical, lib.get("evidence", "")
+        if lib.get("confidence") == "high":
+            row["confidence"] = "high"
+    return [groups[key] for key in sorted(groups)]
+
+
+def build_areas(graph, libraries):
+    """graph["areas"]: every area in AREAS with its depth, what this game has there, and where to read it."""
+    rows = []
+    for area in AREAS:
+        found = _area_found(area["id"], graph)
+        libs = [lib for lib in libraries if lib["category"] in area["categories"]]
+        lib_names = sorted({lib["name"] + (f" {lib['version']}" if lib["version"] else "") for lib in libs})
+        pages = list(area.get("pages") or [])
+        if libs or found is None:
+            pages.append(LIBRARIES_PAGE)
+        rows.append({
+            "id": area["id"],
+            "title": area["title"],
+            "depth": "analyzer" if found is not None else "library-only",
+            "found": found[0] if found is not None else len(libs),
+            "foundLabel": found[1] if found is not None else f"{len(libs)} thư viện",
+            "categories": list(area["categories"]),
+            "libraries": lib_names,
+            "pages": pages,
+            "mcp": area.get("mcp") or f'lookup {{"section": "areas", "query": "{area["id"]}"}}',
+        })
+    return rows

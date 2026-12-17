@@ -223,6 +223,41 @@ class KnowledgeTests(unittest.TestCase):
         self.assertFalse([t for t in graph["stateBus"]["tags"] if t["key"] == "Sword"])
 
 
+    # 5. One entry page and one machine map per area -------------------------------------------------------
+    def test_readme_area_map_and_library_page(self):
+        f = self.fixture
+        folder(f, "pkgs", "Packages", "root")
+        folder(f, "idx", "_Index", "pkgs")
+        folder(f, "sigdir", "sleitnick_signal@2.0.1", "idx")
+        folder(f, "fusdir", "elttob_fusion@0.3.0", "idx")
+        f.add("sig", "signal", "sigdir", "local Signal = {}\nreturn Signal\n")
+        f.add("fus", "fusion", "fusdir", "return {}\n")
+        f.add("shop", "Shop", "movement", 'game.ReplicatedStorage.Buy:FireServer(1)\nreturn {}\n')
+        graph = f.write().graph()
+        areas = {a["id"]: a for a in graph["areas"]}
+        self.assertEqual(len(areas), 16)
+        self.assertEqual(areas["network"]["depth"], "analyzer")
+        self.assertGreaterEqual(areas["network"]["found"], 1)
+        self.assertEqual(areas["ui"]["libraries"], ["Fusion 0.3.0"])
+        self.assertEqual(areas["ecs"]["depth"], "library-only")
+        self.assertEqual(areas["ecs"]["found"], 0)
+        names = {(lib["name"], lib["version"], lib["scripts"]) for lib in graph["libraries"]}
+        self.assertIn(("Signal", "2.0.1", 1), names)
+        out = self.fixture.root / "_ref"
+        readme = (out / "README.md").read_text(encoding="utf-8")
+        self.assertIn("| Mạng (network) | phân tích riêng |", readme)
+        self.assertIn("[REMOTES.md](REMOTES.md)", readme)
+        self.assertIn("Fusion 0.3.0", readme)
+        self.assertLessEqual(len(readme.encode("utf-8")), ref.PAGE_BYTES)
+        listing = (out / "libraries/list.md").read_text(encoding="utf-8")
+        self.assertIn("Signal 2.0.1 (events)", listing)
+        self.assertIn("README.md", (out / "AGENT-QUICKSTART.md").read_text(encoding="utf-8"))
+        everything, ui = self.mcp(("lookup", {"section": "areas"}), ("lookup", {"section": "areas", "query": "ui"}))
+        self.assertEqual(everything["areaTotal"], 16)
+        self.assertEqual([a["id"] for a in ui["areas"]], ["ui"])
+        self.assertEqual([lib["name"] for lib in ui["libraries"]], ["Fusion"])
+
+
 def main():
     global QA
     parser = argparse.ArgumentParser()
