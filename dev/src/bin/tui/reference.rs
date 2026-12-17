@@ -89,6 +89,14 @@ const ANALYZER_PKG_FILES: &[(&str, &[u8])] = &[
         include_bytes!("../../../scripts/potassium_ref_pkg/surface.py"),
     ),
     (
+        "potassium_ref_pkg/actions.py",
+        include_bytes!("../../../scripts/potassium_ref_pkg/actions.py"),
+    ),
+    (
+        "potassium_ref_pkg/feature_map.py",
+        include_bytes!("../../../scripts/potassium_ref_pkg/feature_map.py"),
+    ),
+    (
         "potassium_ref_pkg/brain_precompute.py",
         include_bytes!("../../../scripts/potassium_ref_pkg/brain_precompute.py"),
     ),
@@ -118,6 +126,10 @@ const QUERY_PKG_FILES: &[(&str, &[u8])] = &[
     (
         "potassium_ref_query_pkg/brain_precompute.py",
         include_bytes!("../../../scripts/potassium_ref_query_pkg/brain_precompute.py"),
+    ),
+    (
+        "potassium_ref_query_pkg/feature_map.py",
+        include_bytes!("../../../scripts/potassium_ref_query_pkg/feature_map.py"),
     ),
     (
         "potassium_ref_query_pkg/diff_engine.py",

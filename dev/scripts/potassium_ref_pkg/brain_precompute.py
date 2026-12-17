@@ -7,6 +7,8 @@ potassium_ref_query_pkg/: the two packages ship separately, tests/reference_anal
 from __future__ import annotations
 import collections
 
+from .feature_map import build_features
+
 LIB_SEGMENTS = {"packages", "_index", "devpackages", "wallypackages", "node_modules", "roblox_packages"}
 MAX_CLUSTERS = 100
 MAX_SYMBOLS = 15
@@ -94,8 +96,9 @@ def top_called_symbols(graph: dict, nodes: dict | None = None, limit: int = MAX_
 
 
 def precompute(graph: dict) -> dict:
-    """Add `featureClusters` and `topCalledSymbols` to the finished graph and return it."""
+    """Add `featureClusters`, `topCalledSymbols` and named `features` to the finished graph and return it."""
     nodes = _nodes_by_id(graph)
     graph["featureClusters"] = feature_clusters(graph, nodes)
     graph["topCalledSymbols"] = top_called_symbols(graph, nodes)
+    graph["features"] = build_features(graph)
     return graph
