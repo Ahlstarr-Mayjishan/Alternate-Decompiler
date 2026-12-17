@@ -391,6 +391,53 @@ class WithCompiler(unittest.TestCase):
         self.assertEqual(res["merged"]["score"], 1.0)
         self.assertEqual(res["merged"]["skipped"], {})
 
+    TWO = (b"local function f(x)\n\treturn x + 1\nend\nlocal function g(y)\n\tif y > 2 then\n"
+           b"\t\treturn y * 3, y - 4, y / 5\n\tend\n\treturn y\nend\nreturn f, g\n")  # fmt: skip
+
+    def _two(self):
+        binary, err = rt.compile_source(COMPILER, self.TWO, 1)
+        self.assertIsNone(err)
+        return rt.parse(binary, roblox_encoded=False)
+
+    def test_no_exact_candidate_keeps_the_trusted_one(self):
+        orig = self._two()
+        a = self.TWO.replace(b"y / 5", b"y / 6")  # g wrong
+        b = self.TWO.replace(b"x + 1", b"x + 2")  # f wrong, scores a little higher
+        res = rt.pick(orig, COMPILER, [("a", a), ("b", b)], merge=True)
+        self.assertLess(res["candidates"][0]["score"], res["candidates"][1]["score"])
+        self.assertEqual((res["best"], res["pickedBy"]), ("a", "trust"))
+        self.assertEqual(res["merged"]["swapped"], {"b": 1})  # b's f is exact, so it is taken
+        self.assertEqual(res["merged"]["score"], 1.0)
+        # far behind: the score decides
+        c = self.TWO.replace(b"y * 3, y - 4, y / 5", b"y")
+        res = rt.pick(orig, COMPILER, [("c", c), ("b", b)])
+        self.assertEqual((res["best"], res["pickedBy"]), ("b", "score"))
+
+    def test_merge_into_a_guess_takes_only_exact_functions(self):
+        orig = self._two()
+        a = self.TWO.replace(b"y * 3, y - 4, y / 5", b"y * 3, y - 4")  # g: 0.88
+        d = self.TWO.replace(b"y / 5", b"y / 6")  # g: 0.86, closer would still be a guess
+        e = self.TWO.replace(b"y * 3, y - 4, y / 5", b"y * 3, y - 4, y / 5 + 0")  # g: 0.91, a guess
+        res = rt.pick(orig, COMPILER, [("a", a), ("d", d), ("e", e)], merge=True)
+        self.assertLess(res["bestScore"], 1.0)
+        self.assertEqual(res["merged"]["swapped"], {})
+        self.assertEqual(res["merged"]["tried"], 0)
+
+    def test_extra_helper_does_not_shift_function_pairing(self):
+        # the output adds an anonymous helper and one more capture: pair by similarity, not position
+        binary, _ = rt.compile_source(COMPILER, b"local u = {}\nreturn function(x) return x + #u end\n", 1)
+        orig = rt.parse(binary, roblox_encoded=False)
+        cand_src = (b"local u, w = {}, {}\nlocal t = {function() return 0 end}\n"
+                    b"return function(x) return x + #u + #w end, t\n")  # fmt: skip
+        cand = rt.parse(rt.compile_source(COMPILER, cand_src, 1)[0], roblox_encoded=False)
+        (pair,) = rt._align(orig.protos[orig.main].children, cand.protos[cand.main].children, orig, cand)
+        self.assertEqual(cand.protos[pair[1]].num_params, 1)
+
+    def test_constant_on_the_left_is_not_exact(self):
+        binary, _ = rt.compile_source(COMPILER, b"return function(y) return y / 5, y - 4 end\n", 1)
+        orig = rt.parse(binary, roblox_encoded=False)
+        self.assertLess(rt.check_source(orig, COMPILER, b"return function(y) return 5 / y, 4 - y end\n")["score"], 1.0)
+
     def test_layout_problem_names_the_step(self):
         binary, _ = rt.compile_source(COMPILER, b"return 1\n", 1)
         orig = rt.parse(binary, roblox_encoded=False)

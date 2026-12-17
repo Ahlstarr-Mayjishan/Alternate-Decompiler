@@ -32,6 +32,12 @@ function's text is spliced in, captured locals are renamed to the base script's
 names, the whole script is recompiled, and the swap is kept only if the script
 score rises. So the merged source never scores below the best single candidate.
 
+Order matters: candidates are listed in trust order (Potassium's source, then
+each ``--alt`` as given). A score below exact proves nothing about behaviour,
+so when no candidate is exact the first one is kept unless another is ahead by
+more than 0.05, and only exact functions are swapped into it. Put the
+decompiler that most often runs right first (on the bench: Tovek).
+
 ``export`` needs an export made with ``DumpBytecodeAlways = true`` so every
 script keeps its bytecode next to Potassium's source. ``--alt NAME=DIR`` adds
 another decompiler's output: files named after the bytecode file's stem
@@ -126,7 +132,8 @@ ARITH = {
 # Register/constant variants map to one token, plus the constant when there is one.
 ARITH_OPS = {n: (ARITH[n], None) for n in ARITH}
 ARITH_OPS.update({n + "K": (ARITH[n], "c") for n in ARITH})
-ARITH_OPS.update({"SUBRK": ("sub", "b"), "DIVRK": ("div", "b")})
+# constant on the left (5 - x, 5 / x) gets its own token: same constant, opposite result
+ARITH_OPS.update({"SUBRK": ("sub:kl", "b"), "DIVRK": ("div:kl", "b")})
 BRANCH = {
     "JUMPIF": "br:t", "JUMPIFNOT": "br:f", "JUMPIFEQ": "br:eq", "JUMPIFNOTEQ": "br:ne",
     "JUMPIFLE": "br:le", "JUMPIFNOTLE": "br:nle", "JUMPIFLT": "br:lt", "JUMPIFNOTLT": "br:nlt",
@@ -566,12 +573,36 @@ def _align(orig_ids: list[int], cand_ids: list[int], orig: Chunk, cand: Chunk) -
     b = [key(cand, i) for i in cand_ids]
     pairs: list[tuple[int, int | None]] = []
     for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
-        if tag in ("equal", "replace"):
+        if tag == "replace" and i2 - i1 != j2 - j1:
+            # uneven block: pair by similarity, not position (an extra helper would shift everything)
+            block = {}
+            options = sorted(
+                ((score_pair(orig.protos[orig_ids[i]], cand.protos[cand_ids[j]])[0], i, j)
+                 for i in range(i1, i2) for j in range(j1, j2)),
+                key=lambda t: (-t[0], t[1], t[2]),
+            )  # fmt: skip
+            taken = set()
+            for score, i, j in options:
+                if i not in block and j not in taken:
+                    block[i] = j
+                    taken.add(j)
+            pairs.extend((orig_ids[i], cand_ids[block[i]] if i in block else None) for i in range(i1, i2))
+        elif tag in ("equal", "replace"):
             for off in range(i2 - i1):
                 j = j1 + off
                 pairs.append((orig_ids[i1 + off], cand_ids[j] if j < j2 else None))
         elif tag == "delete":
             pairs.extend((orig_ids[i], None) for i in range(i1, i2))
+    # a function whose key changed (an extra capture, a lost name) still has its best partner among the leftovers
+    used = {c for _, c in pairs if c is not None}
+    left = [c for c in cand_ids if c not in used]
+    for n, (o, c) in enumerate(pairs):
+        if c is not None or not left:
+            continue
+        score, ci = max((score_pair(orig.protos[o], cand.protos[x])[0], x) for x in left)
+        if score >= DIFFERS:
+            pairs[n] = (o, ci)
+            left.remove(ci)
     return pairs
 
 
@@ -701,6 +732,11 @@ def check_source(orig: Chunk, compiler: Path, source: bytes) -> dict:
 def pick(orig: Chunk, compiler: Path, candidates: list[tuple[str, bytes]], merge: bool = False) -> dict:
     """Score candidates; the best script score wins, ties keep the earlier candidate.
 
+    Candidates come in trust order (most reliable decompiler first). A round-trip
+    score below exact proves nothing about behaviour, so when no candidate is
+    exact the first one that compiles is kept unless another beats it by more
+    than ``TRUST_MARGIN``; the merge then only takes exact functions from others.
+
     ``functions`` says, for every original function, which candidate matched it
     best and how sure that is. With ``merge`` the best script is also patched
     with better functions from the others (see ``merge_functions``).
@@ -711,10 +747,16 @@ def pick(orig: Chunk, compiler: Path, candidates: list[tuple[str, bytes]], merge
         res["candidate"] = name
         results.append(res)
     best = max(range(len(results)), key=lambda i: (results[i]["score"], -i)) if results else None
+    picked_by = "score"
+    if best is not None and results[best]["score"] < EXACT:
+        trusted = next((i for i, r in enumerate(results) if not r.get("error")), best)
+        if trusted != best and results[best]["score"] - results[trusted]["score"] <= TRUST_MARGIN:
+            best, picked_by = trusted, "trust"
     table = function_table(results)
     out = {
         "best": results[best]["candidate"] if best is not None else None,
         "bestScore": results[best]["score"] if best is not None else None,
+        "pickedBy": picked_by,
         "functionWinners": dict(Counter(f["winner"] for f in table if f["winner"])),
         "functions": table,
         "candidates": results,
@@ -735,6 +777,7 @@ def pick(orig: Chunk, compiler: Path, candidates: list[tuple[str, bytes]], merge
 # the merged script never scores below the best single candidate.
 
 MIN_GAIN = 0.001  # a function must beat the current one by this much to be tried
+TRUST_MARGIN = 0.05  # with no exact candidate, how far the trusted one may trail and still be kept
 MERGE_MAX_TRIES = 200  # bound per script; each try is two compiles
 
 _lexer = None
@@ -990,6 +1033,7 @@ def merge_functions(
         return {"score": current["score"], "base": current["candidate"], "swapped": {}, "tried": 0, "source": None,
                 "skipped": {"baseError": 1}}
     base_src = candidates[best][1]
+    exact_only = current["score"] < EXACT
     base = _layout(orig, compiler, base_src)
     alts: dict[int, _Layout | None] = {}
     swapped: Counter = Counter()
@@ -1007,6 +1051,8 @@ def merge_functions(
             best_other = None
             for ci, res in enumerate(results):
                 f = next((x for x in res["functions"] if x["index"] == index), None)
+                if exact_only and (f is None or f["score"] < EXACT):
+                    continue  # a guess from another decompiler is no better than the trusted guess
                 if f and not res.get("error") and f["score"] > here + MIN_GAIN:
                     if best_other is None or f["score"] > best_other[1]:
                         best_other = (ci, f["score"])
@@ -1142,6 +1188,8 @@ def _tally(totals: Counter, result: dict) -> None:
     """Add one script's per-function and merge numbers to ``totals``."""
     totals["scored"] += 1
     totals["best:" + bucket(result["bestScore"] or 0.0)] += 1
+    if result.get("pickedBy") == "trust":
+        totals["pick:trust"] += 1  # no exact candidate; kept the trusted decompiler's output
     for row in result["functions"]:
         totals["fn:total"] += 1
         if row["winner"] and row["margin"] == 0:
@@ -1170,6 +1218,7 @@ def _script_entry(result: dict) -> tuple[dict, bytes | None]:
     entry = {
         "best": result["best"],
         "bestScore": result["bestScore"],
+        "pickedBy": result.get("pickedBy", "score"),
         "functionWinners": result["functionWinners"],
         "functions": result["functions"],
         "candidates": [
@@ -1367,13 +1416,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--merge", type=Path, metavar="OUT.luau", help="write the best script patched with better functions")
     e = sub.add_parser("export")
     e.add_argument("root", type=Path)
-    e.add_argument("--alt", action="append", default=[], metavar="NAME=DIR")
+    e.add_argument("--alt", action="append", default=[], metavar="NAME=DIR", help="repeat; tried after Potassium's source, in this order")
     e.add_argument("--out", type=Path, help="report path (default EXPORT_DIR/roundtrip.json)")
     e.add_argument("--write-best", type=Path, metavar="OUT_DIR")
     e.add_argument("--merge", action="store_true", help="also patch each best script with better functions")
     f = sub.add_parser("folder")
     f.add_argument("root", type=Path, help="folder of bytecode files (.bin, .luauc, .bytecode)")
-    f.add_argument("--alt", action="append", default=[], metavar="NAME=DIR")
+    f.add_argument("--alt", action="append", default=[], metavar="NAME=DIR", help="repeat; trust order, most reliable first")
     f.add_argument("--out", type=Path, help="report path (default ROOT/roundtrip-folder.json)")
     f.add_argument("--write-merged", type=Path, metavar="OUT_DIR", help="write the chosen source per file")
     f.add_argument("--no-merge", action="store_true")

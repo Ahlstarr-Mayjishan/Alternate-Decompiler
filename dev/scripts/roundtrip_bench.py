@@ -53,7 +53,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--bin", type=Path, required=True)
     ap.add_argument("--luau", required=True)
     ap.add_argument("--luau-compile", required=True)
-    ap.add_argument("--only", help="comma-separated decompiler names (order = tie order)")
+    ap.add_argument("--only", help="comma-separated decompiler names in trust order (most reliable first)")
     ap.add_argument("--corpus", type=Path, action="append", required=True)
     ap.add_argument("--opt", default="1,2", help="Roblox ships -O1/-O2; the check recompiles at those")
     ap.add_argument("--timeout", type=float, default=10.0)
@@ -83,6 +83,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # 1. expected behaviour and bytecode
     cases: dict[str, tuple[str, tuple[int, bytes]]] = {}  # stem -> (file name to run as, expected)
+    originals: dict[str, Path] = {}
     for d in args.corpus:
         for src in sorted(d.glob("*.luau")):
             exp_dir = work / "expected" / d.name
@@ -98,6 +99,7 @@ def main(argv: list[str] | None = None) -> int:
                 stem = f"{d.name}__O{o}__{src.stem}"
                 (bc_dir / f"{stem}.bin").write_bytes(proc.stdout)
                 cases[stem] = (src.name, expected)
+                originals[stem] = src
     print(f"{len(cases)} bytecode cases, decompilers: {[t.name for t in tools]}, missing: {missing}", file=sys.stderr)
 
     # 2. decompile
@@ -179,7 +181,8 @@ def main(argv: list[str] | None = None) -> int:
         lines.append(f"| {name} | " + " | ".join(str(c.get(k, 0)) for k in cols) + " |")
     fn = (f"functions {totals.get('fn:total', 0)}, tied {totals.get('fn:tie', 0)}, none exact {totals.get('fn:noneExact', 0)}, "
           f"all below 0.6 {totals.get('fn:allFar', 0)}, scripts improved by swaps "
-          f"{totals.get('merged:improvedScripts', 0)}, functions swapped in {totals.get('merged:functionsSwapped', 0)}")  # fmt: skip
+          f"{totals.get('merged:improvedScripts', 0)}, functions swapped in {totals.get('merged:functionsSwapped', 0)}, "
+          f"scripts with no exact output kept with the first (trusted) decompiler {totals.get('pick:trust', 0)}")  # fmt: skip
     why = ", ".join(f"{k.split(':')[-1]} {v}" for k, v in sorted(totals.items()) if k.startswith("merged:skipped:"))
     if why:
         fn += f"\n\nbetter functions not swapped in, by reason: {why}"
@@ -187,7 +190,7 @@ def main(argv: list[str] | None = None) -> int:
     md = "\n".join(lines) + "\n\n" + fn + "\n\ndecompiler runs: " + runs + "\n"
     print(md)
     if args.diagnose:
-        diag = diagnose(report, bc_dir, compiler, alts, chosen, behaved)
+        diag = diagnose(report, bc_dir, compiler, alts, chosen, behaved, originals)
         print(diag)
         md += "\n" + diag
     if args.md:
@@ -199,7 +202,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def diagnose(report: dict, bc_dir: Path, compiler: Path, alts: list[tuple[str, Path]], chosen: Path,
-             behaved: dict[tuple[str, str], bool]) -> str:  # fmt: skip
+             behaved: dict[tuple[str, str], bool], originals: dict[str, Path] | None = None) -> str:  # fmt: skip
     """Plain-text notes on the three known gaps. The corpus is public test code, so short diffs are fine."""
     out = ["### Diagnosis", ""]
     folders = dict(alts)
@@ -207,6 +210,7 @@ def diagnose(report: dict, bc_dir: Path, compiler: Path, alts: list[tuple[str, P
     layout_lines = []
     kinds = Counter()
     examples: dict[str, str] = {}
+    excerpts: dict[str, list[list[str]]] = {}  # group -> a few (original, closest output) excerpts
     misbehave_lines = []
     for entry in report["scripts"]:
         stem = Path(entry["bytecode"]).stem
@@ -252,6 +256,13 @@ def diagnose(report: dict, bc_dir: Path, compiler: Path, alts: list[tuple[str, P
             kind, example = rt.difference_kind(orig.protos[index], cand.protos[ci] if ci is not None else None)
             kinds[kind] += 1
             examples.setdefault(kind, f"{stem} #{index} ({name}): {example}")
+            if originals and stem in originals and len(excerpts.setdefault(kind, [])) < 2:
+                excerpts[kind].append([
+                    f"{stem} #{index} line {orig.protos[index].line} / {name} line {f.get('candidateLine')}: {example}",
+                    *_excerpt(originals[stem].read_text("utf-8", "replace"), orig.protos[index].line),
+                    "-- closest output --",
+                    *_excerpt(sources[name].decode("utf-8", "replace"), f.get("candidateLine")),
+                ])  # fmt: skip
     out.append(f"**Merge could not map the best script** ({sum(layout.values())}): "
                + ", ".join(f"{k} {v}" for k, v in layout.most_common()))  # fmt: skip
     out += layout_lines[:30] + [""]
@@ -260,7 +271,17 @@ def diagnose(report: dict, bc_dir: Path, compiler: Path, alts: list[tuple[str, P
     out.append(f"**Functions no output matches** ({sum(kinds.values())}), by first difference in the closest output:")
     for kind, n in kinds.most_common(25):
         out.append(f"- {n} x {kind}" + (f" e.g. {examples[kind]}" if examples.get(kind) else ""))
+    for kind, _ in kinds.most_common(4):
+        for ex in excerpts.get(kind, []):
+            out += ["", f"{kind}:", "```lua", *ex, "```"]
     return "\n".join(out) + "\n"
+
+
+def _excerpt(text: str, line: int | None, size: int = 14) -> list[str]:
+    if not line:
+        return ["(no line)"]
+    lines = text.splitlines()
+    return lines[max(0, line - 1) : line - 1 + size]
 
 
 if __name__ == "__main__":
