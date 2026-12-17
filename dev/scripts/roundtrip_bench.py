@@ -1,0 +1,288 @@
+"""Measure the per-function ensemble of luau_roundtrip.py on a ground-truth corpus.
+
+For every corpus file: run it with ``luau`` for the expected result, compile it
+at -O0/-O1/-O2, decompile each bytecode with every decompiler found under
+``--bin`` (same layout and ``decompilers.json`` as ``dev/bench``), then
+
+* score each decompiler's output with the round-trip check, per function;
+* build the ensemble source (best script, better functions swapped in);
+* run every output and the ensemble with ``luau`` and compare exit code and stdout
+  with the original, so a round-trip score is checked against real behaviour.
+
+Prints a Markdown table; ``--json`` keeps the numbers. Counts only, no source.
+
+Usage:
+    python -I dev/scripts/roundtrip_bench.py --bench-dir dev/bench --bin BIN \\
+        --luau BIN/luau/luau --luau-compile BIN/luau/luau-compile \\
+        --only tovek,fission --corpus dev/bench/corpus [--corpus conformance] [--json out.json]
+
+functionsWon counts functions where that decompiler scored strictly highest;
+ties are counted once as "tied".
+"""
+
+from __future__ import annotations
+
+import argparse
+import difflib
+import importlib.util
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import luau_roundtrip as rt  # noqa: E402
+
+
+def _load_bench(bench_dir: Path):
+    spec = importlib.util.spec_from_file_location("decompiler_bench", bench_dir / "decompiler_bench.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--bench-dir", type=Path, required=True, help="folder with decompiler_bench.py and decompilers.json")
+    ap.add_argument("--bin", type=Path, required=True)
+    ap.add_argument("--luau", required=True)
+    ap.add_argument("--luau-compile", required=True)
+    ap.add_argument("--only", help="comma-separated decompiler names in trust order (most reliable first)")
+    ap.add_argument("--corpus", type=Path, action="append", required=True)
+    ap.add_argument("--opt", default="1,2", help="Roblox ships -O1/-O2; the check recompiles at those")
+    ap.add_argument("--timeout", type=float, default=10.0)
+    ap.add_argument("--run-timeout", type=float, default=5.0)
+    ap.add_argument("--jobs", type=int, default=4)
+    ap.add_argument("--json", type=Path)
+    ap.add_argument("--md", type=Path)
+    ap.add_argument("--diagnose", action="store_true",
+                    help="also print why merges fail, which picks misbehave and why unmatched functions differ")
+    args = ap.parse_args(argv)
+    # luau runs with cwd set to each case folder, so relative paths would break
+    args.luau = str(Path(args.luau).resolve()) if Path(args.luau).exists() else args.luau
+    args.luau_compile = str(Path(args.luau_compile).resolve()) if Path(args.luau_compile).exists() else args.luau_compile
+
+    bench = _load_bench(args.bench_dir)
+    only = args.only.split(",") if args.only else None
+    tools, missing = bench.load_tools(args.bench_dir / "decompilers.json", args.bin, set(only) if only else None)
+    if only:
+        tools.sort(key=lambda t: only.index(t.name))
+    if not tools:
+        print("no decompiler binaries found", file=sys.stderr)
+        return 2
+    compiler = Path(args.luau_compile)
+    work = Path(tempfile.mkdtemp(prefix="rtbench_"))
+    bc_dir = work / "bc"
+    bc_dir.mkdir()
+
+    # 1. expected behaviour and bytecode
+    cases: dict[str, tuple[str, tuple[int, bytes]]] = {}  # stem -> (file name to run as, expected)
+    originals: dict[str, Path] = {}
+    for d in args.corpus:
+        for src in sorted(d.glob("*.luau")):
+            exp_dir = work / "expected" / d.name
+            exp_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy(src, exp_dir / src.name)
+            expected = bench.run_script(args.luau, exp_dir, src.name, args.run_timeout)
+            if expected is None or expected[0] != 0:
+                continue
+            for o in (int(x) for x in args.opt.split(",")):
+                proc = subprocess.run([args.luau_compile, "--binary", f"-O{o}", "-g1", str(src)], capture_output=True, check=False)
+                if proc.returncode != 0 or not proc.stdout or proc.stdout[0] == 0:
+                    continue
+                stem = f"{d.name}__O{o}__{src.stem}"
+                (bc_dir / f"{stem}.bin").write_bytes(proc.stdout)
+                cases[stem] = (src.name, expected)
+                originals[stem] = src
+    print(f"{len(cases)} bytecode cases, decompilers: {[t.name for t in tools]}, missing: {missing}", file=sys.stderr)
+
+    # 2. decompile
+    alts = []
+    status: dict[str, Counter] = {}
+    for tool in tools:
+        out_dir = work / "out" / tool.name
+        out_dir.mkdir(parents=True)
+
+        def one(stem: str, tool=tool, out_dir=out_dir) -> str:
+            out = out_dir / f"{stem}.luau"
+            r = bench.run_tool(tool, bc_dir / f"{stem}.bin", out, args.timeout)
+            if not r.produced and out.exists():
+                out.unlink()
+            if r.produced:
+                return "produced"
+            return "timedOut" if r.timed_out else "crashed" if r.crashed else "failed"
+
+        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            status[tool.name] = Counter(pool.map(one, sorted(cases)))
+        alts.append((tool.name, out_dir))
+
+    # 3. round-trip per function + ensemble
+    chosen = work / "ensemble"
+    report = rt.score_folder(bc_dir, compiler, alts, merge=True, out=chosen)
+
+    # 4. behaviour of every output and of the ensemble
+    def behaves(source: Path, stem: str) -> bool:
+        name, expected = cases[stem]
+        run_dir = work / "run" / source.parent.name / stem
+        run_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy(source, run_dir / name)
+        return bench.run_script(args.luau, run_dir, name, args.run_timeout) == expected
+
+    rows: dict[str, Counter] = {}
+    behaved: dict[tuple[str, str], bool] = {}
+    by_stem = {Path(s["bytecode"]).stem: s for s in report["scripts"]}
+    for name, folder in [*alts, ("ensemble", chosen)]:
+        c = rows.setdefault(name, Counter())
+        for stem in cases:
+            src = folder / f"{stem}.luau"
+            c["cases"] += 1
+            if not src.is_file():
+                continue
+            c["output"] += 1
+            ok = behaves(src, stem)
+            behaved[(name, stem)] = ok
+            c["behaves"] += ok
+            entry = by_stem.get(stem)
+            if entry is None:
+                continue
+            if name == "ensemble":
+                score = (entry.get("merged") or {}).get("score", entry["bestScore"])
+            else:
+                score = next((x["score"] for x in entry["candidates"] if x["candidate"] == name), 0.0)
+            exact = score >= rt.EXACT
+            c["roundTripExact"] += exact
+            c["exactButMisbehaves"] += exact and not ok
+    totals = report["totals"]
+    for name, _ in alts:
+        rows[name]["functionsWon"] = totals.get("fn:win:" + name, 0)
+        rows[name]["functionsExact"] = totals.get("fn:exact:" + name, 0)
+        rows[name]["functionsOnlyExact"] = totals.get("fn:onlyExact:" + name, 0)
+        rows[name]["scriptWins"] = totals.get("scriptWin:" + name, 0)
+    def final_functions(entry: dict) -> list[dict]:
+        merged = entry.get("merged") or {}
+        if merged.get("functions"):
+            return merged["functions"]
+        return next((c["functions"] for c in entry["candidates"] if c["candidate"] == entry["best"]), [])
+
+    rows["ensemble"]["functionsExact"] = sum(
+        1 for entry in report["scripts"] for f in final_functions(entry) if f["score"] >= rt.EXACT
+    )
+
+    cols = ["cases", "output", "behaves", "roundTripExact", "exactButMisbehaves", "functionsWon", "functionsExact",
+            "functionsOnlyExact", "scriptWins"]  # fmt: skip
+    lines = ["| source | " + " | ".join(cols) + " |", "|---|" + "---|" * len(cols)]
+    for name, c in rows.items():
+        lines.append(f"| {name} | " + " | ".join(str(c.get(k, 0)) for k in cols) + " |")
+    fn = (f"functions {totals.get('fn:total', 0)}, tied {totals.get('fn:tie', 0)}, none exact {totals.get('fn:noneExact', 0)}, "
+          f"all below 0.6 {totals.get('fn:allFar', 0)}, scripts improved by swaps "
+          f"{totals.get('merged:improvedScripts', 0)}, functions swapped in {totals.get('merged:functionsSwapped', 0)}, "
+          f"scripts with no exact output kept with the first (trusted) decompiler {totals.get('pick:trust', 0)}")  # fmt: skip
+    why = ", ".join(f"{k.split(':')[-1]} {v}" for k, v in sorted(totals.items()) if k.startswith("merged:skipped:"))
+    if why:
+        fn += f"\n\nbetter functions not swapped in, by reason: {why}"
+    runs = "; ".join(f"{name}: " + ", ".join(f"{k} {v}" for k, v in sorted(c.items())) for name, c in status.items())
+    md = "\n".join(lines) + "\n\n" + fn + "\n\ndecompiler runs: " + runs + "\n"
+    print(md)
+    if args.diagnose:
+        diag = diagnose(report, bc_dir, compiler, alts, chosen, behaved, originals)
+        print(diag)
+        md += "\n" + diag
+    if args.md:
+        args.md.write_text(md, "utf-8")
+    if args.json:
+        args.json.write_text(json.dumps({"rows": rows, "totals": totals}, indent=1), "utf-8")
+    shutil.rmtree(work, ignore_errors=True)
+    return 0
+
+
+def diagnose(report: dict, bc_dir: Path, compiler: Path, alts: list[tuple[str, Path]], chosen: Path,
+             behaved: dict[tuple[str, str], bool], originals: dict[str, Path] | None = None) -> str:  # fmt: skip
+    """Plain-text notes on the three known gaps. The corpus is public test code, so short diffs are fine."""
+    out = ["### Diagnosis", ""]
+    folders = dict(alts)
+    layout = Counter()
+    layout_lines = []
+    kinds = Counter()
+    examples: dict[str, str] = {}
+    excerpts: dict[str, list[list[str]]] = {}  # group -> a few (original, closest output) excerpts
+    misbehave_lines = []
+    for entry in report["scripts"]:
+        stem = Path(entry["bytecode"]).stem
+        orig = rt.parse((bc_dir / entry["bytecode"]).read_bytes())
+        merged = entry.get("merged") or {}
+        sources = {n: (folders[n] / f"{stem}.luau").read_bytes() for n in folders if (folders[n] / f"{stem}.luau").is_file()}
+        # (1) why the best script could not be mapped function by function
+        if (merged.get("skipped") or {}).get("baseLayout") and entry["best"] in sources:
+            why = rt.layout_problem(orig, compiler, sources[entry["best"]]) or "maps now"
+            layout[why.split(":", 1)[0]] += 1
+            layout_lines.append(f"- {stem} ({entry['best']}): {why}")
+        # (2) the pick runs wrong while another output runs right
+        if behaved.get(("ensemble", stem)) is False:
+            good = [n for n in sources if behaved.get((n, stem))]
+            scores = ", ".join(f"{c['candidate']} {c['score']}" + (" runs right" if behaved.get((c['candidate'], stem)) else " runs wrong")
+                               for c in entry["candidates"])  # fmt: skip
+            misbehave_lines.append(f"- {stem}: picked {entry['best']}; {scores}")
+            if good and entry["best"] in sources:
+                a = sources[good[0]].decode("utf-8", "replace").splitlines()
+                b = sources[entry["best"]].decode("utf-8", "replace").splitlines()
+                diff = list(difflib.unified_diff(a, b, good[0], entry["best"], n=1, lineterm=""))[:80]
+                misbehave_lines += ["```diff", *diff, "```"]
+        # (3) functions no output matches: why the closest one differs
+        closest: dict[int, tuple[float, str]] = {}
+        for c in entry["candidates"]:
+            for f in c["functions"]:
+                if f["score"] > closest.get(f["index"], (-1.0, ""))[0]:
+                    closest[f["index"]] = (f["score"], c["candidate"])
+        unmatched = {i: n for i, (sc, n) in closest.items() if sc < rt.EXACT}
+        chunks = {}
+        for index, name in unmatched.items():
+            if name not in sources:
+                kinds["no output"] += 1
+                continue
+            if name not in chunks:
+                chunks[name] = rt.recompiled(orig, compiler, sources[name])
+            cand, result = chunks[name]
+            if cand is None:
+                kinds["does not compile"] += 1
+                continue
+            f = next((x for x in result["functions"] if x["index"] == index), {})
+            ci = f.get("candidateIndex")
+            kind, example = rt.difference_kind(orig.protos[index], cand.protos[ci] if ci is not None else None)
+            kinds[kind] += 1
+            examples.setdefault(kind, f"{stem} #{index} ({name}): {example}")
+            if originals and stem in originals and len(excerpts.setdefault(kind, [])) < 2:
+                excerpts[kind].append([
+                    f"{stem} #{index} line {orig.protos[index].line} / {name} line {f.get('candidateLine')}: {example}",
+                    *_excerpt(originals[stem].read_text("utf-8", "replace"), orig.protos[index].line),
+                    "-- closest output --",
+                    *_excerpt(sources[name].decode("utf-8", "replace"), f.get("candidateLine")),
+                ])  # fmt: skip
+    out.append(f"**Merge could not map the best script** ({sum(layout.values())}): "
+               + ", ".join(f"{k} {v}" for k, v in layout.most_common()))  # fmt: skip
+    out += layout_lines[:30] + [""]
+    out.append(f"**Pick runs wrong** ({sum(1 for l in misbehave_lines if l.startswith('- '))})")
+    out += misbehave_lines + [""]
+    out.append(f"**Functions no output matches** ({sum(kinds.values())}), by first difference in the closest output:")
+    for kind, n in kinds.most_common(25):
+        out.append(f"- {n} x {kind}" + (f" e.g. {examples[kind]}" if examples.get(kind) else ""))
+    for kind, _ in kinds.most_common(4):
+        for ex in excerpts.get(kind, []):
+            out += ["", f"{kind}:", "```lua", *ex, "```"]
+    return "\n".join(out) + "\n"
+
+
+def _excerpt(text: str, line: int | None, size: int = 14) -> list[str]:
+    if not line:
+        return ["(no line)"]
+    lines = text.splitlines()
+    return lines[max(0, line - 1) : line - 1 + size]
+
+
+if __name__ == "__main__":
+    sys.exit(main())

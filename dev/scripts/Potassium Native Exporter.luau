@@ -141,13 +141,36 @@ local function runExport()
 	end
 
 	local function looksLikeDecompilerFailure(source)
-		local lower = string.lower(source)
-		return string.find(lower, "https://lua.expert/", 1, true) ~= nil
-			or string.find(lower, "empty bytecode", 1, true) ~= nil
-			or string.find(lower, "bytecode version", 1, true) ~= nil
-			or string.find(lower, "failed to decompile", 1, true) ~= nil
-			or string.find(lower, "decompilation failed", 1, true) ~= nil
-			or string.find(lower, "decompiler error", 1, true) ~= nil
+		if type(source) ~= "string" then
+			return true
+		end
+		local matched = false
+		local comments = 0
+		for line in (source .. "\n"):gmatch("([^\r\n]*)\r?\n") do
+			local trimmed = line:match("^%s*(.-)%s*$") or ""
+			if trimmed ~= "" then
+				if trimmed:sub(1, 2) == "--" then
+					comments += 1
+					if comments <= 12 then
+						local lower = string.lower(trimmed:sub(1, 256))
+						if
+							string.find(lower, "https://lua.expert/", 1, true) ~= nil
+							or string.find(lower, "empty bytecode", 1, true) ~= nil
+							or string.find(lower, "bytecode version", 1, true) ~= nil
+							or string.find(lower, "failed to decompile", 1, true) ~= nil
+							or string.find(lower, "decompilation failed", 1, true) ~= nil
+							or string.find(lower, "deserialization failed", 1, true) ~= nil
+							or string.find(lower, "decompiler error", 1, true) ~= nil
+						then
+							matched = true
+						end
+					end
+				else
+					return false
+				end
+			end
+		end
+		return matched
 	end
 
 	local function maybeCollectGarbage(everyN, counter)

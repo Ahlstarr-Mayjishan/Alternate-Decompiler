@@ -255,6 +255,38 @@ local function scriptHash(instance, source)
 		))
 end
 
+local function decompileFailureText(value: any): string?
+	if type(value) ~= "string" then
+		return nil
+	end
+	local matched: string? = nil
+	local comments = 0
+	for line in (value .. "\n"):gmatch("([^\r\n]*)\r?\n") do
+		local trimmed = line:match("^%s*(.-)%s*$") or ""
+		if trimmed ~= "" then
+			if trimmed:sub(1, 2) == "--" then
+				comments += 1
+				if comments <= 12 then
+					local lower = string.lower(trimmed:sub(1, 256))
+					if
+						lower:match("^%-%-.*failed to decompile")
+						or lower:match("^%-%-.*decompilation failed")
+						or lower:match("^%-%-.*deserialization failed")
+						or lower:match("^%-%-.*decompiler error")
+						or lower:match("^%-%-.*empty bytecode")
+						or lower:match("^%-%-.*https://lua%.expert/")
+					then
+						matched = trimmed:sub(1, 200)
+					end
+				end
+			else
+				return nil
+			end
+		end
+	end
+	return matched
+end
+
 local function processScript(instance)
 	local entry = known[instance]
 	local hash = try(getscripthash, instance)
@@ -271,7 +303,8 @@ local function processScript(instance)
 	entry.rev += 1
 	local source
 	local ok, result = pcall(decompile, instance)
-	if ok and type(result) == "string" and result ~= "" then
+	local failedBanner = if ok and type(result) == "string" then decompileFailureText(result) else nil
+	if ok and type(result) == "string" and result ~= "" and not failedBanner then
 		source = result
 	end
 	hash = scriptHash(instance, source)
@@ -301,7 +334,7 @@ local function processScript(instance)
 	else
 		record.status = "failed"
 		record.decompiler = "none"
-		record.error = safeJsonString(ok and "empty or oversized decompile output" or result, 300)
+		record.error = safeJsonString(failedBanner or (ok and "empty or oversized decompile output" or result), 300)
 		state.failed += 1
 		if CONFIG.DumpBytecodeOnFailure then
 			local bytecode = try(getscriptbytecode, instance)
@@ -651,10 +684,10 @@ local function refreshPlayerNames()
 		if type(name) == "string" and name ~= "" then
 			rememberPlayerKey(playerNames, name)
 		end
-		if type(display) == "string" and #display >= 3 and not displayNameSkip[string.lower(display)] then
+		if type(display) == "string" and #display >= 3 and not displayNameSkip[string.lower(display :: any)] then
 			rememberPlayerKey(playerNames, display)
 		end
-		if type(userId) == "number" and userId > 0 and userId == math.floor(userId) then
+		if type(userId) == "number" and userId > 0 and userId == math.floor(userId :: any) then
 			rememberPlayerKey(playerIds, string.format("%d", userId))
 		end
 	end
@@ -1373,8 +1406,9 @@ PROBES.refresh = function(args, b)
 	end
 	local hash = try(getscripthash, instance)
 	local ok, source = pcall(decompile, instance)
-	if not ok or type(source) ~= "string" then
-		error("decompile failed: " .. safeJsonString(maskText(tostring(source)), 200), 0)
+	local failedBanner = if ok and type(source) == "string" then decompileFailureText(source) else nil
+	if not ok or type(source) ~= "string" or failedBanner then
+		error("decompile failed: " .. safeJsonString(maskText(tostring(failedBanner or source)), 200), 0)
 	end
 	local bytes = #source
 	return {

@@ -145,6 +145,20 @@ local getscriptbytecode=function(n) return string.char(6,3,0,1)..tostring(n.Name
 decompile=function() error("decompile must not run in bytecode-only mode") end''',
  '''assert(report.stats.decompileMode=="bytecode" and report.stats.bytecodeDumped>0 and report.stats.bytecodeAttached==#scripts)
 assert(files[report.guideFile]:find("Offline Tovek bytecode cache",1,true))''')
+cases['potassium_multiline_failure_banner']=(
+ '''env.__AHL_EXPORT_OPTIONS.OutputRoot=nil;env.__AHL_EXPORT_OPTIONS.DegradeAfterFailures=999
+local calls,bcId,hId=0,0,0
+for _,n in ipairs(scripts) do n.Source="" end
+local getscripthash=function() hId+=1; return "h"..tostring(hId) end
+local getscriptbytecode=function() bcId+=1; return string.char(6,3,0,1)..tostring(bcId) end
+decompile=function()
+ calls+=1
+ if calls==1 then return "-- Decompiled with Potassium's decompiler.\\n\\n-- Deserialization failed: \\"Parsing Failure: Error { code: Tag }\\"" end
+ if calls==2 then return "-- Decompiled with Potassium's decompiler.\\n\\n-- Decompilation failed: called `Option::unwrap()` on a `None` value" end
+ return "-- Decompiled with Potassium's decompiler.\\n\\nlocal msg = \\"Deserialization failed #"..tostring(calls).."\\"\\nreturn msg\\n"
+end''',
+ '''assert(report.stats.decompileFailed==2 and report.stats.failed==2,"Expected 2 multiline banner failures, got "..tostring(report.stats.decompileFailed))
+assert(report.stats.decompiled==#scripts-2,"Expected real code mentioning Deserialization failed to stay decompiled, got "..tostring(report.stats.decompiled))''')
 with tempfile.TemporaryDirectory(prefix='ahl-api-') as directory:
  root=Path(directory)
  for name,(setup,assertions) in cases.items():

@@ -85,6 +85,7 @@ try {
     Run 'live-receiver' $taskPython @('-I', '-B', 'tests\live_receiver.py')
     Run 'live-probe' $taskPython @('-I', '-B', 'tests\live_probe.py')
     Run 'reference-analysis' $taskPython @('-I', '-B', 'tests\reference_analysis.py', '--report', (Join-Path $taskReports 'REFERENCE-ANALYSIS.json'), '--benchmark', '0')
+    Run 'knowledge-analysis' $taskPython @('-I', '-B', 'tests\knowledge_analysis.py', '--report', (Join-Path $taskReports 'KNOWLEDGE-ANALYSIS.json'))
     Run 'clippy' $taskCargo (@('clippy', '--all-targets') + $taskCargoFlags + @('--', '-D', 'warnings'))
     Run 'rust-tests' $taskCargo (@('test', '--all-targets') + $taskCargoFlags)
     Run 'build-release' $taskCargo (@('build', '--release', '--bins') + $taskCargoFlags)

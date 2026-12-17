@@ -1058,7 +1058,10 @@ class _IndexHolder:
             key = (stat, live.get("evidenceRev"), live.get("evidenceFolded"), live.get("placeId"), live.get("generation"))
             if key != self._ov_key:
                 self._ov_key, self._ov_active = key, None
-                if stat != self._ov_stat:
+                # Re-read too when the cached file is older than the status says: a rewrite of the same size within one
+                # filesystem tick keeps (mtime, size) but changes the revision.
+                cached_rev = self._ov_raw.get("rev") if isinstance(self._ov_raw, dict) else None
+                if stat != self._ov_stat or cached_rev != live.get("evidenceRev"):
                     self._ov_stat, self._ov_raw = stat, None
                     try:
                         raw = json.loads((self.path / "live-evidence.json").read_text(encoding="utf-8"))

@@ -1806,7 +1806,12 @@ class GameRefIndex:
 
         attrs = _match(sbus.get("attributes") or [])
         tags = _match(sbus.get("tags") or [])
-        return {
+        extra = {}
+        for key, buckets in (("appState", ("stores", "dispatches")), ("playerData", ("profileStores", "replicaClasses", "writes", "listens"))):
+            block = sbus.get(key)
+            if block:  # Rodux/Reflex/Charm stores + dispatches; ProfileStore + Replica classes
+                extra[key] = {b: [x for x in block.get(b) or [] if not q or q in json.dumps(x).lower()][:lim] for b in buckets}
+        return {**extra,
             "query": query,
             "attributeTotal": len(sbus.get("attributes") or []),
             "tagTotal": len(sbus.get("tags") or []),
@@ -1952,6 +1957,7 @@ class GameRefIndex:
             "attributes": attrs_touched[:30],
             "tags": tags_touched[:30],
             "classes": defined_classes,
+            **{k: an[k] for k in ("codeUi", "appState", "playerData") if an.get(k)},  # UI in code, stores, player data sync
             "functionOutline": fn_outline,
             "otherMatches": [m["logicalPath"] for m in matched[1:]],
         }
