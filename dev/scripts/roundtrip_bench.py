@@ -252,7 +252,7 @@ def diagnose(report: dict, bc_dir: Path, compiler: Path, alts: list[tuple[str, P
                     f"fn {note['fnBefore']} -> alt {note['fnAlt']} -> spliced {note['fnAfter']}; "
                     f"script {note['scriptBefore']} -> {note['scriptAfter']}; dropped {note['dropped']}; "
                     f"upvalues base {note['upvalues'][0]} alt {note['upvalues'][1]}",
-                    "```lua", "-- base --", *note.get("baseText", "").splitlines()[:12], "-- alt --", *note.get("altText", "").splitlines()[:12], "```",
+                    "```lua", "-- base --", *note.get("baseText", "").splitlines()[:40], "-- alt --", *note.get("altText", "").splitlines()[:40], "```",
                 ]  # fmt: skip
         # (3) functions no output matches: why the closest one differs
         closest: dict[int, tuple[float, str]] = {}
