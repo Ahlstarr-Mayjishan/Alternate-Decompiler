@@ -287,6 +287,17 @@ class Ensemble(unittest.TestCase):
             if ups:
                 self.assertIn(p.index, chunk.protos[ups[0]].children)
 
+    def test_splice_maps_the_other_decompilers_library_alias(self):
+        def layout(text):
+            start = text.index("(", text.index("function f"))
+            return rt._Layout(text, {1: (start, text.index("end", start) + 3)}, {1: []})
+
+        alt = layout("local __fissionVectorCtor = vector.create\nlocal function f()\n    return __fissionVectorCtor(1, 2, 3)\nend\n")
+        own = layout("local createVector = vector.create\nlocal function f()\n\treturn createVector(0, 0, 0)\nend\n")
+        self.assertIn("return createVector(1, 2, 3)", rt._splice(own, alt, 1))
+        bare = layout("local function f()\n\treturn vector.create(0, 0, 0)\nend\n")
+        self.assertIn("return vector.create(1, 2, 3)", rt._splice(bare, alt, 1))
+
     def test_keeps_exact_refuses_a_swap_that_loses_an_exact_function(self):
         def res(score, *scores):
             return {"score": score, "functions": [{"index": i, "score": x} for i, x in enumerate(scores)]}

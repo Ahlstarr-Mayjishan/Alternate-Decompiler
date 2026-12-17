@@ -1023,9 +1023,27 @@ def _splice(base: _Layout, alt: _Layout, index: int) -> str | None:
     a0, a1 = alt.span[index]
     body = alt.text[a0:a1]
     old, new = alt.upvalues.get(index, []), base.upvalues.get(index, [])
+    mapping = _alias_mapping(base.text, alt.text)
     if len(old) == len(new):
-        body = _rename(body, {o: n for o, n in zip(old, new) if o and n and o != n})
-    return base.text[:b0] + body + base.text[b1:]
+        mapping.update({o: n for o, n in zip(old, new) if o and n and o != n})
+    return base.text[:b0] + _rename(body, mapping) + base.text[b1:]
+
+
+_ALIAS = re.compile(r"^local\s+([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+)\s*;?\s*$", re.M)
+
+
+def _alias_mapping(base_text: str, alt_text: str) -> dict[str, str]:
+    """Names ``alt`` binds at the top to a library function (``local __fissionVectorCtor = vector.create``),
+    mapped to the base text's own name for it, or to the library path when the base has none."""
+    base = {}
+    for name, path in _ALIAS.findall(base_text):
+        base.setdefault(path, name)
+    mapping = {}
+    for name, path in _ALIAS.findall(alt_text):
+        target = base.get(path, path)
+        if target != name:
+            mapping[name] = target
+    return mapping
 
 
 def _strip_block_comments(text: str) -> str:
