@@ -124,7 +124,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # 3. round-trip per function + ensemble
     chosen = work / "ensemble"
-    report = rt.score_folder(bc_dir, compiler, alts, merge=True, out=chosen)
+    report = rt.score_folder(bc_dir, compiler, alts, merge=True, out=chosen, texts=args.diagnose)
 
     # 4. behaviour of every output and of the ensemble
     def behaves(source: Path, stem: str) -> bool:
@@ -212,6 +212,8 @@ def diagnose(report: dict, bc_dir: Path, compiler: Path, alts: list[tuple[str, P
     examples: dict[str, str] = {}
     excerpts: dict[str, list[list[str]]] = {}  # group -> a few (original, closest output) excerpts
     misbehave_lines = []
+    no_gain_kinds = Counter()
+    no_gain_lines: list[str] = []
     for entry in report["scripts"]:
         stem = Path(entry["bytecode"]).stem
         orig = rt.parse((bc_dir / entry["bytecode"]).read_bytes())
@@ -233,6 +235,25 @@ def diagnose(report: dict, bc_dir: Path, compiler: Path, alts: list[tuple[str, P
                 b = sources[entry["best"]].decode("utf-8", "replace").splitlines()
                 diff = list(difflib.unified_diff(a, b, good[0], entry["best"], n=1, lineterm=""))[:80]
                 misbehave_lines += ["```diff", *diff, "```"]
+        # (4) a better function that did not raise the score once spliced in
+        for note in merged.get("noGain") or ():
+            if note["fnAfter"] is not None and note["fnAfter"] >= rt.EXACT and note["dropped"]:
+                kind = "exact, but another function dropped"
+            elif note["fnAfter"] is not None and note["fnAfter"] >= rt.EXACT:
+                kind = "exact, score unchanged"
+            elif note["levels"][1] != note["levels"][2]:
+                kind = "not exact at the merged opt level"
+            else:
+                kind = "not exact in the base script"
+            no_gain_kinds[kind] += 1
+            if len(no_gain_lines) < 400:
+                no_gain_lines += [
+                    f"- {stem} #{note['index']} from {note['candidate']}: {kind}; levels base/alt/merged {note['levels']}; "
+                    f"fn {note['fnBefore']} -> alt {note['fnAlt']} -> spliced {note['fnAfter']}; "
+                    f"script {note['scriptBefore']} -> {note['scriptAfter']}; dropped {note['dropped']}; "
+                    f"upvalues base {note['upvalues'][0]} alt {note['upvalues'][1]}",
+                    "```lua", "-- base --", *note.get("baseText", "").splitlines()[:40], "-- alt --", *note.get("altText", "").splitlines()[:40], "```",
+                ]  # fmt: skip
         # (3) functions no output matches: why the closest one differs
         closest: dict[int, tuple[float, str]] = {}
         for c in entry["candidates"]:
@@ -268,6 +289,9 @@ def diagnose(report: dict, bc_dir: Path, compiler: Path, alts: list[tuple[str, P
     out += layout_lines[:30] + [""]
     out.append(f"**Pick runs wrong** ({sum(1 for l in misbehave_lines if l.startswith('- '))})")
     out += misbehave_lines + [""]
+    out.append(f"**Better functions that did not raise the score** ({sum(no_gain_kinds.values())}): "
+               + ", ".join(f"{k} {v}" for k, v in no_gain_kinds.most_common()))  # fmt: skip
+    out += no_gain_lines + [""]
     out.append(f"**Functions no output matches** ({sum(kinds.values())}), by first difference in the closest output:")
     for kind, n in kinds.most_common(25):
         out.append(f"- {n} x {kind}" + (f" e.g. {examples[kind]}" if examples.get(kind) else ""))

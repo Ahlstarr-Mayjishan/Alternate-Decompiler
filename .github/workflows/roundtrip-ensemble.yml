@@ -10,10 +10,11 @@ name: Round-trip ensemble
 
 on:
   push:
-    branches: [claude/roundtrip-ensemble]
+    branches: [claude/roundtrip-ensemble, claude/ensemble-*]
     paths:
       - "dev/scripts/luau_roundtrip.py"
       - "dev/scripts/roundtrip_bench.py"
+      - "dev/tests/luau_roundtrip.py"
       - ".github/workflows/roundtrip-ensemble.yml"
   workflow_dispatch:
 
@@ -106,6 +107,11 @@ jobs:
           pattern: rt-bin-*
           path: bin
           merge-multiple: true
+
+      - name: Round-trip unit tests with the compiler
+        run: |
+          chmod -R +x bin
+          LUAU_COMPILE=bin/luau/luau-compile python -I -B dev/tests/luau_roundtrip.py
 
       - name: Conformance tests from Luau 0.750
         run: |

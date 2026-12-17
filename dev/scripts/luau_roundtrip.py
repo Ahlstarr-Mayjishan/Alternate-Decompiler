@@ -68,6 +68,7 @@ import bisect
 import difflib
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -1021,9 +1022,52 @@ def _splice(base: _Layout, alt: _Layout, index: int) -> str | None:
     a0, a1 = alt.span[index]
     body = alt.text[a0:a1]
     old, new = alt.upvalues.get(index, []), base.upvalues.get(index, [])
+    mapping = _alias_mapping(base.text, alt.text)
     if len(old) == len(new):
-        body = _rename(body, {o: n for o, n in zip(old, new) if o and n and o != n})
-    return base.text[:b0] + body + base.text[b1:]
+        mapping.update({o: n for o, n in zip(old, new) if o and n and o != n})
+    return base.text[:b0] + _rename(body, mapping) + base.text[b1:]
+
+
+_ALIAS = re.compile(r"^local\s+([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+)\s*;?\s*$", re.M)
+
+
+def _alias_mapping(base_text: str, alt_text: str) -> dict[str, str]:
+    """Names ``alt`` binds at the top to a library function (``local __fissionVectorCtor = vector.create``),
+    mapped to the base text's own name for it, or to the library path when the base has none."""
+    base = {}
+    for name, path in _ALIAS.findall(base_text):
+        base.setdefault(path, name)
+    mapping = {}
+    for name, path in _ALIAS.findall(alt_text):
+        target = base.get(path, path)
+        if target != name:
+            mapping[name] = target
+    return mapping
+
+
+def _strip_block_comments(text: str) -> str:
+    return re.sub(r"--\[(=*)\[.*?\]\1\]\s*", "", text, flags=re.S)
+
+
+def _no_gain_note(index: int, alt: dict, before: dict, after: dict, base: _Layout, alt_layout: _Layout) -> dict:
+    """Why splicing ``index`` from ``alt`` did not raise the script score (for --diagnose)."""
+    def scores(res: dict) -> dict[int, float]:
+        return {f["index"]: f["score"] for f in res["functions"]}
+
+    b, a = scores(before), scores(after)
+    dropped = [(i, b[i], a.get(i, 0.0)) for i in b if a.get(i, 0.0) < b[i] - 1e-6]
+    b0, b1 = base.span[index]
+    a0, a1 = alt_layout.span[index]
+    return {
+        "index": index,
+        "candidate": alt["candidate"],
+        "levels": [before.get("optLevel"), alt.get("optLevel"), after.get("optLevel")],
+        "fnBefore": b.get(index), "fnAlt": scores(alt).get(index), "fnAfter": a.get(index),
+        "scriptBefore": before["score"], "scriptAfter": after["score"],
+        "dropped": dropped[:6],
+        "upvalues": [base.upvalues.get(index, []), alt_layout.upvalues.get(index, [])],
+        "baseText": base.text[b0:b1][:1500], "altText": _strip_block_comments(alt_layout.text[a0:a1])[:1500],
+    }
 
 
 def merge_functions(
@@ -1040,6 +1084,7 @@ def merge_functions(
     alts: dict[int, _Layout | None] = {}
     swapped: Counter = Counter()
     skipped: Counter = Counter()  # why a better function was not swapped in
+    no_gain: list[dict] = []  # what happened when a better function did not raise the score
     tried = 0
     if base is None:
         skipped["baseLayout"] += 1
@@ -1077,6 +1122,8 @@ def merge_functions(
                 continue
             if res["score"] <= current["score"] + 1e-6:
                 skipped["noGain"] += 1
+                if len(no_gain) < 20:
+                    no_gain.append(_no_gain_note(index, results[ci], current, res, base, alts[ci]))
                 continue
             new_base = _layout(orig, compiler, text.encode("utf-8"))
             if new_base is None:
@@ -1092,6 +1139,7 @@ def merge_functions(
         "swapped": dict(swapped),
         "tried": tried,
         "skipped": dict(skipped),
+        **({"noGain": no_gain} if no_gain else {}),
         "counts": current["counts"],
         "functions": current["functions"] if swapped else None,
         "source": merged_source,
@@ -1216,7 +1264,7 @@ def _tally(totals: Counter, result: dict) -> None:
     totals["final:" + bucket(final)] += 1
 
 
-def _script_entry(result: dict) -> tuple[dict, bytes | None]:
+def _script_entry(result: dict, texts: bool = False) -> tuple[dict, bytes | None]:
     entry = {
         "best": result["best"],
         "bestScore": result["bestScore"],
@@ -1240,6 +1288,9 @@ def _script_entry(result: dict) -> tuple[dict, bytes | None]:
     if merged:
         source = merged.get("source")
         entry["merged"] = {k: merged.get(k) for k in ("score", "base", "swapped", "tried", "skipped", "counts", "functions")}
+        if merged.get("noGain"):  # source text only when asked (bench diagnosis on public test code)
+            entry["merged"]["noGain"] = [n if texts else {k: v for k, v in n.items() if not k.endswith("Text")}
+                                         for n in merged["noGain"]]  # fmt: skip
     return entry, source
 
 
@@ -1298,11 +1349,13 @@ BYTECODE_SUFFIXES = (".bin", ".luauc", ".bytecode")
 
 
 def score_folder(
-    folder: Path, compiler: Path, alts: list[tuple[str, Path]], merge: bool = True, out: Path | None = None
+    folder: Path, compiler: Path, alts: list[tuple[str, Path]], merge: bool = True, out: Path | None = None,
+    texts: bool = False,
 ) -> dict:
     """Bench mode: every bytecode file in ``folder`` against same-stem sources from each ``--alt`` folder.
 
-    No source names or text are printed or stored, only scores. With ``out``,
+    No source names or text are printed or stored, only scores (``texts`` keeps the
+    function text of failed swaps, for bench diagnosis only). With ``out``,
     the merged sources are written there as ``<stem>.luau``.
     """
     totals = Counter()
@@ -1321,7 +1374,7 @@ def score_folder(
             totals["noCandidate"] += 1
             continue
         result = pick(orig, compiler, candidates, merge=merge)
-        entry, merged_source = _script_entry(result)
+        entry, merged_source = _script_entry(result, texts)
         scripts.append({"bytecode": bc_path.name, **entry})
         _tally(totals, result)
         totals["scriptWin:" + (result["best"] or "none")] += 1

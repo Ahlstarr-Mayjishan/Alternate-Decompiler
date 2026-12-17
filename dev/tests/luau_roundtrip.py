@@ -279,6 +279,17 @@ class Ensemble(unittest.TestCase):
         self.assertEqual(totals["fn:exact:a"], 3)
         self.assertEqual(totals["fn:total"], 4)
 
+    def test_splice_maps_the_other_decompilers_library_alias(self):
+        def layout(text):
+            start = text.index("(", text.index("function f"))
+            return rt._Layout(text, {1: (start, text.index("end", start) + 3)}, {1: []})
+
+        alt = layout("local __fissionVectorCtor = vector.create\nlocal function f()\n    return __fissionVectorCtor(1, 2, 3)\nend\n")
+        own = layout("local createVector = vector.create\nlocal function f()\n\treturn createVector(0, 0, 0)\nend\n")
+        self.assertIn("return createVector(1, 2, 3)", rt._splice(own, alt, 1))
+        bare = layout("local function f()\n\treturn vector.create(0, 0, 0)\nend\n")
+        self.assertIn("return vector.create(1, 2, 3)", rt._splice(bare, alt, 1))
+
     def test_merge_takes_each_function_from_the_decompiler_that_got_it_right(self):
         res = rt.pick(load("sample.bin"), Path("stub"), [("a", self.inverted), ("b", self.swapped)], merge=True)
         self.assertLess(res["bestScore"], 1.0)
