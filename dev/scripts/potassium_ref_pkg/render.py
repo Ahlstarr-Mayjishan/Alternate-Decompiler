@@ -12,6 +12,7 @@ from .diagrams import build_graphs_markdown
 from .brain_precompute import precompute
 from .fast_index import write_query_sqlite
 from .graph import _is_library_node, _subsystem_name
+from .knowledge import LIBRARIES_PAGE
 from .packets import render_packets_markdown
 from .anticheat import render_anti_cheat_markdown
 from . import privacy
@@ -164,6 +165,58 @@ def bounded_preview(prefix, entries):
             break
         text += entry + "\n"
     return text
+
+
+_DEPTH_LABEL = {"analyzer": "phân tích riêng", "library-only": "chỉ nhận diện thư viện"}
+_OTHER_PAGES = ("GAME-BRAIN.md", "CHANGES.md", "WORLD-TREE.md", "ANTI-CHEAT-MAP.md", "AGENT-QUICKSTART.md")
+
+
+def render_readme(directory, graph):
+    """`_ref/README.md` (one row per area: depth, what this game has, page, MCP call) and `libraries/list*.md`."""
+    libraries = graph.get("libraries") or []
+    entries = []
+    for lib in libraries:
+        title = md(lib["name"]) + (f" {md(lib['version'])}" if lib.get("version") else "")
+        package = f"package `{md(lib['package'])}`; " if lib.get("package") else ""
+        entries.append(f"### {title} ({md(lib['category'])})\n\n- {package}{lib['scripts']} script; {md(lib['confidence'])} ({md(lib['evidence'])})\n"
+                       f"- Gốc: `{md(shorten(lib['root'], 160))}`")
+    lib_pages = pages(directory, LIBRARIES_PAGE[:-3], "Thư viện đã nhận diện",
+                      entries or ["Không nhận ra thư viện nào trong game này."],
+                      "Mỗi mục là một bản thư viện (tên + package + phiên bản). Gốc là module ngắn nhất của bản đó; "
+                      "mọi script bên dưới gốc là code thư viện, có thể bỏ qua khi đọc logic game. medium = chỉ khớp dấu hiệu trong code, là đoán.")
+    stats = graph.get("stats") or {}
+    lines = [
+        "# Bắt đầu ở đây (start here)\n",
+        f"Game này có {stats.get('files', 0)} script, {len(graph.get('remotes') or [])} remote và {len(libraries)} bản thư viện đã nhận diện. "
+        "Mỗi mảng có một dòng: mức phân tích, game này có gì, mở trang nào, gọi MCP nào.\n",
+        "- **Dev:** mở trang ở cột Trang. Source dễ đọc nằm trong `readable/`, theo đúng cây game.",
+        '- **AI agent:** đọc `AGENT-QUICKSTART.md`, rồi gọi MCP `lookup {"section": "areas"}` để lấy bảng này dạng JSON.',
+        "- **Mức phân tích:** phân tích riêng = có bước đọc code riêng cho mảng đó. Chỉ nhận diện thư viện = biết thư viện nào, "
+        "bản nào, nằm ở đâu, nhưng chưa biết game dùng nó thế nào.\n",
+        "## Các mảng\n",
+        "| Mảng | Mức phân tích | Game này có | Trang | MCP |",
+        "|---|---|---|---|---|",
+    ]
+    for area in graph.get("areas") or []:
+        have = md(area["foundLabel"])
+        if area["libraries"]:
+            names = area["libraries"][:6]
+            have += "; " + ", ".join(md(name) for name in names) + (f" +{len(area['libraries']) - 6}" if len(area["libraries"]) > 6 else "")
+        links = " · ".join(f"[{md(page)}]({quote(page)})" for page in area["pages"])
+        lines.append(f"| {md(area['title'])} | {_DEPTH_LABEL.get(area['depth'], md(area['depth']))} | {have} | {links} | `{md(area['mcp'])}` |")
+    by_category = collections.defaultdict(list)
+    for lib in libraries:
+        by_category[lib["category"]].append(lib["name"] + (f" {lib['version']}" if lib.get("version") else ""))
+    lines.append(f"\n## Thư viện theo nhóm\n\n[Danh sách đầy đủ]({quote(lib_pages[0])}), {len(lib_pages)} trang.\n")
+    for category in sorted(by_category):
+        names = sorted(set(by_category[category]))
+        lines.append(f"- **{md(category)}:** " + ", ".join(md(name) for name in names[:12]) + (f" +{len(names) - 12}" if len(names) > 12 else ""))
+    if not by_category:
+        lines.append("- Không nhận ra thư viện nào.")
+    lines.append("\n## Trang khác\n")
+    lines.append("- " + " · ".join(f"[{page}]({quote(page)})" for page in _OTHER_PAGES))
+    lines.append("- Dữ liệu cho máy: `graph.json`, `query.sqlite`, `PATH-MAP.tsv` (đường dẫn game, file dễ đọc, file src).")
+    write_file(directory, "README.md", bounded_preview("", lines))
 
 
 def render(directory, export, graph, hashes):
@@ -1135,6 +1188,8 @@ def render(directory, export, graph, hashes):
         f'"{exe_cmd}" --inspect-bytecode <file.bin> [--cfg] [--json]\n'
         "```\n\n"
         "## 4. Fast Reading Order (Zero Tooling Needed)\n\n"
+        "- [README.md](README.md): one row per area (network, modules, UI, state, player data, ECS...) with depth, page and MCP call; "
+        "the same map is `lookup {\"section\": \"areas\"}`. Scripts under a library root in [libraries/list.md](libraries/list.md) are vendor code.\n"
         "- [GAME-BRAIN.md](GAME-BRAIN.md) · [GRAPHS.md](GRAPHS.md) · [UI-MAP.md](UI-MAP.md) · [FLOWS.md](FLOWS.md) · [PROTOCOL.md](PROTOCOL.md) · "
         "[STATE-BUS.md](STATE-BUS.md) · [CLASSES.md](CLASSES.md) · [MECHANICS.md](MECHANICS.md)\n\n"
         "## 5. Re-Indexing & Remote Spy Log Correlation\n\n"
@@ -1173,6 +1228,7 @@ def render(directory, export, graph, hashes):
         lambda ident: export.nodes[ident].logical if ident in export.nodes else ident))
     write_file(directory, "ANTI-CHEAT-MAP.md", render_anti_cheat_markdown(graph.get("antiCheat") or {}, lambda ident: export.nodes[ident].logical if ident in export.nodes else ident))
     write_file(directory, "INTERACTION-SURFACE.md", render_interaction_surface_md(graph.get("interactionSurface") or {}, max_bytes=PAGE_BYTES - 256))
+    render_readme(directory, graph)
     # Clean the typed object (names in strings and keys, known UserId numbers) so graph.json and query.sqlite share it.
     graph = privacy.active().scrub_obj(graph)
     # Brain summaries come from the scrubbed graph, so the query-side fallback for older workspaces gives the same result.
@@ -1183,7 +1239,7 @@ def render(directory, export, graph, hashes):
     write_query_sqlite(directory, graph, graph_raw)
     write_file(directory, "hashes.json", json_bytes(hashes))
     write_file(directory, "PATH-MAP.tsv", path_map_tsv(export))
-    for name in ("INDEX.md", "REMOTES.md", "CHANGES.md", "GAME-BRAIN.md", "INTERACTION-SURFACE.md", "GRAPHS.md", "UI-MAP.md", "DATA-SCHEMAS.md", "WORLD-TREE.md", "UI-TREE.md", "PROTOCOL.md", "PACKETS.md", "ANTI-CHEAT-MAP.md", "MECHANICS.md", "FLOWS.md", "STATE-BUS.md", "CLASSES.md", "AGENT-QUICKSTART.md"):
+    for name in ("README.md", "INDEX.md", "REMOTES.md", "CHANGES.md", "GAME-BRAIN.md", "INTERACTION-SURFACE.md", "GRAPHS.md", "UI-MAP.md", "DATA-SCHEMAS.md", "WORLD-TREE.md", "UI-TREE.md", "PROTOCOL.md", "PACKETS.md", "ANTI-CHEAT-MAP.md", "MECHANICS.md", "FLOWS.md", "STATE-BUS.md", "CLASSES.md", "AGENT-QUICKSTART.md"):
         if (directory / name).stat().st_size > PAGE_BYTES:
             raise RefError(f"Summary {name} exceeds the 10000-byte document budget")
     actual = sum(1 for path in (directory / "readable").rglob("*.luau") if path.is_file()) if export.scripts else 0

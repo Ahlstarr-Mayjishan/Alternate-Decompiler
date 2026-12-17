@@ -74,6 +74,11 @@ Mọi file sinh ra, staging, khóa và journal phục hồi đều ở **`export
 Không lưu chỉnh sửa thủ công tại đây vì các lần chạy sẽ tạo lại kết quả.
 Đã có `_ref` không mang dấu sở hữu của công cụ thì dừng, không xóa.
 
+- `README.md`: trang mở đầu cho dev và AI agent. Mỗi mảng (mạng, module, framework, tag,
+  UI, mechanics, luồng, cấu hình, state, dữ liệu người chơi, ECS, hitbox, chuyển động, admin,
+  kiểm kiểu, thư viện chung) một dòng: mức phân tích, game này có gì, trang nào, lệnh MCP nào.
+  MCP `lookup {"section": "areas"}` trả cùng bảng dạng JSON.
+- `libraries/list.md`: thư viện đã nhận diện theo nhóm, kèm phiên bản, độ chắc và thư mục gốc.
 - `CHANGES.md`: thay đổi source/API/remote và cảnh báo watchlist, liên kết tới
   `changes/` nếu cần thêm trang. Chưa có snapshot thì ghi baseline.
 - `INDEX.md`: tổng quan nhóm thư mục và số lượng ModuleScript; chi tiết phân

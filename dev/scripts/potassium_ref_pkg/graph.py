@@ -12,7 +12,7 @@ from .argtypes import (PROVENANCE as ARG_TYPE_PROVENANCE, USAGE_PROVENANCE, FORW
                        merge_payload_keys, merge_slot_types)
 from .arch_detect import build_unique_remote_name_map, detect_network_architecture, extract_module_oop_remote_wrappers, extract_service_rpc_map
 from .data_schemas import build_data_schemas
-from .knowledge import build_app_state, build_player_data, detect_library
+from .knowledge import build_app_state, build_areas, build_player_data, detect_library, summarize_libraries
 from .model import FORMAT, HEADER_LINES, REMOTES, SCRIPTS, VERSION, RefError, is_roblox_core_segments, no_links, normalize_player_segments, read_bytes, read_json, regular
 from .semantics import aggregate_semantics
 from .surface import (build_interaction_surface, fuse_live_listener, fuse_live_shape, fuse_live_timing, live_listener_map, live_remote_lookup,
@@ -1118,6 +1118,8 @@ def build_graph(export, watch, previous, spy_events=None):
                              "Sequential export IDs are not cross-snapshot identities.",
                              "Markdown budgets are measured in UTF-8 bytes, not exact model tokens."]}
     graph["changes"] = compare(hashes, previous, watch)
+    graph["libraries"] = summarize_libraries(export, scripts)
+    graph["areas"] = build_areas(graph, graph["libraries"])
     return graph, hashes
 
 
