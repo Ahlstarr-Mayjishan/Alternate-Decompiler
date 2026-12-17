@@ -42,6 +42,10 @@ LIBRARIES = [
      "npm": ["@rbxts/react", "@rbxts/react-roblox"], "markers": ["createElement", "useState", "useEffect", "createRoot", "forwardRef"]},
     {"name": "Roact", "category": "ui", "names": ["roact"], "wally": ["roblox_roact"], "npm": ["@rbxts/roact"],
      "markers": ["createElement", "createFragment", "mount", "unmount", "PureComponent", "createBinding"]},
+    {"name": "Vide", "category": "ui", "names": ["vide"], "wally": ["centau_vide"], "npm": ["@rbxts/vide"],
+     "markers": ["untrack", "derive", "indexes", "cleanup", "mount", "changed"]},
+    {"name": "CharmSync", "category": "state", "names": ["charmsync", "charm-sync"], "wally": ["littensy_charm-sync"],
+     "npm": ["@rbxts/charm-sync"], "markers": ["isNone", "flushInterval", "patch", "hydrate", "selectors"]},
     {"name": "Rodux", "category": "state", "names": ["rodux"], "wally": ["roblox_rodux"], "npm": ["@rbxts/rodux"],
      "markers": ["createReducer", "combineReducers", "thunkMiddleware", "loggerMiddleware", "Store"]},
     {"name": "Reflex", "category": "state", "names": ["reflex"], "wally": ["littensy_reflex"], "npm": ["@rbxts/reflex"],
@@ -510,8 +514,10 @@ AREAS = [
      "pages": ["FLOWS.md"], "mcp": 'lookup {"section": "flows"}'},
     {"id": "config", "title": "Bảng dữ liệu cấu hình", "categories": [],
      "pages": ["DATA-SCHEMAS.md"], "mcp": 'lookup {"section": "mechanics", "filter": "tables"}'},
-    {"id": "state", "title": "Quản lý trạng thái: Rodux, Reflex, Charm", "categories": ["state"]},
-    {"id": "player-data", "title": "Dữ liệu người chơi: ProfileStore, Replica", "categories": ["data"]},
+    {"id": "state", "title": "Quản lý trạng thái: Rodux, Reflex, Charm", "categories": ["state"],
+     "pages": ["STATE-BUS.md"], "mcp": 'lookup {"section": "state_bus"}'},
+    {"id": "player-data", "title": "Dữ liệu người chơi: ProfileStore, Replica", "categories": ["data"],
+     "pages": ["STATE-BUS.md"], "mcp": 'lookup {"section": "state_bus"}'},
     {"id": "ecs", "title": "ECS: Matter, jecs", "categories": ["ecs"]},
     {"id": "gameplay", "title": "Hitbox, đạn, vùng: FastCast, ZonePlus", "categories": ["gameplay"]},
     {"id": "motion", "title": "Chuyển động: Spring, Flipper, Otter", "categories": ["motion"]},
@@ -550,6 +556,14 @@ def _area_found(area_id, graph):
     if area_id == "flows":
         n = _size(graph.get("flows"))
         return n, f"{n} luồng"
+    if area_id == "state":
+        app = (graph.get("stateBus") or {}).get("appState") or {}
+        stores, actions = app.get("storeTotal", 0), app.get("dispatchTotal", 0)
+        return stores + actions, f"{stores} store, {actions} action"
+    if area_id == "player-data":
+        pdata = (graph.get("stateBus") or {}).get("playerData") or {}
+        profiles, replicas = _size(pdata.get("profileStores")), _size(pdata.get("replicaClasses"))
+        return profiles + replicas, f"{profiles} profile store, {replicas} replica"
     if area_id == "config":
         n = _size(graph.get("dataSchemas"))
         return n, f"{n} bảng"
@@ -600,3 +614,521 @@ def build_areas(graph, libraries):
             "mcp": area.get("mcp") or f'lookup {{"section": "areas", "query": "{area["id"]}"}}',
         })
     return rows
+
+
+# App patterns, one pass over a script's calls:
+#   codeUi     UI built in code (React-lua / Roact, Fusion, Vide, Iris): elements, buttons and the remotes
+#              their click handlers fire, mount points.
+#   appState   app state (Rodux, Reflex, Charm / CharmSync): stores, the state keys they hold, the actions that
+#              change them, and the remotes that sync them.
+#   playerData player data (ProfileStore / ProfileService, Replica / ReplicaService): profile stores and their
+#              template keys, replicas, which paths the server writes and which the client listens to.
+# The library a call belongs to comes from the required module (library table above, else its name), so it
+# works on decompiled code where every local is v1, v2...; graph-level joins are in build_app_state/build_player_data.
+
+_FAMILY = {"react": "react", "roact": "react", "reactroblox": "react", "roactcompat": "react", "fusion": "fusion",
+           "vide": "vide", "iris": "iris", "rodux": "rodux", "reflex": "reflex", "charm": "charm", "charmsync": "charmsync",
+           "profilestore": "profile", "profileservice": "profile", "replicaservice": "replica",
+           "replicacontroller": "replica", "replica": "replica"}
+_UI_FRAMEWORK = {"react": "React", "fusion": "Fusion", "vide": "Vide", "iris": "Iris"}
+_CLICK_EVENTS = {"Activated", "MouseButton1Click", "MouseButton1Down", "MouseButton1Up", "MouseButton2Click", "TouchTap"}
+_UI_EVENTS = _CLICK_EVENTS | {"FocusLost", "InputBegan", "InputEnded", "MouseEnter", "MouseLeave"}
+_BUTTON_CLASSES = {"TextButton", "ImageButton"}
+_GUI_CLASSES = _BUTTON_CLASSES | {"Frame", "TextLabel", "ImageLabel", "TextBox", "ScrollingFrame", "ScreenGui", "BillboardGui",
+                                  "SurfaceGui", "CanvasGroup", "ViewportFrame", "VideoFrame", "UIListLayout", "UIGridLayout",
+                                  "UIPadding", "UICorner", "UIStroke", "UIGradient", "UIScale", "UIAspectRatioConstraint",
+                                  "UISizeConstraint", "UIFlexItem", "UIPageLayout", "UITableLayout"}
+_IRIS_WIDGETS = {"Window", "Button", "SmallButton", "Checkbox", "RadioButton", "Text", "TextWrapped", "Tree",
+                 "CollapsingHeader", "InputNum", "InputText", "SliderNum", "DragNum", "Combo", "Selectable", "Tab", "Table", "Menu",
+                 "MenuItem"}
+_ROOT_APIS = {"createRoot", "createBlockingRoot", "createLegacyRoot", "mount"}
+_REPLICA_WRITES = {"SetValue", "SetValues", "ArrayInsert", "ArraySet", "ArrayRemove", "Set", "TableInsert", "TableRemove", "Write"}
+_REPLICA_LISTENS = {"ListenToChange", "ListenToNewKey", "ListenToArrayInsert", "ListenToArraySet", "ListenToArrayRemove",
+                    "ListenToWrite", "ListenToRaw", "OnSet", "OnChange", "OnWrite"}
+_REPLICA_TARGETS = {"Replicate", "Subscribe", "Unsubscribe", "SetReplication", "DestroyFor"}
+_OLD_REPLICA_APIS = {"NewReplica", "NewClassToken", "ReplicaOfClassCreated", "SetValue", "SetValues", "ListenToChange",
+                     "ListenToNewKey", "ListenToRaw", "SetReplication"}
+
+
+def _family_of(resolver, expr):
+    res = resolver.resolve(expr)
+    name = ""
+    if res.kind == "module":
+        mod = resolver.export.nodes[res.value]
+        lib = detect_library(mod)
+        name = lib["name"] if lib and lib["category"] != "unknown" else str(mod.name)
+        if name.lower() in {"src", "init", "index"} and len(mod.segments) >= 2:  # package entry module
+            name = str(mod.segments[-2])
+    elif res.kind == "module_member" and isinstance(res.value[1], str):  # `require(Packages).Fusion`
+        name = res.value[1]
+    if not _FAMILY.get(name.lower().replace("-", "").replace("_", "")):
+        name = binding_label(expr)
+    return _FAMILY.get(name.lower().replace("-", "").replace("_", ""), "")
+
+
+def _api(resolver, expr):
+    """(family, member path) of a callee: `React.Event.Activated` -> ("react", ("Event", "Activated"))."""
+    path = []
+    for _ in range(8):
+        if expr.kind == "member" and isinstance(expr.data[1], str):
+            path.append(expr.data[1])
+            expr = expr.data[0]
+        elif expr.kind == "binding" and not expr.data.mutated and expr.data.value is not None and expr.data.value.kind == "member":
+            expr = expr.data.value  # `local e = React.createElement`
+        else:
+            break
+    return _family_of(resolver, expr), tuple(reversed(path))
+
+
+def _deref(expr):
+    if expr is not None and expr.kind == "binding" and not expr.data.mutated and expr.data.value is not None:
+        return expr.data.value
+    return expr
+
+
+def _fields(expr):
+    expr = _deref(expr)
+    return expr.data[0] if expr is not None and expr.kind == "table" else []
+
+
+def _str(resolver, expr):
+    if expr is None:
+        return None
+    res = resolver.resolve(expr)
+    return res.value if res.kind == "string" and 0 < len(res.value) <= 80 else None
+
+
+def _path(resolver, expr):
+    """Replica path: "Coins.Gold" from `"Coins.Gold"` or `{"Coins", "Gold"}`; None when dynamic."""
+    text = _str(resolver, expr)
+    if text is not None:
+        return text
+    parts = [_str(resolver, v) for k, v in _fields(expr) if k is None]
+    return ".".join(parts) if parts and all(parts) else None
+
+
+class _Ctx:
+    def __init__(self, resolver, parser, node, remote_edges, parse_module):
+        self.r, self.p, self.node, self.parse_module = resolver, parser, node, parse_module
+        self.sends = sorted((e["line"], e["target"]) for e in remote_edges if e.get("mode") == "send")
+        self._nl = None
+        self._exported = None
+
+    def line_of(self, offset):
+        if self._nl is None:
+            import bisect
+            self._bisect = bisect.bisect_left
+            self._nl = [i for i, ch in enumerate(self.node.text or "") if ch == "\n"]
+        return self._bisect(self._nl, offset) + 1
+
+    def sends_in(self, fn):
+        """Remotes fired inside a handler function (by line range)."""
+        fn = _deref(fn)
+        if fn is None or fn.kind != "function" or not self.sends:
+            return []
+        lo, hi = fn.token.line, self.line_of(fn.end)
+        return sorted({target for line, target in self.sends if lo <= line <= hi})
+
+    def keys(self, expr):
+        """Field names of a table literal (through a local, its later `t.x = ...` writes, or a module's returned table)."""
+        res = self.r.resolve(expr) if expr is not None else None
+        if res is not None and res.kind == "module" and self.parse_module is not None:
+            parser = self.parse_module(res.value)
+            if parser is not None and parser.returns and parser.returns[0]:
+                ret = parser.returns[0][0]
+                return _table_keys(parser, ret)
+            return []
+        return _table_keys(self.p, expr) if expr is not None else []
+
+    def label(self, expr):
+        res = self.r.resolve(expr)
+        if res.kind == "module":
+            return str(self.r.export.nodes[res.value].name)
+        return binding_label(expr) or None
+
+    def module_id(self, expr):
+        res = self.r.resolve(expr)
+        if res.kind == "module_member":  # `require(Slice).inventorySlice`
+            return res.value[0]
+        return res.value if res.kind == "module" else None
+
+    def exported(self):
+        """call expr -> field name under which the module returns it (`return {coins = atom(0)}`, `exports.x = ...`)."""
+        if self._exported is None:
+            out = {}
+            ret = self.p.returns[0][0] if self.p.returns and len(self.p.returns[0]) == 1 else None
+            for name, value in _fields(ret):
+                if name is not None:
+                    out[id(_deref(value))] = name
+            ret_binding = ret.data if ret is not None and ret.kind == "binding" else None
+            for left, right, _start, _fn in getattr(self.p, "writes", ()):
+                if (ret_binding is not None and left.kind == "member" and isinstance(left.data[1], str)
+                        and left.data[0].kind == "binding" and left.data[0].data is ret_binding):
+                    out[id(_deref(right))] = left.data[1]
+            self._exported = out
+        return self._exported
+
+
+def _table_keys(parser, expr):
+    expr0 = expr
+    expr = _deref(expr)
+    if expr is None or expr.kind != "table":
+        return []
+    names = [k for k, _v in expr.data[0] if isinstance(k, str)]
+    if expr0.kind == "binding":
+        for left, _right, _start, _fn in getattr(parser, "writes", ()):
+            if (left.kind == "member" and isinstance(left.data[1], str) and left.data[0].kind == "binding"
+                    and left.data[0].data is expr0.data and left.data[1] not in names):
+                names.append(left.data[1])
+    return names[:40]
+
+
+def _ui_element(ctx, call):
+    """(framework, class-or-component, props, children) when the call builds a UI element, else None."""
+    callee, args, method = call.data
+    if callee.kind == "call":  # `New "TextButton" {...}`, `scope:New "TextButton" {...}`, `create "TextButton" {...}`
+        inner_callee, inner_args, inner_method = callee.data
+        fam, path = _api(ctx.r, inner_callee)
+        if not path or not inner_args or not args:
+            return None
+        cls = _str(ctx.r, inner_args[0])
+        if path[-1] == "New" and cls and (fam == "fusion" or inner_method and cls in _GUI_CLASSES):
+            return "Fusion", cls, args[0], None
+        if path[-1] == "Hydrate" and fam == "fusion":
+            return "Fusion", "Hydrate", args[0], None
+        if path[-1] == "create" and fam == "vide" and cls:
+            return "Vide", cls, args[0], None
+        return None
+    fam, path = _api(ctx.r, callee)
+    if not path or not args:
+        return None
+    if fam == "react" and path[-1] == "createElement":
+        cls = _str(ctx.r, args[0]) or ctx.label(args[0]) or "?"
+        return "React", cls, args[1] if len(args) > 1 else None, args[2] if len(args) > 2 else None
+    if fam == "vide" and path[-1] == "create" and len(args) > 1:  # bare `create "X"` is the curried call's inner half
+        cls = _str(ctx.r, args[0])
+        return ("Vide", cls, args[1], None) if cls else None
+    return None
+
+
+def _extract_ui(ctx, call, out, child_keys):
+    callee, args, method = call.data
+    fam, path = _api(ctx.r, callee) if callee.kind != "call" else ("", ())
+    if fam == "iris" and path and path[-1] in _IRIS_WIDGETS:
+        label = next((_str(ctx.r, v) for k, v in _fields(args[0]) if k is None), None) if args else None
+        out["frameworks"].add("Iris")
+        out["elements"][path[-1]] = out["elements"].get(path[-1], 0) + 1
+        if path[-1] == "Window" and label:
+            out["roots"].append({"api": "Iris.Window", "name": label, "line": call.token.line})
+        elif path[-1] in {"Button", "SmallButton", "Checkbox", "Selectable", "MenuItem"}:
+            out["buttons"].append({"label": label or path[-1], "class": f"Iris.{path[-1]}", "events": ["clicked"], "line": call.token.line})
+        return
+    if fam in {"react", "vide"} and path and path[-1] in _ROOT_APIS:
+        name = _str(ctx.r, args[2]) if path[-1] == "mount" and fam == "react" and len(args) > 2 else None
+        out["frameworks"].add(_UI_FRAMEWORK[fam])
+        out["roots"].append({"api": f"{_UI_FRAMEWORK[fam]}.{path[-1]}", "name": name, "line": call.token.line})
+        return
+    element = _ui_element(ctx, call)
+    if element is None:
+        return
+    framework, cls, props, children = element
+    out["frameworks"].add(framework)
+    out["elements"][cls] = out["elements"].get(cls, 0) + 1
+    if cls not in _GUI_CLASSES and cls not in {"Hydrate", "?"} and framework == "React":
+        out["components"].add(cls)
+    text = name = None
+    events, handlers = [], []
+    for key, value in _fields(props):
+        if key == "Text":
+            text = _str(ctx.r, value)
+        elif key == "Name":
+            name = _str(ctx.r, value)
+        elif key in _UI_EVENTS and _deref(value) is not None and _deref(value).kind == "function":  # Vide: `Activated = fn`
+            events.append(key)
+            handlers.append(value)
+        elif key is None and value in ctx.p.computed_keys:
+            kexpr = ctx.p.computed_keys[value]
+            if kexpr.kind == "call":  # Fusion: `[OnEvent "Activated"] = fn`
+                kf, kp = _api(ctx.r, kexpr.data[0])
+                ev = _str(ctx.r, kexpr.data[1][0]) if kexpr.data[1] else None
+                if kp and kp[-1] == "OnEvent" and ev:
+                    events.append(ev)
+                    handlers.append(value)
+            else:
+                kf, kp = _api(ctx.r, kexpr)
+                if len(kp) >= 2 and kp[-2] == "Event":  # React/Roact: `[React.Event.Activated] = fn`
+                    events.append(kp[-1])
+                    handlers.append(value)
+                elif kp and kp[-1] == "Children":
+                    children = value
+    for key, value in _fields(children):
+        if key is not None and value.kind == "call":
+            child_keys[value] = key
+    if cls == "ScreenGui" and name:
+        out["roots"].append({"api": f"{framework} ScreenGui", "name": name, "line": call.token.line})
+    if cls in _BUTTON_CLASSES or any(ev in _CLICK_EVENTS for ev in events):
+        remotes = sorted({t for h in handlers for t in ctx.sends_in(h)})
+        btn = {"label": text or name or child_keys.get(call) or cls, "class": cls, "events": events, "line": call.token.line}
+        if remotes:
+            btn["remotes"] = remotes
+        out["buttons"].append(btn)
+
+
+def _extract_state(ctx, call, out):
+    callee, args, method = call.data
+    if callee.kind != "member" and callee.kind != "binding":
+        return
+    fam, path = _api(ctx.r, callee)
+    line = call.token.line
+    last = path[-1] if path else ""
+    rec = None
+    if method and last == "dispatch" and len(args) == 1:  # Rodux `store:dispatch({ type = "X" })` / `store:dispatch(Actions.x())`
+        arg = _deref(args[0])
+        action = next((_str(ctx.r, v) for k, v in _fields(arg) if k == "type"), None)
+        if action:
+            out["dispatches"].append({"framework": "Rodux", "action": action, "line": line})
+        elif arg is not None and arg.kind == "call":
+            af, ap = _api(ctx.r, arg.data[0])
+            owner = arg.data[0].data[0] if arg.data[0].kind == "member" else None
+            mid = ctx.module_id(owner) if owner is not None else None
+            if ap and mid:
+                out["dispatches"].append({"framework": "Rodux", "action": ap[-1], "module": mid, "line": line})
+        return
+    if not fam or not args and last not in {"atom", "computed"}:
+        return
+    if fam == "rodux":
+        if path[-2:] == ("Store", "new"):
+            rec = {"framework": "Rodux", "kind": "store", "reducer": ctx.label(args[0])}
+        elif last == "combineReducers":
+            rec = {"framework": "Rodux", "kind": "reducer", "stateKeys": [k for k, _ in _fields(args[0]) if k][:40],
+                   "slices": {k: ctx.module_id(v) for k, v in _fields(args[0]) if k and ctx.module_id(v)}}
+        elif last == "createReducer":
+            rec = {"framework": "Rodux", "kind": "reducer", "stateKeys": ctx.keys(args[0]),
+                   "actions": [k for k, _ in _fields(args[1] if len(args) > 1 else None) if k][:40]}
+        elif last == "makeActionCreator" and _str(ctx.r, args[0]):
+            rec = {"framework": "Rodux", "kind": "actions", "actions": [_str(ctx.r, args[0])]}
+    elif fam == "reflex":
+        if last == "createProducer":
+            rec = {"framework": "Reflex", "kind": "producer", "stateKeys": ctx.keys(args[0]),
+                   "actions": [k for k, _ in _fields(args[1] if len(args) > 1 else None) if k][:40]}
+        elif last == "combineProducers":
+            rec = {"framework": "Reflex", "kind": "root", "stateKeys": [k for k, _ in _fields(args[0]) if k][:40],
+                   "slices": {k: ctx.module_id(v) for k, v in _fields(args[0]) if k and ctx.module_id(v)}}
+        elif last in {"createBroadcaster", "createBroadcastReceiver"}:
+            remotes = sorted({t for _k, v in _fields(args[0]) for t in ctx.sends_in(v)})
+            rec = {"framework": "Reflex", "kind": "sync", "direction": "server->client" if last == "createBroadcaster" else "client",
+                   "api": last, "remotes": remotes}
+    elif fam == "charm" and last in {"atom", "computed"}:
+        rec = {"framework": "Charm", "kind": last}
+        if last == "atom" and args:
+            keys = ctx.keys(args[0])
+            if keys:
+                rec["stateKeys"] = keys
+    elif fam == "charmsync" and last in {"server", "client"}:
+        atoms = next((v for k, v in _fields(args[0]) if k == "atoms"), None)
+        rec = {"framework": "CharmSync", "kind": "sync", "direction": "server->client" if last == "server" else "client",
+               "api": last, "stateKeys": [k for k, _ in _fields(atoms) if k][:40]}
+    if rec is not None:
+        name = ctx.exported().get(id(call))
+        if name:
+            rec["name"] = name
+        rec["line"] = line
+        out["stores"].append(rec)
+
+
+def _extract_data(ctx, call, out, has_replica):
+    callee, args, method = call.data
+    if callee.kind not in {"member", "binding"}:
+        return
+    fam, path = _api(ctx.r, callee)
+    last = path[-1] if path else ""
+    line = call.token.line
+    if fam == "profile" and last in {"New", "GetProfileStore"} and args:
+        name = _str(ctx.r, args[0]) or next((_str(ctx.r, v) for k, v in _fields(args[0]) if k == "Name"), None)
+        rec = {"framework": "ProfileStore" if last == "New" else "ProfileService", "name": name or "?", "line": line,
+               "templateKeys": ctx.keys(args[1]) if len(args) > 1 else []}
+        out["profileStores"].append(rec)
+        return
+    if method and last in {"StartSessionAsync", "LoadProfileAsync"}:
+        out["sessions"].append(line)
+        return
+    if fam == "replica":
+        old = last in _OLD_REPLICA_APIS
+        if last in {"NewClassToken", "Token"} and args and _str(ctx.r, args[0]):
+            out["tokens"][id(call)] = _str(ctx.r, args[0])
+            out["classes"].add(_str(ctx.r, args[0]))
+        elif last in {"NewReplica", "New"} and args and _fields(args[0]):
+            f = {k: v for k, v in _fields(args[0]) if k}
+            token = _deref(f.get("ClassToken") or f.get("Token"))
+            cls = out["tokens"].get(id(token)) if token is not None else None
+            data = f.get("Data")
+            src = None
+            d = _deref(data)
+            if d is not None and d.kind == "member" and d.data[1] == "Data":
+                src = "profile.Data"
+            rec = {"framework": "ReplicaService" if old else "Replica", "class": cls or "?", "line": line,
+                   "dataKeys": ctx.keys(data) if data is not None else []}
+            if src:
+                rec["dataFrom"] = src
+            repl = f.get("Replication")
+            if repl is not None:
+                rec["replication"] = _str(ctx.r, repl) or ctx.label(repl) or "player"
+            out["replicas"].append(rec)
+            if cls:
+                out["classes"].add(cls)
+        elif last in {"ReplicaOfClassCreated", "OnNew"} and args and _str(ctx.r, args[0]):
+            out["clientClasses"].append({"framework": "ReplicaService" if old else "Replica", "class": _str(ctx.r, args[0]), "line": line})
+            out["classes"].add(_str(ctx.r, args[0]))
+        elif last == "RequestData":
+            out["requests"].append(line)
+        return
+    if not method or not has_replica:
+        return
+    if last in _REPLICA_WRITES and args:
+        p = _path(ctx.r, args[0])
+        if p:
+            out["writes"].append({"op": last, "path": p, "line": line})
+    elif last in _REPLICA_LISTENS:
+        p = _path(ctx.r, args[0]) if args and last != "ListenToRaw" else None
+        out["listens"].append({"op": last, "path": p or "*", "line": line})
+    elif last in _REPLICA_TARGETS:
+        out["replication"].append({"op": last, "line": line})
+
+
+def extract_app_patterns(resolver, parser, node, remote_edges, parse_module=None):
+    """Per-script codeUi / appState / playerData dicts (only the ones that found something)."""
+    calls = sorted(parser.calls, key=lambda expr: expr.token.start)
+    if not calls:
+        return {}
+    families = {_api(resolver, call.data[0])[0] for call in calls if call.data[0].kind in {"member", "binding"}}
+    families.discard("")
+    if not families and not any(c.data[2] and c.data[0].kind == "member" and c.data[0].data[1] == "dispatch" for c in calls):
+        return {}  # cheap gate: most scripts touch none of these libraries (`store:dispatch` may hide Rodux behind a wrapper)
+    ctx = _Ctx(resolver, parser, node, remote_edges, parse_module)
+    ui = {"frameworks": set(), "elements": {}, "components": set(), "buttons": [], "roots": []}
+    state = {"stores": [], "dispatches": []}
+    data = {"profileStores": [], "sessions": [], "tokens": {}, "classes": set(), "replicas": [], "clientClasses": [],
+            "requests": [], "writes": [], "listens": [], "replication": []}
+    child_keys = {}
+    has_replica = "replica" in families
+    for call in calls:
+        _extract_ui(ctx, call, ui, child_keys)
+        _extract_state(ctx, call, state)
+        _extract_data(ctx, call, data, has_replica)
+    out = {}
+    if ui["elements"] or ui["roots"]:
+        out["codeUi"] = {"frameworks": sorted(ui["frameworks"]),
+                         "elements": dict(sorted(ui["elements"].items(), key=lambda kv: (-kv[1], kv[0]))[:16]),
+                         "components": sorted(ui["components"])[:16], "buttons": ui["buttons"][:24], "roots": ui["roots"][:8]}
+    if state["stores"] or state["dispatches"]:
+        out["appState"] = {k: v[:40] for k, v in state.items() if v}
+    if data["profileStores"] or data["replicas"] or data["clientClasses"] or data["writes"] or data["listens"]:
+        single = next(iter(data["classes"])) if len(data["classes"]) == 1 else None
+        for item in data["writes"] + data["listens"]:
+            if single:
+                item["class"] = single
+        rec = {k: data[k][:40] for k in ("profileStores", "replicas", "clientClasses", "writes", "listens", "replication") if data[k]}
+        if data["sessions"]:
+            rec["sessionLines"] = data["sessions"][:8]
+        if data["requests"]:
+            rec["requestDataLines"] = data["requests"][:4]
+        out["playerData"] = rec
+    return out
+
+
+def build_app_state(export, scripts, module_calls, skip):
+    """Graph-level app state: stores with their keys/actions, and who dispatches which action (Rodux `type`,
+    Reflex `Producer.action()`, Charm `Atoms.name()` through the moduleCalls join)."""
+    stores, dispatches = [], []
+    actions_by_module, framework_by_module, roots = {}, {}, []
+    reducer_actions = {}
+    for sid in sorted(scripts):
+        st = scripts[sid].get("appState")
+        if not st or sid in skip or sid not in export.nodes:
+            continue
+        node = export.nodes[sid]
+        for rec in st.get("stores", ()):
+            item = {**rec, "script": node.logical}
+            if rec.get("slices"):
+                item["slices"] = {k: export.nodes[m].logical for k, m in rec["slices"].items() if m in export.nodes}
+                roots.append((sid, rec["slices"]))
+            stores.append(item)
+            names = set(rec.get("actions") or ())
+            if rec["kind"] == "atom" and rec.get("name"):
+                names.add(rec["name"])  # calling an atom reads or writes it
+            if names and rec["kind"] in {"producer", "atom", "actions"}:
+                actions_by_module.setdefault(sid, set()).update(names)
+                framework_by_module[sid] = rec["framework"]
+            if rec["framework"] == "Rodux" and rec["kind"] == "reducer":
+                for action in rec.get("actions") or ():
+                    reducer_actions.setdefault(action, []).append(node.logical)
+    for sid, slices in roots:  # a Reflex root producer exposes every slice's actions
+        for mid in slices.values():
+            if mid in actions_by_module:
+                actions_by_module.setdefault(sid, set()).update(actions_by_module[mid])
+                framework_by_module.setdefault(sid, framework_by_module[mid])
+    for sid in sorted(scripts):
+        st = scripts[sid].get("appState")
+        if not st or sid in skip or sid not in export.nodes:
+            continue
+        for d in st.get("dispatches", ()):
+            item = {"framework": d["framework"], "op": "dispatch", "action": d["action"], "from": export.nodes[sid].logical,
+                    "line": d["line"], "handledBy": reducer_actions.get(d["action"], [])}
+            if d.get("module") in export.nodes:
+                item["via"] = export.nodes[d["module"]].logical
+            dispatches.append(item)
+    for mc in module_calls:
+        acts = actions_by_module.get(mc["target"])
+        if not acts or mc["symbol"] not in acts or mc["source"] in skip or mc["source"] == mc["target"]:
+            continue
+        fw = framework_by_module[mc["target"]]
+        dispatches.append({"framework": fw, "op": "call" if fw == "Charm" else "dispatch", "action": mc["symbol"],
+                           "from": export.nodes[mc["source"]].logical, "line": mc["line"], "target": export.nodes[mc["target"]].logical})
+    if not stores and not dispatches:
+        return None
+    dispatches.sort(key=lambda d: (d["action"], d["from"], d["line"]))
+    return {"stores": stores[:120], "dispatches": dispatches[:200], "storeTotal": len(stores), "dispatchTotal": len(dispatches)}
+
+
+def build_player_data(export, scripts, skip):
+    """Graph-level player data: profile stores, and per replica class what the server writes and the client hears."""
+    stores, replicas, client_classes, writes, listens = [], [], [], [], []
+    for sid in sorted(scripts):
+        pd = scripts[sid].get("playerData")
+        if not pd or sid in skip or sid not in export.nodes:
+            continue
+        logical = export.nodes[sid].logical
+        for bucket, out in (("profileStores", stores), ("replicas", replicas), ("clientClasses", client_classes),
+                            ("writes", writes), ("listens", listens)):
+            out.extend({**item, "script": logical} for item in pd.get(bucket, ()))
+    if not (stores or replicas or client_classes or writes or listens):
+        return None
+    classes = {}
+
+    def cls_entry(name):
+        return classes.setdefault(name, {"class": name, "createdIn": [], "dataKeys": [], "serverWrites": set(),
+                                         "clientListens": set(), "clientScripts": set()})
+
+    for r in replicas:
+        if r.get("dataFrom") == "profile.Data" and not r["dataKeys"] and len({tuple(s["templateKeys"]) for s in stores}) == 1:
+            r["dataKeys"] = list(stores[0]["templateKeys"])
+            r["dataKeysFrom"] = f"profile template {stores[0]['name']}"
+        e = cls_entry(r["class"])
+        e["createdIn"].append(f"{r['script']}:{r['line']}")
+        e["dataKeys"] = e["dataKeys"] or r["dataKeys"]
+        if r.get("replication"):
+            e["replication"] = r["replication"]
+    for c in client_classes:
+        cls_entry(c["class"])["clientScripts"].add(c["script"])
+    for w in writes:
+        cls_entry(w.get("class", "?"))["serverWrites"].add(w["path"])
+    for l in listens:
+        e = cls_entry(l.get("class", "?"))
+        e["clientListens"].add(l["path"])
+        e["clientScripts"].add(l["script"])
+    summary = []
+    for name in sorted(classes):
+        e = classes[name]
+        summary.append({**e, "serverWrites": sorted(e["serverWrites"])[:40], "clientListens": sorted(e["clientListens"])[:40],
+                        "clientScripts": sorted(e["clientScripts"])[:20], "createdIn": e["createdIn"][:8]})
+    return {"profileStores": stores[:40], "replicaClasses": summary[:60], "writes": writes[:160], "listens": listens[:160]}

@@ -1,0 +1,133 @@
+# Measure the per-function ensemble (dev/scripts/luau_roundtrip.py) on the
+# decompiler bench corpus: which decompiler wins each function, how many
+# functions nobody gets right, and whether the merged source behaves.
+#
+# The corpus, conformance prep and build script live in dev/bench on the
+# claude/decompiler-bench branch (PR #9) until that PR is merged; this workflow
+# takes them from master if present, otherwise from that branch. Third-party
+# decompilers are built and run only here, on the runner.
+name: Round-trip ensemble
+
+on:
+  push:
+    branches: [claude/roundtrip-ensemble]
+    paths:
+      - "dev/scripts/luau_roundtrip.py"
+      - "dev/scripts/roundtrip_bench.py"
+      - ".github/workflows/roundtrip-ensemble.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: roundtrip-ensemble-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build ${{ matrix.tool }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        tool: [luau, fission, tovek, unluac]
+        include:
+          - { tool: tovek, rust: nightly-2026-06-15, rust_extra: "--component rust-src --target wasm32-unknown-unknown" }
+          - { tool: unluac, rust: stable }
+          - { tool: fission, fission: true }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Bench files (master, else PR #9 branch)
+        run: |
+          if [[ ! -d dev/bench ]]; then
+            git fetch -q --depth 1 origin claude/decompiler-bench
+            git checkout -q FETCH_HEAD -- dev/bench
+          fi
+
+      - name: Rust toolchain
+        if: matrix.rust
+        run: |
+          rustup toolchain install ${{ matrix.rust }} --profile minimal ${{ matrix.rust_extra }}
+          rustup run ${{ matrix.rust }} rustc --version
+
+      - name: CMake 3.31 (Fission needs it)
+        if: matrix.fission
+        uses: jwlawson/actions-setup-cmake@v2
+        with:
+          cmake-version: "3.31.6"
+
+      - name: Ninja (Fission)
+        if: matrix.fission
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Build
+        run: bash dev/bench/ci/build_tool.sh "${{ matrix.tool }}" "$RUNNER_TEMP/src" "$RUNNER_TEMP/bin"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rt-bin-${{ matrix.tool }}
+          path: ${{ runner.temp }}/bin
+          retention-days: 7
+
+  ensemble:
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Bench files (master, else PR #9 branch)
+        run: |
+          if [[ ! -d dev/bench ]]; then
+            git fetch -q --depth 1 origin claude/decompiler-bench
+            git checkout -q FETCH_HEAD -- dev/bench
+          fi
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: rt-bin-*
+          path: bin
+          merge-multiple: true
+
+      - name: Conformance tests from Luau 0.750
+        run: |
+          chmod -R +x bin
+          git init -q luau-src
+          git -C luau-src remote add origin https://github.com/luau-lang/luau.git
+          git -C luau-src fetch -q --depth 1 origin d87dca357ec377579c12e68651356f7d08fbedfb
+          git -C luau-src checkout -q FETCH_HEAD
+          python -I dev/bench/prepare_conformance.py luau-src conformance --luau bin/luau/luau
+
+      - name: Ensemble
+        run: |
+          mkdir -p results
+          python -I dev/scripts/roundtrip_bench.py --bench-dir dev/bench --bin bin \
+            --luau bin/luau/luau --luau-compile bin/luau/luau-compile \
+            --only tovek,fission,unluac \
+            --corpus dev/bench/corpus --corpus conformance \
+            --timeout 10 --run-timeout 5 --jobs 4 \
+            --json results/ensemble.json --md results/ensemble.md --diagnose
+          cat results/ensemble.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: roundtrip-ensemble
+          path: results

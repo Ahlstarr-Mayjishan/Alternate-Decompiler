@@ -222,6 +222,285 @@ class KnowledgeTests(unittest.TestCase):
         graph = f.write().graph()
         self.assertFalse([t for t in graph["stateBus"]["tags"] if t["key"] == "Sword"])
 
+    # 5. UI built in code -------------------------------------------------------------------------------
+    def _packages(self, *names):
+        folder(self.fixture, "pkg", "Packages", "root")
+        for name in names:
+            self.fixture.add(f"lib_{name.lower()}", name, "pkg", f"local M = {{}}\nfunction M.new() end\nreturn M\n")
+
+    def test_react_elements_buttons_and_handler_remotes_reach_ui_map(self):
+        f = self.fixture
+        self._packages("React", "ReactRoblox")
+        f.add("shop", "ShopApp", "movement", "\n".join([
+            "local v1 = require(game.ReplicatedStorage.Packages.React)",
+            "local v2 = require(game.ReplicatedStorage.Packages.ReactRoblox)",
+            "local v3 = game.ReplicatedStorage.Remotes.Action",
+            "local v4 = v1.createElement",
+            "local function v5(p1)",
+            '    return v4("Frame", { Size = UDim2.new(1, 0, 1, 0) }, {',
+            '        BuyButton = v4("TextButton", { Text = "Buy", [v1.Event.Activated] = function()',
+            '            v3:FireServer("buy", 1)',
+            "        end }),",
+            '        Title = v4("TextLabel", { Text = "Shop" }),',
+            '        Close = v4("ImageButton", { [v1.Event.MouseButton1Click] = function() end }),',
+            "    })",
+            "end",
+            'local v6 = v2.createRoot(Instance.new("ScreenGui"))',
+            "v6:render(v1.createElement(v5))",
+            "return {}",
+        ]), cls="LocalScript")
+        graph = f.write().graph()
+        ui = graph["scripts"]["shop"]["codeUi"]
+        self.assertEqual(ui["frameworks"], ["React"])
+        self.assertEqual(ui["elements"], {"Frame": 1, "ImageButton": 1, "TextButton": 1, "TextLabel": 1, "v5": 1})
+        self.assertEqual(ui["components"], ["v5"])
+        buttons = {b["label"]: b for b in ui["buttons"]}
+        self.assertEqual(set(buttons), {"Buy", "Close"})
+        self.assertEqual((buttons["Buy"]["events"], buttons["Buy"]["remotes"]), (["Activated"], ["remote"]))
+        self.assertNotIn("remotes", buttons["Close"])
+        self.assertEqual(ui["roots"][0]["api"], "React.createRoot")
+        group, = [g for g in graph["uiMap"] if g["screenGui"] == "React UI (code)"]
+        self.assertEqual(group["builtWith"], ["React"])
+        self.assertIn("Buy", group["staticButtons"])
+        code_btn = group["scripts"][0]["codeUi"]["buttons"][0]
+        self.assertEqual((code_btn["label"], code_btn["remotes"]), ("Buy", ["ReplicatedStorage/Remotes/Action"]))
+        md = (f.root / "_ref/UI-MAP.md").read_text(encoding="utf-8")
+        self.assertIn("Built in code", md)
+        self.assertIn("Buy", md)
+        ui_lookup, = self.mcp(("lookup", {"section": "ui", "query": "buy"}))
+        self.assertIn("React UI (code)", json.dumps(ui_lookup))
+
+    def test_fusion_vide_and_iris_ui(self):
+        f = self.fixture
+        self._packages("Fusion", "vide", "Iris")
+        f.add("inv", "Inventory", "movement", "\n".join([
+            "local v1 = require(game.ReplicatedStorage.Packages.Fusion)",
+            "local v2 = v1.New",
+            "local v3 = v1.OnEvent",
+            "local v4 = game.ReplicatedStorage.Remotes.Action",
+            'local v5 = v2 "ScreenGui" {',
+            '    Name = "InventoryGui",',
+            "    [v1.Children] = {",
+            '        v2 "TextButton" { Name = "EquipButton", Text = "Equip", [v3 "Activated"] = function() v4:FireServer("equip") end },',
+            "    },",
+            "}",
+            "local v6 = v1.scoped(v1)",
+            'local v7 = v6:New "Frame" { Name = "Panel" }',
+            "return {}",
+        ]), cls="LocalScript")
+        f.add("menu", "Menu", "movement", "\n".join([
+            "local v1 = require(game.ReplicatedStorage.Packages.vide)",
+            "local v2 = v1.create",
+            "local v3 = game.ReplicatedStorage.Remotes.Action",
+            "v1.mount(function()",
+            '    return v2 "TextButton" { Text = "Play", Activated = function() v3:FireServer("play") end }',
+            "end, game.Players.LocalPlayer.PlayerGui)",
+            "return {}",
+        ]), cls="LocalScript")
+        f.add("debug", "DebugPanel", "movement", "\n".join([
+            "local v1 = require(game.ReplicatedStorage.Packages.Iris)",
+            'v1.Window({ "Debug" })',
+            'if v1.Button({ "Reset" }).clicked() then end',
+            "v1.End()",
+            "return {}",
+        ]), cls="LocalScript")
+        f.add("plain", "Plain", "movement", "\n".join([
+            "local Item = {}",
+            "function Item.createElement(a, b) end",
+            'Item.createElement("Frame", {})',
+            'local x = Instance.new("Frame")',
+            "return Item",
+        ]))
+        graph = f.write().graph()
+        inv = graph["scripts"]["inv"]["codeUi"]
+        self.assertEqual(inv["frameworks"], ["Fusion"])
+        self.assertEqual(inv["elements"], {"Frame": 1, "ScreenGui": 1, "TextButton": 1})
+        equip, = inv["buttons"]
+        self.assertEqual((equip["label"], equip["events"], equip["remotes"]), ("Equip", ["Activated"], ["remote"]))
+        self.assertEqual(inv["roots"][0]["name"], "InventoryGui")
+        menu = graph["scripts"]["menu"]["codeUi"]
+        self.assertEqual((menu["frameworks"], menu["buttons"][0]["label"], menu["buttons"][0]["remotes"]), (["Vide"], "Play", ["remote"]))
+        self.assertEqual(menu["roots"][0]["api"], "Vide.mount")
+        dbg = graph["scripts"]["debug"]["codeUi"]
+        self.assertEqual((dbg["roots"][0]["name"], dbg["buttons"][0]["label"]), ("Debug", "Reset"))
+        self.assertNotIn("codeUi", graph["scripts"]["plain"])
+        guis = {g["screenGui"] for g in graph["uiMap"]}
+        self.assertTrue({"InventoryGui", "Vide UI (code)", "Debug"} <= guis, guis)
+
+    # 6. App state --------------------------------------------------------------------------------------
+    def test_rodux_store_reducers_and_dispatch(self):
+        f = self.fixture
+        self._packages("Rodux")
+        f.add("invred", "Inventory", "movement", "\n".join([
+            "local v1 = require(game.ReplicatedStorage.Packages.Rodux)",
+            "return v1.createReducer({ items = {}, gold = 0 }, {",
+            "    AddItem = function(p1, p2) return p1 end,",
+            "    SpendGold = function(p1, p2) return p1 end,",
+            "})",
+        ]))
+        f.add("setred", "Settings", "movement", "return function(s, a) return s end\n")
+        f.add("store", "Store", "movement", "\n".join([
+            "local v1 = require(game.ReplicatedStorage.Packages.Rodux)",
+            "local v2 = v1.combineReducers({ inventory = require(script.Parent.Inventory), settings = require(script.Parent.Settings) })",
+            "return v1.Store.new(v2, nil, { v1.thunkMiddleware })",
+        ]))
+        f.add("shopui", "ShopUi", "movement", "\n".join([
+            "local v1 = require(script.Parent.Store)",
+            'v1:dispatch({ type = "AddItem", item = "Sword" })',
+            'v1:dispatch({ type = "Unknown" })',
+            "return {}",
+        ]), cls="LocalScript")
+        graph = f.write().graph()
+        app = graph["stateBus"]["appState"]
+        kinds = {(s["framework"], s["kind"], s["script"].split("/")[-1]) for s in app["stores"]}
+        self.assertEqual(kinds, {("Rodux", "reducer", "Inventory"), ("Rodux", "reducer", "Store"), ("Rodux", "store", "Store")})
+        inv, = [s for s in app["stores"] if s["script"].endswith("Inventory")]
+        self.assertEqual((inv["stateKeys"], inv["actions"]), (["items", "gold"], ["AddItem", "SpendGold"]))
+        root, = [s for s in app["stores"] if s["kind"] == "reducer" and s["script"].endswith("Store")]
+        self.assertEqual(root["slices"], {"inventory": "ReplicatedStorage/Movement/Inventory", "settings": "ReplicatedStorage/Movement/Settings"})
+        disp = {d["action"]: d for d in app["dispatches"]}
+        self.assertEqual(disp["AddItem"]["handledBy"], ["ReplicatedStorage/Movement/Inventory"])
+        self.assertEqual(disp["Unknown"]["handledBy"], [])
+        md = (f.root / "_ref/STATE-BUS.md").read_text(encoding="utf-8")
+        self.assertIn("App state", md)
+        self.assertIn("AddItem", md)
+        bus, = self.mcp(("lookup", {"section": "state_bus", "query": "AddItem"}))
+        self.assertEqual(bus["appState"]["dispatches"][0]["action"], "AddItem")
+
+    def test_reflex_producers_root_dispatch_and_broadcaster(self):
+        f = self.fixture
+        self._packages("Reflex")
+        f.add("slice", "InventorySlice", "movement", "\n".join([
+            "local v1 = require(game.ReplicatedStorage.Packages.Reflex)",
+            "local v2 = {}",
+            "v2.inventorySlice = v1.createProducer({ coins = 0, items = {} }, {",
+            "    addCoins = function(p1, p2) return p1 end,",
+            "    removeItem = function(p1, p2) return p1 end,",
+            "})",
+            "return v2",
+        ]))
+        f.add("rootp", "RootProducer", "movement", "\n".join([
+            "local v1 = require(game.ReplicatedStorage.Packages.Reflex)",
+            "return v1.combineProducers({ inventory = require(script.Parent.InventorySlice).inventorySlice })",
+        ]))
+        f.add("hud", "Hud", "movement", "local v1 = require(script.Parent.RootProducer)\nv1.addCoins(5)\nv1.notAnAction()\nreturn {}\n", cls="LocalScript")
+        f.add("bcast", "Broadcast", "movement", "\n".join([
+            "local v1 = require(game.ReplicatedStorage.Packages.Reflex)",
+            "local v2 = game.ReplicatedStorage.Remotes.Action",
+            "local v3 = v1.createBroadcaster({",
+            "    producers = {},",
+            "    dispatch = function(p1, p2) v2:FireClient(p1, p2) end,",
+            "})",
+            "return {}",
+        ]), cls="Script")
+        graph = f.write().graph()
+        app = graph["stateBus"]["appState"]
+        prod, = [s for s in app["stores"] if s["kind"] == "producer"]
+        self.assertEqual((prod["name"], prod["stateKeys"], prod["actions"]), ("inventorySlice", ["coins", "items"], ["addCoins", "removeItem"]))
+        root, = [s for s in app["stores"] if s["kind"] == "root"]
+        self.assertEqual(root["slices"], {"inventory": "ReplicatedStorage/Movement/InventorySlice"})
+        sync, = [s for s in app["stores"] if s["kind"] == "sync"]
+        self.assertEqual((sync["direction"], sync["remotes"]), ("server->client", ["remote"]))
+        d, = app["dispatches"]
+        self.assertEqual((d["framework"], d["action"], d["from"], d["target"]),
+                         ("Reflex", "addCoins", "ReplicatedStorage/Movement/Hud", "ReplicatedStorage/Movement/RootProducer"))
+
+    def test_charm_atoms_and_charm_sync(self):
+        f = self.fixture
+        self._packages("Charm", "CharmSync")
+        f.add("atoms", "Atoms", "movement", "\n".join([
+            "local v1 = require(game.ReplicatedStorage.Packages.Charm)",
+            "local v2 = v1.atom(0)",
+            "return { coins = v2, settings = v1.atom({ music = true, sfx = 0.5 }), total = v1.computed(function() return v2() end) }",
+        ]))
+        f.add("sync", "Sync", "movement", "\n".join([
+            "local v1 = require(game.ReplicatedStorage.Packages.CharmSync)",
+            "local v2 = require(script.Parent.Atoms)",
+            "local v3 = v1.server({ atoms = { coins = v2.coins, settings = v2.settings } })",
+            "return {}",
+        ]), cls="Script")
+        f.add("user", "CoinUi", "movement", "local v1 = require(script.Parent.Atoms)\nv1.coins(10)\nreturn {}\n", cls="LocalScript")
+        graph = f.write().graph()
+        app = graph["stateBus"]["appState"]
+        atoms = {s.get("name"): s for s in app["stores"] if s["framework"] == "Charm"}
+        self.assertEqual(set(atoms), {"coins", "settings", "total"})
+        self.assertEqual(atoms["settings"]["stateKeys"], ["music", "sfx"])
+        self.assertEqual(atoms["total"]["kind"], "computed")
+        sync, = [s for s in app["stores"] if s["framework"] == "CharmSync"]
+        self.assertEqual((sync["direction"], sync["stateKeys"]), ("server->client", ["coins", "settings"]))
+        d, = [d for d in app["dispatches"] if d["from"].endswith("CoinUi")]
+        self.assertEqual((d["framework"], d["op"], d["action"]), ("Charm", "call", "coins"))
+
+    # 7. Player data sync -------------------------------------------------------------------------------
+    def test_profile_store_and_replica_service_paths(self):
+        f = self.fixture
+        self._packages("ProfileStore", "ReplicaService", "ReplicaController")
+        f.add("tmpl", "Template", "movement", "return { Coins = 0, Inventory = {}, Level = 1 }\n")
+        f.add("data", "DataService", "movement", "\n".join([
+            "local v1 = require(game.ReplicatedStorage.Packages.ProfileStore)",
+            "local v2 = require(game.ReplicatedStorage.Packages.ReplicaService)",
+            'local v3 = v1.New("PlayerData_v2", require(script.Parent.Template))',
+            'local v4 = v2.NewClassToken("PlayerData")',
+            "game.Players.PlayerAdded:Connect(function(p1)",
+            '    local v5 = v3:StartSessionAsync("Player_" .. p1.UserId)',
+            '    local v6 = v2.NewReplica({ ClassToken = v4, Data = v5.Data, Replication = p1 })',
+            '    v6:SetValue({ "Coins" }, 100)',
+            '    v6:ArrayInsert("Inventory", "Sword")',
+            "    v6:SetValue(p1.Name, 1)",
+            "end)",
+            "return {}",
+        ]), cls="Script")
+        f.add("client", "DataClient", "movement", "\n".join([
+            "local v1 = require(game.ReplicatedStorage.Packages.ReplicaController)",
+            'v1.ReplicaOfClassCreated("PlayerData", function(p1)',
+            '    p1:ListenToChange({ "Coins" }, function(p2) end)',
+            '    p1:ListenToArrayInsert({ "Inventory" }, function(p2) end)',
+            "end)",
+            "v1.RequestData()",
+            "return {}",
+        ]), cls="LocalScript")
+        graph = f.write().graph()
+        pd = graph["stateBus"]["playerData"]
+        store, = pd["profileStores"]
+        self.assertEqual((store["framework"], store["name"], store["templateKeys"]), ("ProfileStore", "PlayerData_v2", ["Coins", "Inventory", "Level"]))
+        cls, = pd["replicaClasses"]
+        self.assertEqual(cls["class"], "PlayerData")
+        self.assertEqual(cls["dataKeys"], ["Coins", "Inventory", "Level"])
+        self.assertEqual(cls["replication"], "p1")
+        self.assertEqual(cls["serverWrites"], ["Coins", "Inventory"])
+        self.assertEqual(cls["clientListens"], ["Coins", "Inventory"])
+        self.assertEqual(cls["clientScripts"], ["ReplicatedStorage/Movement/DataClient"])
+        self.assertEqual(graph["scripts"]["data"]["playerData"]["sessionLines"], [6])
+        md = (f.root / "_ref/STATE-BUS.md").read_text(encoding="utf-8")
+        self.assertIn("Player data", md)
+        self.assertIn("PlayerData", md)
+        bus, = self.mcp(("lookup", {"section": "state_bus", "query": "PlayerData"}))
+        self.assertEqual(bus["playerData"]["replicaClasses"][0]["class"], "PlayerData")
+        dossier, = self.mcp(("get_script", {"view": "dossier", "query": "ReplicatedStorage/Movement/DataClient"}))
+        self.assertEqual(dossier["playerData"]["clientClasses"][0]["class"], "PlayerData")
+
+    def test_new_replica_api_with_tokens_and_on_set(self):
+        f = self.fixture
+        self._packages("Replica")
+        f.add("srv", "Server", "movement", "\n".join([
+            "local v1 = require(game.ReplicatedStorage.Packages.Replica)",
+            'local v2 = v1.Token("Stats")',
+            "local v3 = v1.New({ Token = v2, Data = { Kills = 0, Deaths = 0 } })",
+            "v3:Replicate()",
+            'v3:Set({ "Kills" }, 1)',
+            "return {}",
+        ]), cls="Script")
+        f.add("cli", "Client", "movement", "\n".join([
+            "local v1 = require(game.ReplicatedStorage.Packages.Replica)",
+            'v1.OnNew("Stats", function(p1) p1:OnSet({ "Kills" }, function() end) end)',
+            "v1.RequestData()",
+            "return {}",
+        ]), cls="LocalScript")
+        graph = f.write().graph()
+        cls, = graph["stateBus"]["playerData"]["replicaClasses"]
+        self.assertEqual((cls["class"], cls["dataKeys"], cls["serverWrites"], cls["clientListens"]), ("Stats", ["Kills", "Deaths"], ["Kills"], ["Kills"]))
+        self.assertEqual(graph["scripts"]["srv"]["playerData"]["replication"], [{"op": "Replicate", "line": 4}])
+
 
     # 5. One entry page and one machine map per area -------------------------------------------------------
     def test_readme_area_map_and_library_page(self):
@@ -241,6 +520,8 @@ class KnowledgeTests(unittest.TestCase):
         self.assertEqual(areas["ui"]["libraries"], ["Fusion 0.3.0"])
         self.assertEqual(areas["ecs"]["depth"], "library-only")
         self.assertEqual(areas["ecs"]["found"], 0)
+        self.assertEqual((areas["state"]["depth"], areas["player-data"]["depth"]), ("analyzer", "analyzer"))
+        self.assertIn("STATE-BUS.md", areas["state"]["pages"])
         names = {(lib["name"], lib["version"], lib["scripts"]) for lib in graph["libraries"]}
         self.assertIn(("Signal", "2.0.1", 1), names)
         out = self.fixture.root / "_ref"
