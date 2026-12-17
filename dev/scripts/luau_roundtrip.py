@@ -1026,6 +1026,27 @@ def _splice(base: _Layout, alt: _Layout, index: int) -> str | None:
     return base.text[:b0] + body + base.text[b1:]
 
 
+def _no_gain_note(index: int, alt: dict, before: dict, after: dict, base: _Layout, alt_layout: _Layout) -> dict:
+    """Why splicing ``index`` from ``alt`` did not raise the script score (for --diagnose)."""
+    def scores(res: dict) -> dict[int, float]:
+        return {f["index"]: f["score"] for f in res["functions"]}
+
+    b, a = scores(before), scores(after)
+    dropped = [(i, b[i], a.get(i, 0.0)) for i in b if a.get(i, 0.0) < b[i] - 1e-6]
+    b0, b1 = base.span[index]
+    a0, a1 = alt_layout.span[index]
+    return {
+        "index": index,
+        "candidate": alt["candidate"],
+        "levels": [before.get("optLevel"), alt.get("optLevel"), after.get("optLevel")],
+        "fnBefore": b.get(index), "fnAlt": scores(alt).get(index), "fnAfter": a.get(index),
+        "scriptBefore": before["score"], "scriptAfter": after["score"],
+        "dropped": dropped[:6],
+        "upvalues": [base.upvalues.get(index, []), alt_layout.upvalues.get(index, [])],
+        "baseText": base.text[b0:b1][:500], "altText": alt_layout.text[a0:a1][:500],
+    }
+
+
 def merge_functions(
     orig: Chunk, compiler: Path, candidates: list[tuple[str, bytes]], results: list[dict], best: int, table: list[dict]
 ) -> dict:
@@ -1040,6 +1061,7 @@ def merge_functions(
     alts: dict[int, _Layout | None] = {}
     swapped: Counter = Counter()
     skipped: Counter = Counter()  # why a better function was not swapped in
+    no_gain: list[dict] = []  # what happened when a better function did not raise the score
     tried = 0
     if base is None:
         skipped["baseLayout"] += 1
@@ -1077,6 +1099,8 @@ def merge_functions(
                 continue
             if res["score"] <= current["score"] + 1e-6:
                 skipped["noGain"] += 1
+                if len(no_gain) < 20:
+                    no_gain.append(_no_gain_note(index, results[ci], current, res, base, alts[ci]))
                 continue
             new_base = _layout(orig, compiler, text.encode("utf-8"))
             if new_base is None:
@@ -1092,6 +1116,7 @@ def merge_functions(
         "swapped": dict(swapped),
         "tried": tried,
         "skipped": dict(skipped),
+        **({"noGain": no_gain} if no_gain else {}),
         "counts": current["counts"],
         "functions": current["functions"] if swapped else None,
         "source": merged_source,

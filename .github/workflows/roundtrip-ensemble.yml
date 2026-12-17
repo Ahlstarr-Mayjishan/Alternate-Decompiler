@@ -10,7 +10,7 @@ name: Round-trip ensemble
 
 on:
   push:
-    branches: [claude/roundtrip-ensemble]
+    branches: [claude/roundtrip-ensemble, claude/ensemble-*]
     paths:
       - "dev/scripts/luau_roundtrip.py"
       - "dev/scripts/roundtrip_bench.py"
