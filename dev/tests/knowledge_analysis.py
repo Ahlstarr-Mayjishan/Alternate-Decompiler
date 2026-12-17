@@ -40,7 +40,7 @@ class KnowledgeTests(unittest.TestCase):
         for index, (name, arguments) in enumerate(calls, 2):
             requests.append({"jsonrpc": "2.0", "id": index, "method": "tools/call", "params": {"name": name, "arguments": arguments}})
         proc = subprocess.run([sys.executable, str(ROOT / "scripts/potassium_ref_query.py"), "mcp", str(self.fixture.root)],
-                              input="\n".join(json.dumps(r) for r in requests) + "\n", capture_output=True, text=True, check=True)
+                              input="\n".join(json.dumps(r) for r in requests) + "\n", capture_output=True, text=True, encoding="utf-8", check=True)
         replies = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
         return [json.loads(r["result"]["content"][0]["text"]) for r in replies[1:]]
 
