@@ -122,6 +122,14 @@ jobs:
           git -C luau-src checkout -q FETCH_HEAD
           python -I dev/bench/prepare_conformance.py luau-src conformance --luau bin/luau/luau
 
+      - name: DEBUG fission promotion head (temporary)
+        continue-on-error: true
+        run: |
+          f=$(ls conformance | grep -i promotion | head -1); echo "file=$f"
+          grep -n "createVector\|^local\|vector" "conformance/$f" | head -20
+          bin/luau/luau-compile --binary -O1 -g1 "conformance/$f" > /tmp/p.bc
+          bin/fission/Fission.Batch --kind bytecode --no-ir /tmp/p.bc | python3 -c "import sys,json;[print(json.loads(l).get('output','')[:2500]) for l in sys.stdin if l.startswith('{')]" | head -70
+
       - name: Ensemble
         run: |
           mkdir -p results
