@@ -333,6 +333,7 @@ _LOOKUP_SECTIONS = {
     "surface": ("get_interaction_surface", "domain", 30),
     "runtime": ("get_runtime_snapshot", "kind", 20),
     "health": ("get_decompile_health", None, 30),
+    "areas": ("get_areas", None, 40),
     "features": ("get_features", None, 20),
 }
 
@@ -405,7 +406,7 @@ _COMPOSITE_TOOLS = [
 
 _COMPOSITE_TOOLS.append({
     "name": "lookup",
-    "description": "Read one precomputed section of the game reference, filtered by query. section=mechanics: tags, attributes, keybinds, loops, signals, marketplace IDs, services, data tables (filter: that category). flows: execution flows. state_bus: attribute/tag writers, readers, listeners. classes: OOP metatable classes. ui: ScreenGui -> button -> script -> remote. surface: interaction surface (filter: domain). runtime: gameContext captured at export (filter: modules|config|attributes|connections|scripts|all). health: decompile coverage, provenance, low-readability scripts. features: named game systems (Shop, Combat ...) across client and server with triggers, remotes and button -> remote -> server handler chains; a query naming one system returns it whole with a Mermaid diagram.",
+    "description": "Read one precomputed section of the game reference, filtered by query. section=mechanics: tags, attributes, keybinds, loops, signals, marketplace IDs, services, data tables (filter: that category). flows: execution flows. state_bus: attribute/tag writers, readers, listeners. classes: OOP metatable classes. ui: ScreenGui -> button -> script -> remote. surface: interaction surface (filter: domain). runtime: gameContext captured at export (filter: modules|config|attributes|connections|scripts|all). health: decompile coverage, provenance, low-readability scripts. areas: coverage map per area (network, UI, state, player data, ECS...) and detected libraries with versions. features: named game systems (Shop, Combat ...) across client and server with triggers, remotes and button -> remote -> server handler chains; a query naming one system returns it whole with a Mermaid diagram.",
     "inputSchema": {
         "type": "object",
         "properties": {
@@ -808,6 +809,8 @@ def _dispatch_legacy(index: GameRefIndex, name: str, args: dict) -> dict:
             str(args.get("direction", "both")),
             bool(args.get("include_libraries", False)),
         )
+    if name == "get_areas":
+        return index.get_areas(str(args.get("query", "")), int(args.get("limit", 40)))
     if name == "get_ui_map":
         return index.get_ui_map(str(args.get("query", "")), int(args.get("limit", 30)))
     if name == "get_update_diff":

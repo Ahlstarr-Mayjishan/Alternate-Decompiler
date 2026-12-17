@@ -96,6 +96,7 @@ def write_query_sqlite(stage: Path, graph: dict, graph_bytes: bytes) -> Path:
         for key in (
             "actionMap",
             "antiCheat",
+            "areas",
             "assetXrefs",
             "changes",
             "classes",
@@ -111,6 +112,7 @@ def write_query_sqlite(stage: Path, graph: dict, graph_bytes: bytes) -> Path:
             "flows",
             "hubs",
             "interactionSurface",
+            "libraries",
             "limitations",
             "mechanics",
             "networkArchitecture",
