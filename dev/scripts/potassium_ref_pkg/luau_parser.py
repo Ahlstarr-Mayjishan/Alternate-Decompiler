@@ -313,6 +313,8 @@ class Parser:
         self.top_globals = {}
         self.uses_setfenv = False
         self.calls = []
+        self.literal_arg = False  # next expression() is a `f "x"` / `f {...}` argument: no call/index suffixes
+        self.computed_keys = {}  # table field value -> its `[key]` expression when the key is not a string
         self.members = []
         self.assignments = []
         self.functions = []
@@ -776,6 +778,7 @@ class Parser:
             raise SyntaxIssue("Expression nesting exceeds 120 levels", self.current)
         token = self.take()
         value = token.syntax
+        suffixes, self.literal_arg = not self.literal_arg, False
         if value in {"not", "#", "-"}:
             operand = self.expression(7)
             expr = Expr("computed", None, token, operand.end)
@@ -794,7 +797,7 @@ class Parser:
             total_fields = 0
             expr = Expr("table", (fields, 0), token, token.end)
             while self.current.syntax != "}":
-                name = None
+                name = key = None
                 field_token = self.current
                 if self.accept("["):
                     key = self.expression()
@@ -805,6 +808,8 @@ class Parser:
                     name = self.take().value
                     self.take()
                 field = self.expression()
+                if key is not None and name is None:
+                    self.computed_keys[field] = key
                 total_fields += 1
                 if len(fields) < 48:
                     fields.append((name, field))
@@ -851,7 +856,7 @@ class Parser:
             expr = self.variable(token)
         else:
             raise SyntaxIssue(f"Unsupported expression: {value!r}", token)
-        while True:
+        while suffixes:
             if self.accept("."):
                 name = self.name()
                 expr = self.member(expr, name, name.value, name.end)
@@ -943,6 +948,7 @@ class Parser:
             args = [] if self.current.syntax == ")" else self.exprlist()
             return args, self.expect(")").end
         if self.current.kind in {"string", "interp_start"} or self.current.syntax == "{":
+            self.literal_arg = True  # `New "Frame" {...}` is `New("Frame")({...})`, not `New(("Frame")({...}))`
             expr = self.expression(9)
             return [expr], expr.end
         raise SyntaxIssue("Expected function arguments", self.current)
