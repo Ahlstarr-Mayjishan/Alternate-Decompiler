@@ -279,14 +279,6 @@ class Ensemble(unittest.TestCase):
         self.assertEqual(totals["fn:exact:a"], 3)
         self.assertEqual(totals["fn:total"], 4)
 
-    def test_ancestors_stop_below_main(self):
-        chunk = load("sample.bin")
-        for p in chunk.protos:
-            ups = rt._ancestors(chunk, p.index)
-            self.assertNotIn(chunk.main, ups)
-            if ups:
-                self.assertIn(p.index, chunk.protos[ups[0]].children)
-
     def test_splice_maps_the_other_decompilers_library_alias(self):
         def layout(text):
             start = text.index("(", text.index("function f"))
@@ -297,17 +289,6 @@ class Ensemble(unittest.TestCase):
         self.assertIn("return createVector(1, 2, 3)", rt._splice(own, alt, 1))
         bare = layout("local function f()\n\treturn vector.create(0, 0, 0)\nend\n")
         self.assertIn("return vector.create(1, 2, 3)", rt._splice(bare, alt, 1))
-
-    def test_keeps_exact_refuses_a_swap_that_loses_an_exact_function(self):
-        def res(score, *scores):
-            return {"score": score, "functions": [{"index": i, "score": x} for i, x in enumerate(scores)]}
-
-        before = res(0.9, 1.0, 0.8, 0.7)
-        self.assertTrue(rt._keeps_exact(before, res(0.95, 1.0, 1.0, 0.7), strict=True))
-        self.assertFalse(rt._keeps_exact(before, res(0.95, 0.9, 1.0, 1.0), strict=False))  # lost #0
-        self.assertFalse(rt._keeps_exact(before, res(0.92, 1.0, 0.9, 0.7), strict=True))  # nothing new is exact
-        self.assertTrue(rt._keeps_exact(before, res(0.92, 1.0, 0.9, 0.7), strict=False))
-        self.assertFalse(rt._keeps_exact(before, res(0.9, 1.0, 1.0, 0.7), strict=False))  # no gain
 
     def test_merge_takes_each_function_from_the_decompiler_that_got_it_right(self):
         res = rt.pick(load("sample.bin"), Path("stub"), [("a", self.inverted), ("b", self.swapped)], merge=True)
@@ -442,32 +423,6 @@ class WithCompiler(unittest.TestCase):
         c = self.TWO.replace(b"y * 3, y - 4, y / 5", b"y")
         res = rt.pick(orig, COMPILER, [("c", c), ("b", b)])
         self.assertEqual((res["best"], res["pickedBy"]), ("b", "score"))
-
-    def test_function_right_only_with_its_parent_is_lifted(self):
-        # inner is exact in b, but only next to b's outer (k stays a constant); outer itself is a guess in both
-        src = (b"local function outer()\n\tlocal t = {}\n\tlocal k = 2\n\treturn function() t[k] = 1 end\nend\n"
-               b"local function g(y)\n\treturn y + 1\nend\nreturn outer, g\n")  # fmt: skip
-        binary, err = rt.compile_source(COMPILER, src, 1)
-        self.assertIsNone(err)
-        orig = rt.parse(binary, roblox_encoded=False)
-        a = src.replace(b"local k = 2", b"local k = 1\n\tk = 2")  # outer and inner wrong, g right
-        b = src.replace(b"\treturn function", b"\tprint(t)\n\treturn function").replace(b"y + 1", b"y + 2")
-        candidates = [("a", a), ("b", b)]
-        results = []
-        for name, source in candidates:
-            res = rt.check_source(orig, COMPILER, source)
-            res["candidate"] = name
-            results.append(res)
-        inner = next(f["index"] for f in results[1]["functions"]
-                     if f["score"] == 1.0 and f["name"] is None and f["index"] != orig.main)  # fmt: skip
-        self.assertLess(next(f["score"] for f in results[0]["functions"] if f["index"] == inner), 1.0)
-        merged = rt.merge_functions(orig, COMPILER, candidates, results, 0, rt.function_table(results))
-        self.assertEqual(merged["skipped"].get("liftedToParent"), 1)
-        self.assertGreater(merged["score"], results[0]["score"])
-        exact = {f["index"] for f in merged["functions"] if f["score"] == 1.0}
-        self.assertIn(inner, exact)
-        self.assertIn(b"print(t)", merged["source"])
-        self.assertIn(b"y + 1", merged["source"])
 
     def test_merge_into_a_guess_takes_only_exact_functions(self):
         orig = self._two()

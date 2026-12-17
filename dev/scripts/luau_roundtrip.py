@@ -782,7 +782,6 @@ def pick(orig: Chunk, compiler: Path, candidates: list[tuple[str, bytes]], merge
 MIN_GAIN = 0.001  # a function must beat the current one by this much to be tried
 TRUST_MARGIN = 0.05  # with no exact candidate, how far the trusted one may trail and still be kept
 MERGE_MAX_TRIES = 200  # bound per script; each try is two compiles
-MERGE_LIFT_LEVELS = 2  # when a function gains nothing alone, try its parent and grandparent from the same output
 
 _lexer = None
 
@@ -1050,25 +1049,6 @@ def _strip_block_comments(text: str) -> str:
     return re.sub(r"--\[(=*)\[.*?\]\1\]\s*", "", text, flags=re.S)
 
 
-def _ancestors(chunk: Chunk, index: int) -> list[int]:
-    """Enclosing functions of ``index``, nearest first, main excluded."""
-    parent = {c: i for i, p in enumerate(chunk.protos) for c in p.children}
-    out: list[int] = []
-    while index in parent and parent[index] != chunk.main and len(out) < 50:
-        index = parent[index]
-        out.append(index)
-    return out
-
-
-def _keeps_exact(before: dict, after: dict, strict: bool) -> bool:
-    """A swap is kept when the script scores higher and no exact function is lost; ``strict`` also wants a new one."""
-    if after["score"] <= before["score"] + 1e-6:
-        return False
-    was = {f["index"] for f in before["functions"] if f["score"] >= EXACT}
-    now = {f["index"] for f in after["functions"] if f["score"] >= EXACT}
-    return was <= now and (not strict or len(now) > len(was))
-
-
 def _no_gain_note(index: int, alt: dict, before: dict, after: dict, base: _Layout, alt_layout: _Layout) -> dict:
     """Why splicing ``index`` from ``alt`` did not raise the script score (for --diagnose)."""
     def scores(res: dict) -> dict[int, float]:
@@ -1141,24 +1121,10 @@ def merge_functions(
                 skipped["compileError"] += 1
                 continue
             if res["score"] <= current["score"] + 1e-6:
-                # The function can be right only next to its parent's code (which locals it captures, in what
-                # order): try the enclosing function from the same decompiler, kept only if no exact function is lost.
-                lifted = None
-                for up in _ancestors(orig, index)[:MERGE_LIFT_LEVELS]:
-                    up_text = _splice(base, alts[ci], up)
-                    if up_text is None or tried >= MERGE_MAX_TRIES:
-                        break
-                    tried += 1
-                    up_res = check_source(orig, compiler, up_text.encode("utf-8"))
-                    if not up_res.get("error") and _keeps_exact(current, up_res, strict=exact_only):
-                        lifted, text, res = up, up_text, up_res
-                        break
-                if lifted is None:
-                    skipped["noGain"] += 1
-                    if len(no_gain) < 20:
-                        no_gain.append(_no_gain_note(index, results[ci], current, res, base, alts[ci]))
-                    continue
-                skipped["liftedToParent"] += 1
+                skipped["noGain"] += 1
+                if len(no_gain) < 20:
+                    no_gain.append(_no_gain_note(index, results[ci], current, res, base, alts[ci]))
+                continue
             new_base = _layout(orig, compiler, text.encode("utf-8"))
             if new_base is None:
                 skipped["relayout"] += 1
