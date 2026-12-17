@@ -929,13 +929,17 @@ def merge_functions(
     """Patch the best script with better-scoring functions from the other candidates."""
     current = results[best]
     if current.get("error"):
-        return {"score": current["score"], "base": current["candidate"], "swapped": {}, "tried": 0, "source": None}
+        return {"score": current["score"], "base": current["candidate"], "swapped": {}, "tried": 0, "source": None,
+                "skipped": {"baseError": 1}}
     base_src = candidates[best][1]
     base = _layout(orig, compiler, base_src)
     alts: dict[int, _Layout | None] = {}
     swapped: Counter = Counter()
+    skipped: Counter = Counter()  # why a better function was not swapped in
     tried = 0
-    if base is not None:
+    if base is None:
+        skipped["baseLayout"] += 1
+    else:
         cur_scores = {f["index"]: f["score"] for f in current["functions"]}
         for index in _preorder(orig):  # source order: a parent is tried before its children
             if tried >= MERGE_MAX_TRIES:
@@ -954,16 +958,23 @@ def merge_functions(
             if ci not in alts:
                 alts[ci] = _layout(orig, compiler, candidates[ci][1])
             if alts[ci] is None:
+                skipped["altLayout"] += 1
                 continue
             text = _splice(base, alts[ci], index)
             if text is None:
+                skipped["noSpan"] += 1
                 continue
             tried += 1
             res = check_source(orig, compiler, text.encode("utf-8"))
-            if res.get("error") or res["score"] <= current["score"] + 1e-6:
+            if res.get("error"):
+                skipped["compileError"] += 1
+                continue
+            if res["score"] <= current["score"] + 1e-6:
+                skipped["noGain"] += 1
                 continue
             new_base = _layout(orig, compiler, text.encode("utf-8"))
             if new_base is None:
+                skipped["relayout"] += 1
                 continue
             base, current = new_base, res
             cur_scores = {f["index"]: f["score"] for f in current["functions"]}
@@ -974,6 +985,7 @@ def merge_functions(
         "base": results[best]["candidate"],
         "swapped": dict(swapped),
         "tried": tried,
+        "skipped": dict(skipped),
         "counts": current["counts"],
         "functions": current["functions"] if swapped else None,
         "source": merged_source,
@@ -1036,6 +1048,8 @@ def _tally(totals: Counter, result: dict) -> None:
     if merged and merged.get("swapped"):
         totals["merged:improvedScripts"] += 1
         totals["merged:functionsSwapped"] += sum(merged["swapped"].values())
+    for why, n in ((merged or {}).get("skipped") or {}).items():
+        totals["merged:skipped:" + why] += n
     final = merged["score"] if merged else result["bestScore"] or 0.0
     totals["final:" + bucket(final)] += 1
 
@@ -1062,7 +1076,7 @@ def _script_entry(result: dict) -> tuple[dict, bytes | None]:
     merged = result.get("merged")
     if merged:
         source = merged.get("source")
-        entry["merged"] = {k: merged.get(k) for k in ("score", "base", "swapped", "tried", "counts", "functions")}
+        entry["merged"] = {k: merged.get(k) for k in ("score", "base", "swapped", "tried", "skipped", "counts", "functions")}
     return entry, source
 
 

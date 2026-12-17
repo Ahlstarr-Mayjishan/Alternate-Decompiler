@@ -99,18 +99,22 @@ def main(argv: list[str] | None = None) -> int:
 
     # 2. decompile
     alts = []
+    status: dict[str, Counter] = {}
     for tool in tools:
         out_dir = work / "out" / tool.name
         out_dir.mkdir(parents=True)
 
-        def one(stem: str, tool=tool, out_dir=out_dir) -> None:
+        def one(stem: str, tool=tool, out_dir=out_dir) -> str:
             out = out_dir / f"{stem}.luau"
             r = bench.run_tool(tool, bc_dir / f"{stem}.bin", out, args.timeout)
             if not r.produced and out.exists():
                 out.unlink()
+            if r.produced:
+                return "produced"
+            return "timedOut" if r.timed_out else "crashed" if r.crashed else "failed"
 
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-            list(pool.map(one, sorted(cases)))
+            status[tool.name] = Counter(pool.map(one, sorted(cases)))
         alts.append((tool.name, out_dir))
 
     # 3. round-trip per function + ensemble
@@ -171,7 +175,11 @@ def main(argv: list[str] | None = None) -> int:
     fn = (f"functions {totals.get('fn:total', 0)}, tied {totals.get('fn:tie', 0)}, none exact {totals.get('fn:noneExact', 0)}, "
           f"all below 0.6 {totals.get('fn:allFar', 0)}, scripts improved by swaps "
           f"{totals.get('merged:improvedScripts', 0)}, functions swapped in {totals.get('merged:functionsSwapped', 0)}")  # fmt: skip
-    md = "\n".join(lines) + "\n\n" + fn + "\n"
+    why = ", ".join(f"{k.split(':')[-1]} {v}" for k, v in sorted(totals.items()) if k.startswith("merged:skipped:"))
+    if why:
+        fn += f"\n\nbetter functions not swapped in, by reason: {why}"
+    runs = "; ".join(f"{name}: " + ", ".join(f"{k} {v}" for k, v in sorted(c.items())) for name, c in status.items())
+    md = "\n".join(lines) + "\n\n" + fn + "\n\ndecompiler runs: " + runs + "\n"
     print(md)
     if args.md:
         args.md.write_text(md, "utf-8")
