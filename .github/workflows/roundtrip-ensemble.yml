@@ -124,7 +124,7 @@ jobs:
             --only tovek,fission,unluac \
             --corpus dev/bench/corpus --corpus conformance \
             --timeout 10 --run-timeout 5 --jobs 4 \
-            --json results/ensemble.json --md results/ensemble.md
+            --json results/ensemble.json --md results/ensemble.md --diagnose
           cat results/ensemble.md >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4

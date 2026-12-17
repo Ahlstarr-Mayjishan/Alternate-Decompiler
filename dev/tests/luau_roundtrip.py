@@ -239,6 +239,18 @@ class Ensemble(unittest.TestCase):
         self.assertTrue(all(text[a:b].endswith("end") for a, b in spans))
         self.assertIsNone(rt.function_spans("local f = function() if x then end"))  # unbalanced
 
+    def test_function_spans_with_if_expressions(self):
+        # if-expressions have no `end`; counting keywords alone lost every span in such scripts
+        text = (
+            "local f = function(a) return if a then 1 else 2 end\n"
+            "local g = if x then function() return 3 end elseif y then nil else function(q) end\n"
+            "local function h(n: number): number if n then return (if n > 1 then n // 2 else n) end return n end\n"
+        )
+        spans = rt.function_spans(text)
+        self.assertEqual([text[a:b].split(")", 1)[0] for a, b in spans], ["(a", "(", "(q", "(n: number"])
+        self.assertTrue(all(text[a:b].endswith("end") for a, b in spans))
+        self.assertEqual(rt._keyword_spans(text), spans)  # the fallback agrees on this text
+
     def test_rename_keeps_fields_and_methods(self):
         body = "(p) u1 = u1 + p.u1 + t:u1(u1) return u1 end"
         self.assertEqual(rt._rename(body, {"u1": "v1"}), "(p) v1 = v1 + p.u1 + t:u1(v1) return v1 end")
@@ -365,6 +377,41 @@ class WithCompiler(unittest.TestCase):
         self.assertEqual(res["best"], "a")
         self.assertEqual(res["merged"]["score"], 1.0)
         self.assertIn(b"v1 = v1 + a * v2", res["merged"]["source"])
+
+    def test_merge_maps_scripts_that_use_if_expressions(self):
+        orig_src = (b"local function f(a, b)\n\tlocal m = if a > b then a else b\n\treturn m * 2\nend\n"
+                    b"local function g(a, b)\n\treturn a + b\nend\nreturn f, g\n")  # fmt: skip
+        base = orig_src.replace(b"a + b", b"a - b")  # g wrong
+        other = orig_src.replace(b"m * 2", b"m * 3")  # f wrong
+        binary, err = rt.compile_source(COMPILER, orig_src, 1)
+        self.assertIsNone(err)
+        orig = rt.parse(binary, roblox_encoded=False)
+        self.assertIsNone(rt.layout_problem(orig, COMPILER, base))
+        res = rt.pick(orig, COMPILER, [("a", base), ("b", other)], merge=True)
+        self.assertEqual(res["merged"]["score"], 1.0)
+        self.assertEqual(res["merged"]["skipped"], {})
+
+    def test_layout_problem_names_the_step(self):
+        binary, _ = rt.compile_source(COMPILER, b"return 1\n", 1)
+        orig = rt.parse(binary, roblox_encoded=False)
+        self.assertTrue(rt.layout_problem(orig, COMPILER, b"local f = function() if x then end").startswith("spans"))
+        self.assertTrue(rt.layout_problem(orig, COMPILER, b"local x = (\n").startswith(("spans", "compile")))
+
+    def test_difference_kind_names_the_first_difference(self):
+        def chunk(src):
+            binary, err = rt.compile_source(COMPILER, src, 1)
+            self.assertIsNone(err)
+            return rt.parse(binary, roblox_encoded=False)
+
+        a = chunk(b"local t = {}\nreturn function(x) return x + 1 end\n")
+        b = chunk(b"local t = {}\nreturn function(x) return x + 2 end\n")
+        c = chunk(b"local t = {}\nreturn function(x) return t, x + 1 end\n")
+        fa, fb, fc = (ch.protos[ch.protos[ch.main].children[0]] for ch in (a, b, c))
+        kind, example = rt.difference_kind(fa, fb)
+        self.assertTrue(kind.startswith("replace"), kind)
+        self.assertIn("1", example)
+        self.assertEqual(rt.difference_kind(fa, fc)[0], "signature: upvalues")
+        self.assertEqual(rt.difference_kind(fa, None)[0], "missing in the candidate")
 
 
 if __name__ == "__main__":

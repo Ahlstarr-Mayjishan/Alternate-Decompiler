@@ -23,6 +23,7 @@ ties are counted once as "tied".
 from __future__ import annotations
 
 import argparse
+import difflib
 import importlib.util
 import json
 import shutil
@@ -60,6 +61,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--json", type=Path)
     ap.add_argument("--md", type=Path)
+    ap.add_argument("--diagnose", action="store_true",
+                    help="also print why merges fail, which picks misbehave and why unmatched functions differ")
     args = ap.parse_args(argv)
     # luau runs with cwd set to each case folder, so relative paths would break
     args.luau = str(Path(args.luau).resolve()) if Path(args.luau).exists() else args.luau
@@ -130,6 +133,7 @@ def main(argv: list[str] | None = None) -> int:
         return bench.run_script(args.luau, run_dir, name, args.run_timeout) == expected
 
     rows: dict[str, Counter] = {}
+    behaved: dict[tuple[str, str], bool] = {}
     by_stem = {Path(s["bytecode"]).stem: s for s in report["scripts"]}
     for name, folder in [*alts, ("ensemble", chosen)]:
         c = rows.setdefault(name, Counter())
@@ -140,6 +144,7 @@ def main(argv: list[str] | None = None) -> int:
                 continue
             c["output"] += 1
             ok = behaves(src, stem)
+            behaved[(name, stem)] = ok
             c["behaves"] += ok
             entry = by_stem.get(stem)
             if entry is None:
@@ -181,12 +186,81 @@ def main(argv: list[str] | None = None) -> int:
     runs = "; ".join(f"{name}: " + ", ".join(f"{k} {v}" for k, v in sorted(c.items())) for name, c in status.items())
     md = "\n".join(lines) + "\n\n" + fn + "\n\ndecompiler runs: " + runs + "\n"
     print(md)
+    if args.diagnose:
+        diag = diagnose(report, bc_dir, compiler, alts, chosen, behaved)
+        print(diag)
+        md += "\n" + diag
     if args.md:
         args.md.write_text(md, "utf-8")
     if args.json:
         args.json.write_text(json.dumps({"rows": rows, "totals": totals}, indent=1), "utf-8")
     shutil.rmtree(work, ignore_errors=True)
     return 0
+
+
+def diagnose(report: dict, bc_dir: Path, compiler: Path, alts: list[tuple[str, Path]], chosen: Path,
+             behaved: dict[tuple[str, str], bool]) -> str:  # fmt: skip
+    """Plain-text notes on the three known gaps. The corpus is public test code, so short diffs are fine."""
+    out = ["### Diagnosis", ""]
+    folders = dict(alts)
+    layout = Counter()
+    layout_lines = []
+    kinds = Counter()
+    examples: dict[str, str] = {}
+    misbehave_lines = []
+    for entry in report["scripts"]:
+        stem = Path(entry["bytecode"]).stem
+        orig = rt.parse((bc_dir / entry["bytecode"]).read_bytes())
+        merged = entry.get("merged") or {}
+        sources = {n: (folders[n] / f"{stem}.luau").read_bytes() for n in folders if (folders[n] / f"{stem}.luau").is_file()}
+        # (1) why the best script could not be mapped function by function
+        if (merged.get("skipped") or {}).get("baseLayout") and entry["best"] in sources:
+            why = rt.layout_problem(orig, compiler, sources[entry["best"]]) or "maps now"
+            layout[why.split(":", 1)[0]] += 1
+            layout_lines.append(f"- {stem} ({entry['best']}): {why}")
+        # (2) the pick runs wrong while another output runs right
+        if behaved.get(("ensemble", stem)) is False:
+            good = [n for n in sources if behaved.get((n, stem))]
+            scores = ", ".join(f"{c['candidate']} {c['score']}" + (" runs right" if behaved.get((c['candidate'], stem)) else " runs wrong")
+                               for c in entry["candidates"])  # fmt: skip
+            misbehave_lines.append(f"- {stem}: picked {entry['best']}; {scores}")
+            if good and entry["best"] in sources:
+                a = sources[good[0]].decode("utf-8", "replace").splitlines()
+                b = sources[entry["best"]].decode("utf-8", "replace").splitlines()
+                diff = list(difflib.unified_diff(a, b, good[0], entry["best"], n=1, lineterm=""))[:80]
+                misbehave_lines += ["```diff", *diff, "```"]
+        # (3) functions no output matches: why the closest one differs
+        closest: dict[int, tuple[float, str]] = {}
+        for c in entry["candidates"]:
+            for f in c["functions"]:
+                if f["score"] > closest.get(f["index"], (-1.0, ""))[0]:
+                    closest[f["index"]] = (f["score"], c["candidate"])
+        unmatched = {i: n for i, (sc, n) in closest.items() if sc < rt.EXACT}
+        chunks = {}
+        for index, name in unmatched.items():
+            if name not in sources:
+                kinds["no output"] += 1
+                continue
+            if name not in chunks:
+                chunks[name] = rt.recompiled(orig, compiler, sources[name])
+            cand, result = chunks[name]
+            if cand is None:
+                kinds["does not compile"] += 1
+                continue
+            f = next((x for x in result["functions"] if x["index"] == index), {})
+            ci = f.get("candidateIndex")
+            kind, example = rt.difference_kind(orig.protos[index], cand.protos[ci] if ci is not None else None)
+            kinds[kind] += 1
+            examples.setdefault(kind, f"{stem} #{index} ({name}): {example}")
+    out.append(f"**Merge could not map the best script** ({sum(layout.values())}): "
+               + ", ".join(f"{k} {v}" for k, v in layout.most_common()))  # fmt: skip
+    out += layout_lines[:30] + [""]
+    out.append(f"**Pick runs wrong** ({sum(1 for l in misbehave_lines if l.startswith('- '))})")
+    out += misbehave_lines + [""]
+    out.append(f"**Functions no output matches** ({sum(kinds.values())}), by first difference in the closest output:")
+    for kind, n in kinds.most_common(25):
+        out.append(f"- {n} x {kind}" + (f" e.g. {examples[kind]}" if examples.get(kind) else ""))
+    return "\n".join(out) + "\n"
 
 
 if __name__ == "__main__":

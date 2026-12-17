@@ -58,6 +58,7 @@ checks behaviour too; ``.github/workflows/roundtrip-ensemble.yml`` runs it in CI
 from __future__ import annotations
 
 import argparse
+import bisect
 import difflib
 import json
 import os
@@ -739,8 +740,8 @@ MERGE_MAX_TRIES = 200  # bound per script; each try is two compiles
 _lexer = None
 
 
-def _lex(text: str):
-    """The repo's Luau lexer (potassium_ref_pkg/luau_parser.py), loaded without the package."""
+def _luau():
+    """The repo's Luau lexer and parser (potassium_ref_pkg/luau_parser.py), loaded without the package."""
     global _lexer
     if _lexer is None:
         import importlib.util
@@ -751,7 +752,11 @@ def _lex(text: str):
         sys.modules[spec.name] = mod  # dataclasses look the module up while building Token
         spec.loader.exec_module(mod)
         _lexer = mod
-    return _lexer.lex(text)
+    return _lexer
+
+
+def _lex(text: str):
+    return _luau().lex(text)
 
 
 def confidence(score: float, agree: int) -> str:
@@ -793,23 +798,59 @@ def function_table(results: list[dict]) -> list[dict]:
     return table
 
 
-_OPENERS = {"function", "if", "do"}  # `while`/`for` open with their `do`, `if` with `if`
-
-
 def function_spans(text: str) -> list[tuple[int, int]] | None:
-    """(start of the parameter list, end of the matching ``end``) for every ``function``, in source order."""
+    """(start of the parameter list, end of the matching ``end``) for every ``function``, in source order.
+
+    The repo's parser is tried first: it knows Luau's ``if a then b else c`` expressions, which have no
+    ``end`` and break a plain keyword count. The keyword count stays as the fallback for text it rejects.
+    """
+    spans = _parser_spans(text)
+    return spans if spans is not None else _keyword_spans(text)
+
+
+def _parser_spans(text: str) -> list[tuple[int, int]] | None:
+    try:
+        mod = _luau()
+        parser = mod.Parser(text)
+        parser.block()
+        if parser.current.kind != "eof":
+            return None
+        tokens = parser.tokens
+    except (Exception, RecursionError):  # SyntaxIssue or anything odd: let the fallback try
+        return None
+    starts = [t.start for t in tokens]
+    out: list[tuple[int, int]] = []
+    for fn in parser.fn_list:
+        k = bisect.bisect_left(starts, fn.token.start)
+        while k < len(tokens) and tokens[k].syntax != "(":
+            k += 1
+        if k == len(tokens) or tokens[k].start >= fn.end:
+            return None
+        out.append((tokens[k].start, fn.end))
+    return out
+
+
+# a token after which `if` starts an expression, not a statement
+_EXPR_BEFORE = {"=", "(", "[", "{", ",", "return", "in", "and", "or", "not", "..", "+", "-", "*", "/", "//", "%",
+                "^", "#", "==", "~=", "<", ">", "<=", ">=", "+=", "-=", "*=", "/=", "//=", "%=", "^=", "..=", "::"}
+
+
+def _keyword_spans(text: str) -> list[tuple[int, int]] | None:
     try:
         tokens = [t for t in _lex(text) if t.kind not in ("comment",)]
-    except Exception:  # SyntaxIssue or anything odd: no spans, no merge
+    except Exception:
         return None
     spans: list[list[int] | None] = []
     stack: list[int | None] = []  # index into spans for `function`, None for other blocks
     pending_fn: list[int] = []  # spans waiting for their "("
+    # `then`/`else` inside an if-expression lead to another expression, so an `if` there is one too
+    expr_ifs = 0
+    prev = ""
     for tok in tokens:
-        if tok.kind == "name" or tok.kind == "keyword" or tok.kind == "symbol" or tok.kind == "op":
-            syn = tok.syntax
-        else:
+        if tok.kind not in ("name", "keyword", "symbol", "op"):
+            prev = "<literal>"
             continue
+        syn = tok.syntax
         if syn == "function":
             spans.append(None)
             pending_fn.append(len(spans) - 1)
@@ -817,7 +858,12 @@ def function_spans(text: str) -> list[tuple[int, int]] | None:
         elif syn == "(" and pending_fn:
             i = pending_fn.pop()
             spans[i] = [tok.start, -1]
-        elif syn in ("if", "do"):
+        elif syn == "if":
+            if prev in _EXPR_BEFORE or (expr_ifs and prev in ("then", "else")):
+                expr_ifs += 1
+            else:
+                stack.append(None)
+        elif syn == "do":
             stack.append(None)
         elif syn == "repeat":
             stack.append(-1)
@@ -834,6 +880,7 @@ def function_spans(text: str) -> list[tuple[int, int]] | None:
                 if spans[top] is None:
                     return None
                 spans[top][1] = tok.end
+        prev = syn
     if stack or pending_fn or any(sp is None or sp[1] < 0 for sp in spans):
         return None
     return [(a, b) for a, b in spans]
@@ -866,20 +913,31 @@ class _Layout:
 
 
 def _layout(orig: Chunk, compiler: Path, source: bytes) -> _Layout | None:
+    layout, _ = _layout_or_reason(orig, compiler, source)
+    return layout
+
+
+def layout_problem(orig: Chunk, compiler: Path, source: bytes) -> str | None:
+    """Why a source cannot be mapped function by function (None when it can)."""
+    return _layout_or_reason(orig, compiler, source)[1]
+
+
+def _layout_or_reason(orig: Chunk, compiler: Path, source: bytes) -> tuple[_Layout | None, str | None]:
     text = source.decode("utf-8", "replace")
     spans = function_spans(text)
     if spans is None:
-        return None
-    binary, _ = compile_source(compiler, source, 0, debug=2)  # -O0 keeps constant locals as upvalues
+        return None, "spans: function boundaries not found in the text"
+    binary, err = compile_source(compiler, source, 0, debug=2)  # -O0 keeps constant locals as upvalues
     if binary is None:
-        return None
+        return None, f"compile: {err}"
     try:
         cand = parse(binary, roblox_encoded=False)
-    except DecodeError:
-        return None
+    except DecodeError as exc:
+        return None, f"decode: {exc}"
     order = _preorder(cand)
     if len(order) != len(spans):
-        return None  # the compiler folded or dropped a function; no safe mapping
+        # the compiler folded or dropped a function; no safe mapping
+        return None, f"count: {len(spans)} functions in the text, {len(order)} in the -O0 bytecode"
     at = {proto: spans[k] for k, proto in enumerate(order)}
     span, ups = {}, {}
     for f in compare(orig, cand)["functions"]:
@@ -887,7 +945,7 @@ def _layout(orig: Chunk, compiler: Path, source: bytes) -> _Layout | None:
         if ci is not None and ci in at:
             span[f["index"]] = at[ci]
             ups[f["index"]] = cand.protos[ci].upvalue_names
-    return _Layout(text, span, ups)
+    return _Layout(text, span, ups), None
 
 
 def _rename(body: str, mapping: dict[str, str]) -> str:
@@ -990,6 +1048,60 @@ def merge_functions(
         "functions": current["functions"] if swapped else None,
         "source": merged_source,
     }
+
+
+# --------------------------------------------------------------------------- diagnostics
+
+
+def recompiled(orig: Chunk, compiler: Path, source: bytes) -> tuple[Chunk | None, dict | None]:
+    """The candidate's recompiled chunk at its best level, with its compare() result."""
+    best: tuple[Chunk | None, dict | None] = (None, None)
+    for level in OPT_LEVELS:
+        binary, _ = compile_source(compiler, source, level)
+        if binary is None:
+            break
+        try:
+            cand = parse(binary, roblox_encoded=False)
+        except DecodeError:
+            break
+        result = compare(orig, cand)
+        if best[1] is None or result["score"] > best[1]["score"]:
+            best = (cand, result)
+        if result["score"] >= EXACT:
+            break
+    return best
+
+
+def _token_kind(token: str) -> str:
+    return token.split(":", 1)[0]
+
+
+def difference_kind(op: Proto, cp: Proto | None) -> tuple[str, str]:
+    """(group, example) for why a recompiled function differs from the original."""
+    if cp is None:
+        return "missing in the candidate", ""
+    sig = [
+        name
+        for name, same in (
+            ("params", op.num_params == cp.num_params),
+            ("upvalues", op.nups == cp.nups),
+            ("vararg", op.is_vararg == cp.is_vararg),
+            ("children", len(op.children) == len(cp.children)),
+        )
+        if not same
+    ]
+    if sig:
+        return "signature: " + "+".join(sig), f"upvalues {op.nups}->{cp.nups}, children {len(op.children)}->{len(cp.children)}"
+    if op.tokens == cp.tokens:
+        return "types only", ""
+    sm = difflib.SequenceMatcher(None, op.tokens, cp.tokens, autojunk=False)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            continue
+        a, b = op.tokens[i1 : min(i2, i1 + 2)], cp.tokens[j1 : min(j2, j1 + 2)]
+        group = f"{tag} {' '.join(map(_token_kind, a)) or '-'} -> {' '.join(map(_token_kind, b)) or '-'}"
+        return group, f"{' '.join(a)} -> {' '.join(b)}"
+    return "other", ""
 
 
 # --------------------------------------------------------------------------- export folders
