@@ -447,7 +447,8 @@ class WithCompiler(unittest.TestCase):
             res = rt.check_source(orig, COMPILER, source)
             res["candidate"] = name
             results.append(res)
-        inner = next(f["index"] for f in results[1]["functions"] if f["score"] == 1.0 and f["name"] is None)
+        inner = next(f["index"] for f in results[1]["functions"]
+                     if f["score"] == 1.0 and f["name"] is None and f["index"] != orig.main)  # fmt: skip
         self.assertLess(next(f["score"] for f in results[0]["functions"] if f["index"] == inner), 1.0)
         merged = rt.merge_functions(orig, COMPILER, candidates, results, 0, rt.function_table(results))
         self.assertEqual(merged["skipped"].get("liftedToParent"), 1)
