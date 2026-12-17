@@ -182,7 +182,8 @@ After conversion the analyzer writes these pages into the workspace:
 
 | Page | Contents |
 |---|---|
-| `GAME-BRAIN.md` | Overview: core hub modules, subsystem map, top remotes, config tables |
+| `GAME-BRAIN.md` | Overview: game systems, core hub modules, subsystem map, top remotes, config tables |
+| `FEATURES.md` | Named game systems (Shop, Combat ...): client and server scripts, buttons and keys, button to remote to server handler chains, systems map |
 | `FLOWS.md` | Input, UI and loop to remote chains, call-graph hotspots |
 | `PROTOCOL.md` | Static remote protocol: argument shapes, handler parameters |
 | `GRAPHS.md` | Mermaid architecture graphs with integrity checks |

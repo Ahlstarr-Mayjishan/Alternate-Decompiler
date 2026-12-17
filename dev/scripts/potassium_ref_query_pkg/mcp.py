@@ -12,7 +12,8 @@ from .index import MCP_PROTOCOL_VERSION, VERSION, BUDGET_DEFAULT_BYTES, GameRefI
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_INSTRUCTIONS = (
-    "Potassium game-reference brain for an exported Roblox game. Start with prompt `onboard-game` or tool `get_game_brain`. "
+    "Potassium game-reference brain for an exported Roblox game. Start with prompt `onboard-game` or tool `get_game_brain` "
+    "(its `features` list names the game's systems; `lookup` section=features query=<name> opens one with its action chains). "
     "For any 'how does feature/action X work' question call `get_feature_brief` first (remotes, packets, flows, anti-cheat, "
     "runtime values and source slices in one call), then drill down with get_protocol / trace / get_script. "
     "In Live Mode call `get_live_status` for the current generation; `live_*` tools probe the running game. All tools are read-only."
@@ -21,7 +22,7 @@ SERVER_INSTRUCTIONS = (
 _ALL_TOOLS = [
     {
         "name": "get_game_brain",
-        "description": "Get an executive architectural overview of the exported Roblox game: stats, PageRank core hub modules, top active remotes, execution flows, most-called symbols, top `featureClusters` (subsystem, script/remote counts, entry script, top module), `decompileHealth` summary, `changesSinceLastExport` (scripts/remotes added, removed or changed since the previous export of the same place in this folder, or the --previous snapshot), mechanics counts, live gameContext, `argTypeGaps` (one line: unknown argument slots by reason plus runtime listener states), and `clientPacing` (one line: remotes the game's own client code paces; a known-safe pace, NOT the server limit).",
+        "description": "Get an executive architectural overview of the exported Roblox game: stats, PageRank core hub modules, top active remotes, execution flows, most-called symbols, `features` (named game systems across client and server: triggers, remote count, which systems each uses), top folder `featureClusters` (subsystem, script/remote counts, entry script, top module), `decompileHealth` summary, `changesSinceLastExport` (scripts/remotes added, removed or changed since the previous export of the same place in this folder, or the --previous snapshot), mechanics counts, live gameContext, `argTypeGaps` (one line: unknown argument slots by reason plus runtime listener states), and `clientPacing` (one line: remotes the game's own client code paces; a known-safe pace, NOT the server limit).",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
@@ -332,6 +333,7 @@ _LOOKUP_SECTIONS = {
     "surface": ("get_interaction_surface", "domain", 30),
     "runtime": ("get_runtime_snapshot", "kind", 20),
     "health": ("get_decompile_health", None, 30),
+    "features": ("get_features", None, 20),
 }
 
 _COMPOSITE_TOOLS = [
@@ -403,7 +405,7 @@ _COMPOSITE_TOOLS = [
 
 _COMPOSITE_TOOLS.append({
     "name": "lookup",
-    "description": "Read one precomputed section of the game reference, filtered by query. section=mechanics: tags, attributes, keybinds, loops, signals, marketplace IDs, services, data tables (filter: that category). flows: execution flows. state_bus: attribute/tag writers, readers, listeners. classes: OOP metatable classes. ui: ScreenGui -> button -> script -> remote. surface: interaction surface (filter: domain). runtime: gameContext captured at export (filter: modules|config|attributes|connections|scripts|all). health: decompile coverage, provenance, low-readability scripts.",
+    "description": "Read one precomputed section of the game reference, filtered by query. section=mechanics: tags, attributes, keybinds, loops, signals, marketplace IDs, services, data tables (filter: that category). flows: execution flows. state_bus: attribute/tag writers, readers, listeners. classes: OOP metatable classes. ui: ScreenGui -> button -> script -> remote. surface: interaction surface (filter: domain). runtime: gameContext captured at export (filter: modules|config|attributes|connections|scripts|all). health: decompile coverage, provenance, low-readability scripts. features: named game systems (Shop, Combat ...) across client and server with triggers, remotes and button -> remote -> server handler chains; a query naming one system returns it whole with a Mermaid diagram.",
     "inputSchema": {
         "type": "object",
         "properties": {
@@ -419,7 +421,7 @@ _COMPOSITE_TOOLS.append({
 _BRAIN_TOOLS = [
     {
         "name": "get_feature_brief",
-        "description": "One-shot synthesis for any feature/action question (e.g. 'dash', 'Shop', a remote, packet or script name): matching remotes with senders/listeners, binary packets, execution and live flows, State Bus keys, anti-cheat findings touching it, live runtime module snapshots, and a few source slices. Bounded by budget_bytes.",
+        "description": "One-shot synthesis for any feature/action question (e.g. 'dash', 'Shop', a button, remote, packet or script name): matching named systems, action chains (trigger -> client send -> remote(payload) -> server handler -> effects), remotes with senders/listeners, binary packets, execution and live flows, State Bus keys, anti-cheat findings touching it, live runtime module snapshots, and a few source slices. Bounded by budget_bytes.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -770,6 +772,8 @@ def _dispatch_legacy(index: GameRefIndex, name: str, args: dict) -> dict:
         return index.read_script_lines(str(args.get("script", "")), int(args.get("start_line", 1)), int(args.get("end_line", 80)))
     if name == "get_feature_clusters":
         return index.get_feature_clusters(int(args.get("limit", 16)))
+    if name == "get_features":
+        return index.get_features(str(args.get("query", "")), int(args.get("limit", 20)))
     if name == "find_remote_callers_deep":
         return index.find_remote_callers_deep(str(args.get("query", "")), int(args.get("depth", 3)))
     if name == "inspect_data_table":
@@ -1267,12 +1271,13 @@ def _prompt_text(name: str, args: dict) -> str:
         return f"Reverse-engineer the feature {_j(f)} using these exact calls:\n" + "\n".join(steps)
     if name == "onboard-game":
         steps = [
-            "1. get_game_brain {} - architecture, hubs, top remotes, feature clusters.",
-            "2. get_live_status {} - is a Live Mode generation active, and what changed.",
-            '3. Read resource ref:///AGENT-QUICKSTART.md (resources/read).',
-            '4. get_protocol {"kind":"remote","limit":10} and get_protocol {"kind":"packet","limit":10} - network surface.',
-            "5. get_anti_cheat_map {} - integrity checks and server validators.",
-            "6. Summarize: genre/core loop, main features, network model, integrity model, and what to inspect next.",
+            "1. get_game_brain {} - architecture, hubs, top remotes, named game systems (`features`).",
+            '2. lookup {"section":"features","query":"<system from step 1>"} - one system: client/server scripts, triggers, button -> remote -> server handler chains, diagram.',
+            "3. get_live_status {} - is a Live Mode generation active, and what changed.",
+            '4. Read resource ref:///AGENT-QUICKSTART.md (resources/read).',
+            '5. get_protocol {"kind":"remote","limit":10} and get_protocol {"kind":"packet","limit":10} - network surface.',
+            "6. get_anti_cheat_map {} - integrity checks and server validators.",
+            "7. Summarize: genre/core loop, main features, network model, integrity model, and what to inspect next.",
         ]
         return "Onboard to this game with these exact calls:\n" + "\n".join(steps)
     if name == "audit-anticheat":

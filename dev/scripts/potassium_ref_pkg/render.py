@@ -10,6 +10,7 @@ from .analyzer import _clean_inline
 from .data_schemas import attribute_pages, attribute_sections, attribute_summary, render_data_schemas_markdown, render_ui_tree_markdown, render_world_tree_markdown
 from .diagrams import build_graphs_markdown
 from .brain_precompute import precompute
+from .feature_map import build_features, render_features_markdown
 from .fast_index import write_query_sqlite
 from .graph import _is_library_node, _subsystem_name
 from .packets import render_packets_markdown
@@ -222,7 +223,7 @@ def render(directory, export, graph, hashes):
             extra_bits.append(f"{t_unpacked} RSB1/Zstd unpacked")
         extra_str = (", " + ", ".join(extra_bits)) if extra_bits else ""
         index += f"Offline decompiler ({md(str(t_ver))}): recovered {t_strict} strict, {t_disp} dispatcher, {t_fb} fallback{extra_str}; failed {t_fail}; cache hits {t_hits}.\n\n"
-    index += "AI Agent Start Here: [GAME-BRAIN.md](GAME-BRAIN.md) · [FLOWS.md](FLOWS.md) · [PROTOCOL.md](PROTOCOL.md) · [MECHANICS.md](MECHANICS.md) · [AGENT-QUICKSTART.md](AGENT-QUICKSTART.md).\n\n"
+    index += "AI Agent Start Here: [GAME-BRAIN.md](GAME-BRAIN.md) · [FEATURES.md](FEATURES.md) · [FLOWS.md](FLOWS.md) · [PROTOCOL.md](PROTOCOL.md) · [MECHANICS.md](MECHANICS.md) · [AGENT-QUICKSTART.md](AGENT-QUICKSTART.md).\n\n"
     index += "Đọc [CHANGES.md](CHANGES.md) trước, rồi [REMOTES.md](REMOTES.md), [UNRESOLVED.md](UNRESOLVED.md) hoặc header source.\n\n"
     index += f"[Toàn bộ nhóm thư mục]({quote(overview[0])}).\n\n"
     index += "Bản sao chỉ phục vụ đọc. Số dòng source = số dòng bản sao − 10. Tên hậu tố không làm mất tên gốc trong graph.json.\n\n"
@@ -684,16 +685,34 @@ def render(directory, export, graph, hashes):
     )
     brain += (
         "\n## Start Here (Recommended Agent Reading Order)\n\n"
-        "1. [GAME-BRAIN.md](GAME-BRAIN.md) — Core hub modules, subsystem map, top remotes, and data tables (this file).\n"
-        "2. [GRAPHS.md](GRAPHS.md) — Verified Mermaid architecture graphs (Subsystems, Remote Network Topology, State Bus Dataflow).\n"
-        "3. [INTERACTION-SURFACE.md](INTERACTION-SURFACE.md) — Actionable C->S remote calls (by domain + pitfalls), Keybinds -> Remotes, Frame loops & Character/Camera physics mutators.\n"
-        "4. [FLOWS.md](FLOWS.md) · [PROTOCOL.md](PROTOCOL.md) — Input/UI/Loop -> Remote chains, client/server contracts, literal commands, live spy payloads & handler signatures.\n"
-        "5. [STATE-BUS.md](STATE-BUS.md) · [CLASSES.md](CLASSES.md) · [UI-MAP.md](UI-MAP.md) · [DATA-SCHEMAS.md](DATA-SCHEMAS.md) — Attribute/Tag XREFs (Owner+Type), de-hashed OOP classes, ScreenGui->Remote map & data table schemas.\n"
-        "6. [WORLD-TREE.md](WORLD-TREE.md) · [UI-TREE.md](UI-TREE.md) · [MECHANICS.md](MECHANICS.md) — Live Workspace archetypes, PlayerGui tree, attributes, prompts, keybinds & RunService loops.\n"
-        "7. [AGENT-QUICKSTART.md](AGENT-QUICKSTART.md) — MCP server (`--mcp`), ready-to-copy `mcp-snippet.json`, & sub-150ms SQLite CLI (`--query`, `--polish`, `--inspect-bytecode`, `--diff`).\n"
-        "8. [REMOTES.md](REMOTES.md) · [INDEX.md](INDEX.md) · [CHANGES.md](CHANGES.md) · [UNRESOLVED.md](UNRESOLVED.md).\n\n"
+        "1. [GAME-BRAIN.md](GAME-BRAIN.md) — Game systems, core hub modules, subsystem map, top remotes, and data tables (this file).\n"
+        "2. [FEATURES.md](FEATURES.md) — Named game systems (Shop, Combat ...): client/server scripts, buttons/keys, remotes, button -> remote -> server handler chains, Mermaid per system.\n"
+        "3. [GRAPHS.md](GRAPHS.md) — Verified Mermaid architecture graphs (Subsystems, Remote Network Topology, State Bus Dataflow).\n"
+        "4. [INTERACTION-SURFACE.md](INTERACTION-SURFACE.md) — Actionable C->S remote calls (by domain + pitfalls), Keybinds -> Remotes, Frame loops & Character/Camera physics mutators.\n"
+        "5. [FLOWS.md](FLOWS.md) · [PROTOCOL.md](PROTOCOL.md) — Input/UI/Loop -> Remote chains, client/server contracts, literal commands, live spy payloads & handler signatures.\n"
+        "6. [STATE-BUS.md](STATE-BUS.md) · [CLASSES.md](CLASSES.md) · [UI-MAP.md](UI-MAP.md) · [DATA-SCHEMAS.md](DATA-SCHEMAS.md) — Attribute/Tag XREFs (Owner+Type), de-hashed OOP classes, ScreenGui->Remote map & data table schemas.\n"
+        "7. [WORLD-TREE.md](WORLD-TREE.md) · [UI-TREE.md](UI-TREE.md) · [MECHANICS.md](MECHANICS.md) — Live Workspace archetypes, PlayerGui tree, attributes, prompts, keybinds & RunService loops.\n"
+        "8. [AGENT-QUICKSTART.md](AGENT-QUICKSTART.md) — MCP server (`--mcp`), ready-to-copy `mcp-snippet.json`, & sub-150ms SQLite CLI (`--query`, `--polish`, `--inspect-bytecode`, `--diff`).\n"
+        "9. [REMOTES.md](REMOTES.md) · [INDEX.md](INDEX.md) · [CHANGES.md](CHANGES.md) · [UNRESOLVED.md](UNRESOLVED.md).\n\n"
     )
     brain_lines = []
+    # Named game systems first: the one-screen answer to "what systems does this game have and where do I start".
+    systems = build_features(graph, limit=10).get("features") or []
+    if systems:
+        brain_lines.append("## Game Systems\n")
+        brain_lines.append("Named from shared words in script, ScreenGui and remote names; `(low)` means the name is a guess. Full map: [FEATURES.md](FEATURES.md).\n")
+        for feat in systems:
+            bits = [f"{feat['scriptCount']} scripts"]
+            if feat.get("triggers"):
+                bits.append(", ".join(feat["triggers"][:3]))
+            if feat.get("remotes"):
+                bits.append(f"{len(feat['remotes'])} remote(s)")
+            if feat.get("uses"):
+                bits.append("uses " + ", ".join(feat["uses"][:3]))
+            brain_lines.append(f"- **{md(feat['name'])}** ({feat.get('confidence')}): {md(_clean_inline(' · '.join(bits), 200))}")
+            if feat.get("actions"):
+                brain_lines.append(f"  - `{_clean_inline(feat['actions'][0], 220).replace('`', chr(39))}`")
+        brain_lines.append("")
     # Subsystem Mermaid Flowchart (top 14 deduplicated edges by traffic)
     sub_edges = collections.Counter()
     for e in graph["edges"]:
@@ -1134,7 +1153,7 @@ def render(directory, export, graph, hashes):
         f'"{exe_cmd}" --inspect-bytecode <file.bin> [--cfg] [--json]\n'
         "```\n\n"
         "## 4. Fast Reading Order (Zero Tooling Needed)\n\n"
-        "- [GAME-BRAIN.md](GAME-BRAIN.md) · [GRAPHS.md](GRAPHS.md) · [UI-MAP.md](UI-MAP.md) · [FLOWS.md](FLOWS.md) · [PROTOCOL.md](PROTOCOL.md) · "
+        "- [GAME-BRAIN.md](GAME-BRAIN.md) · [FEATURES.md](FEATURES.md) · [GRAPHS.md](GRAPHS.md) · [UI-MAP.md](UI-MAP.md) · [FLOWS.md](FLOWS.md) · [PROTOCOL.md](PROTOCOL.md) · "
         "[STATE-BUS.md](STATE-BUS.md) · [CLASSES.md](CLASSES.md) · [MECHANICS.md](MECHANICS.md)\n\n"
         "## 5. Re-Indexing & Remote Spy Log Correlation\n\n"
         f'`"{exe_cmd}" --reindex "{ws_path}" --spy-log <remote_spy_log.jsonl>`\n'
@@ -1176,13 +1195,14 @@ def render(directory, export, graph, hashes):
     graph = privacy.active().scrub_obj(graph)
     # Brain summaries come from the scrubbed graph, so the query-side fallback for older workspaces gives the same result.
     precompute(graph)
+    write_file(directory, "FEATURES.md", render_features_markdown(graph["features"], max_bytes=PAGE_BYTES - 300))
     hashes = privacy.active().scrub_obj(hashes)
     graph_raw = json_bytes(graph)
     write_file(directory, "graph.json", graph_raw)
     write_query_sqlite(directory, graph, graph_raw)
     write_file(directory, "hashes.json", json_bytes(hashes))
     write_file(directory, "PATH-MAP.tsv", path_map_tsv(export))
-    for name in ("INDEX.md", "REMOTES.md", "CHANGES.md", "GAME-BRAIN.md", "INTERACTION-SURFACE.md", "GRAPHS.md", "UI-MAP.md", "DATA-SCHEMAS.md", "WORLD-TREE.md", "UI-TREE.md", "PROTOCOL.md", "PACKETS.md", "ANTI-CHEAT-MAP.md", "MECHANICS.md", "FLOWS.md", "STATE-BUS.md", "CLASSES.md", "AGENT-QUICKSTART.md"):
+    for name in ("INDEX.md", "REMOTES.md", "CHANGES.md", "GAME-BRAIN.md", "INTERACTION-SURFACE.md", "GRAPHS.md", "UI-MAP.md", "DATA-SCHEMAS.md", "WORLD-TREE.md", "UI-TREE.md", "PROTOCOL.md", "PACKETS.md", "ANTI-CHEAT-MAP.md", "MECHANICS.md", "FLOWS.md", "STATE-BUS.md", "CLASSES.md", "AGENT-QUICKSTART.md", "FEATURES.md"):
         if (directory / name).stat().st_size > PAGE_BYTES:
             raise RefError(f"Summary {name} exceeds the 10000-byte document budget")
     actual = sum(1 for path in (directory / "readable").rglob("*.luau") if path.is_file()) if export.scripts else 0
