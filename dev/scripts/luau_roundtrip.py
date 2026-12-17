@@ -452,6 +452,8 @@ def _tokens(p: Proto, key: int, protos: list[Proto]) -> list[str]:
             continue
         name = OPS[op]
         d = struct.unpack("<h", struct.pack("<H", (w >> 16) & 0xFFFF))[0]
+        if (name == "JUMP" and d == 0) or (name == "JUMPX" and (w >> 8) == 0):
+            continue  # jump to the next instruction: a `continue` at the end of a loop body does nothing
         if name == "LOADB":
             out.append(f"b:{'true' if b else 'false'}")
         elif name == "LOADN":

@@ -433,6 +433,19 @@ class WithCompiler(unittest.TestCase):
         (pair,) = rt._align(orig.protos[orig.main].children, cand.protos[cand.main].children, orig, cand)
         self.assertEqual(cand.protos[pair[1]].num_params, 1)
 
+    def test_trailing_continue_is_the_same_loop(self):
+        # the biggest group of functions no decompiler matched: `continue` as the last statement of a
+        # loop compiles to a jump to the next instruction, which decompilers rightly leave out
+        def score(orig_src, cand_src):
+            binary, _ = rt.compile_source(COMPILER, orig_src, 1)
+            return rt.check_source(rt.parse(binary, roblox_encoded=False), COMPILER, cand_src)["score"]
+
+        self.assertEqual(score(b"function f() repeat continue until false end", b"function f() while true do end end"), 1.0)
+        self.assertEqual(score(b"function f() for i=0,0,0 do continue end end", b"function f() for _=0,0,0 do end end"), 1.0)
+        # a continue that skips code is not a no-op
+        self.assertLess(score(b"function f(x) while x do if x then continue end x() end end",
+                              b"function f(x) while x do x() end end"), 1.0)  # fmt: skip
+
     def test_constant_on_the_left_is_not_exact(self):
         binary, _ = rt.compile_source(COMPILER, b"return function(y) return y / 5, y - 4 end\n", 1)
         orig = rt.parse(binary, roblox_encoded=False)
