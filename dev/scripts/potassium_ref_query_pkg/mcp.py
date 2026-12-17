@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import threading
 from . import live_probe
 from .index import MCP_PROTOCOL_VERSION, VERSION, BUDGET_DEFAULT_BYTES, GameRefIndex, QueryError, clamp_budget_bytes, fit_to_budget  # noqa: F401  (MCP_PROTOCOL_VERSION kept for compat)
 
@@ -20,7 +21,7 @@ SERVER_INSTRUCTIONS = (
 _ALL_TOOLS = [
     {
         "name": "get_game_brain",
-        "description": "Get an executive architectural overview of the exported Roblox game: stats, PageRank core hub modules, top active remotes, execution flows, most-called symbols, mechanics counts, live gameContext, `argTypeGaps` (one line: unknown argument slots by reason plus runtime listener states), and `clientPacing` (one line: remotes the game's own client code paces; a known-safe pace, NOT the server limit).",
+        "description": "Get an executive architectural overview of the exported Roblox game: stats, PageRank core hub modules, top active remotes, execution flows, most-called symbols, top `featureClusters` (subsystem, script/remote counts, entry script, top module), `decompileHealth` summary, `changesSinceLastExport` (scripts/remotes added, removed or changed since the previous export of the same place in this folder, or the --previous snapshot), mechanics counts, live gameContext, `argTypeGaps` (one line: unknown argument slots by reason plus runtime listener states), and `clientPacing` (one line: remotes the game's own client code paces; a known-safe pace, NOT the server limit).",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
@@ -31,7 +32,7 @@ _ALL_TOOLS = [
             "properties": {
                 "query": {"type": "string", "description": "Optional remote path, name, or command substring filter."},
                 "limit": {"type": "integer", "description": "Max remotes to return (default 10).", "default": 10},
-                "untyped": {"type": "boolean", "description": "Only network remotes with unresolved argument slots (typedSlots < totalSlots), busiest first: the ones worth a live watch. Adds `unknownReasons` {reason: slots} over all untyped remotes and why each remote is unknown.", "default": False},
+                "untyped": {"type": "boolean", "description": "Only network remotes with unresolved argument slots (typedSlots + absentSlots < totalSlots), busiest first: the ones worth a live watch. Adds `unknownReasons` {reason: slots} over all untyped remotes and why each remote is unknown.", "default": False},
             },
         },
     },
@@ -307,12 +308,36 @@ _CONSOLIDATED = {
     "search_scripts": "search(mode=text)",
     "get_script_dossier": "get_script(view=dossier)",
     "read_script_lines": "get_script(view=lines)",
+    "inspect_data_table": "get_script(view=data)",
+    "render_subgraph": "trace(mode=subgraph)",
+    "get_mechanics": "lookup(section=mechanics)",
+    "get_execution_flows": "lookup(section=flows)",
+    "get_state_bus": "lookup(section=state_bus)",
+    "get_classes": "lookup(section=classes)",
+    "get_ui_map": "lookup(section=ui)",
+    "get_interaction_surface": "lookup(section=surface)",
+    "get_runtime_snapshot": "lookup(section=runtime)",
+    "get_decompile_health": "lookup(section=health)",
+    "get_feature_clusters": "get_game_brain(featureClusters)",
+    "get_update_diff": "get_game_brain(changesSinceLastExport)",
+}
+
+# lookup(section=...) -> (legacy tool, its filter argument or None, its default limit)
+_LOOKUP_SECTIONS = {
+    "mechanics": ("get_mechanics", "category", 30),
+    "flows": ("get_execution_flows", None, 25),
+    "state_bus": ("get_state_bus", None, 30),
+    "classes": ("get_classes", None, 30),
+    "ui": ("get_ui_map", None, 30),
+    "surface": ("get_interaction_surface", "domain", 30),
+    "runtime": ("get_runtime_snapshot", "kind", 20),
+    "health": ("get_decompile_health", None, 30),
 }
 
 _COMPOSITE_TOOLS = [
     {
         "name": "get_protocol",
-        "description": "Network protocol lookup. kind=remote: RemoteEvent/Function/Bindable senders, one merged per-direction `signature` (observed > static/usage > literal; `signatureSources` O/S/U/L/?), commands, handlers, spy samples; untyped=true lists only remotes with unresolved argument slots and says why (`unknownReason`, totals in `unknownReasons`); S->C items carry `listener` {static, runtime}; `payloadKeys`/`payloadSignature` name the keys of table payloads per slot; `clientPacing`/`pacing` give the game's own client send pace (known safe, NOT the server limit) and `liveTiming`/`observedVsClient` the measured pace when outgoing capture ran. kind=packet: binary buffer packets (Blink/ByteNet/Zap/custom) as PacketID -> event -> direction -> field schema.",
+        "description": "Network protocol lookup. kind=remote: RemoteEvent/Function/Bindable senders, one merged per-direction `signature` (observed > static/usage > literal; `signatureSources` O/S/U/L/A/?, A = slot never sent), commands, handlers, spy samples; untyped=true lists only remotes with unresolved argument slots and says why (`unknownReason`, totals in `unknownReasons`); S->C items carry `listener` {static, runtime}; `payloadKeys`/`payloadSignature` name the keys of table payloads per slot; `clientPacing`/`pacing` give the game's own client send pace (known safe, NOT the server limit) and `liveTiming`/`observedVsClient` the measured pace when outgoing capture ran. kind=packet: binary buffer packets (Blink/ByteNet/Zap/custom) as PacketID -> event -> direction -> field schema.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -320,17 +345,17 @@ _COMPOSITE_TOOLS = [
                 "query": {"type": "string", "description": "Remote/command substring, or packet name/namespace/id.", "default": ""},
                 "direction": {"type": "string", "description": "kind=packet only: C->S, S->C, both.", "default": ""},
                 "limit": {"type": "integer", "default": 10},
-                "untyped": {"type": "boolean", "description": "kind=remote only: only remotes with typedSlots < totalSlots, busiest first, with `unknownReasons` (why the slots are unknown).", "default": False},
+                "untyped": {"type": "boolean", "description": "kind=remote only: only remotes with typedSlots + absentSlots < totalSlots, busiest first, with `unknownReasons` (why the slots are unknown).", "default": False},
             },
         },
     },
     {
         "name": "trace",
-        "description": "Graph tracing. mode=dependencies: N-hop requires/requiredBy. mode=callers: deep remote callers. mode=impact: blast radius of changing a script. mode=path: shortest path from query to target.",
+        "description": "Graph tracing. mode=dependencies: N-hop requires/requiredBy. mode=callers: deep remote callers. mode=impact: blast radius of changing a script. mode=path: shortest path from query to target. mode=subgraph: N-hop neighborhood as compact arrows, Mermaid or JSON (format, max_nodes).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "mode": {"type": "string", "enum": ["dependencies", "callers", "impact", "path"], "default": "dependencies"},
+                "mode": {"type": "string", "enum": ["dependencies", "callers", "impact", "path", "subgraph"], "default": "dependencies"},
                 "query": {"type": "string", "description": "Script/remote name, logical path or id (source for mode=path)."},
                 "target": {"type": "string", "description": "mode=path only: destination.", "default": ""},
                 "depth": {"type": "integer", "default": 2},
@@ -338,6 +363,8 @@ _COMPOSITE_TOOLS = [
                 "max_hops": {"type": "integer", "default": 6},
                 "undirected": {"type": "boolean", "default": False},
                 "include_libraries": {"type": "boolean", "default": False},
+                "format": {"type": "string", "enum": ["compact", "mermaid", "json"], "description": "mode=subgraph only.", "default": "compact"},
+                "max_nodes": {"type": "integer", "description": "mode=subgraph only.", "default": 24},
             },
             "required": ["query"],
         },
@@ -358,19 +385,36 @@ _COMPOSITE_TOOLS = [
     },
     {
         "name": "get_script",
-        "description": "One script. view=dossier: structured summary (requires, remotes, exports, health, domain). view=lines: exact source line range.",
+        "description": "One script. view=dossier: structured summary (requires, remotes, exports, health, domain). view=lines: exact source line range. view=data: top-level key/value entries of a pure-data ModuleScript (key_filter, limit).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "view": {"type": "string", "enum": ["dossier", "lines"], "default": "dossier"},
+                "view": {"type": "string", "enum": ["dossier", "lines", "data"], "default": "dossier"},
                 "query": {"type": "string", "description": "Script name, logical path or id."},
                 "start_line": {"type": "integer", "default": 1},
                 "end_line": {"type": "integer", "default": 80},
+                "key_filter": {"type": "string", "description": "view=data only: substring filter on keys or scalar fields.", "default": ""},
+                "limit": {"type": "integer", "description": "view=data only: max entries (default 30).", "default": 30},
             },
             "required": ["query"],
         },
     },
 ]
+
+_COMPOSITE_TOOLS.append({
+    "name": "lookup",
+    "description": "Read one precomputed section of the game reference, filtered by query. section=mechanics: tags, attributes, keybinds, loops, signals, marketplace IDs, services, data tables (filter: that category). flows: execution flows. state_bus: attribute/tag writers, readers, listeners. classes: OOP metatable classes. ui: ScreenGui -> button -> script -> remote. surface: interaction surface (filter: domain). runtime: gameContext captured at export (filter: modules|config|attributes|connections|scripts|all). health: decompile coverage, provenance, low-readability scripts.",
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "section": {"type": "string", "enum": list(_LOOKUP_SECTIONS)},
+            "query": {"type": "string", "description": "Optional substring filter.", "default": ""},
+            "filter": {"type": "string", "description": "mechanics: category; surface: domain; runtime: kind. Ignored elsewhere.", "default": ""},
+            "limit": {"type": "integer", "description": "Max items (section default when omitted)."},
+        },
+        "required": ["section"],
+    },
+})
 
 _BRAIN_TOOLS = [
     {
@@ -462,14 +506,14 @@ _LIVE_TOOLS = [
 ]
 
 # Visible tools: everything not folded into a composite, plus the composites. Folded names stay callable (deprecated aliases).
-MCP_TOOLS = [t for t in _ALL_TOOLS if t["name"] not in _CONSOLIDATED] + _COMPOSITE_TOOLS + _BRAIN_TOOLS + _LIVE_TOOLS
+MCP_TOOLS = [t for t in _ALL_TOOLS + _COMPOSITE_TOOLS + _BRAIN_TOOLS + _LIVE_TOOLS if t["name"] not in _CONSOLIDATED]
 for _tool in MCP_TOOLS:
     _tool["annotations"] = {"readOnlyHint": True, "openWorldHint": _tool["name"].startswith("live_")}
 
 # Integer bounds mirror the clamps the index methods apply (default clamp 80/4/10/60; overrides below).
 _LIMIT_MAX_OVERRIDES = {
     "get_mechanics": 100, "get_execution_flows": 100, "get_feature_clusters": 100, "get_remote_protocol": 100,
-    "find_symbol": 100, "search_scripts": 100, "search": 100, "get_protocol": 100, "get_anti_cheat_map": 120,
+    "find_symbol": 100, "search_scripts": 100, "search": 100, "get_protocol": 100, "get_anti_cheat_map": 120, "lookup": 100,
 }
 _DEPTH_MAX_OVERRIDES = {"trace": 5, "analyze_impact": 5}
 _BOUND_DEFAULTS = {"limit": 80, "depth": 4, "max_hops": 10, "max_nodes": 60}
@@ -488,7 +532,7 @@ MAX_RESPONSE_BYTES = 24000
 # Heavy list-style tools accept budget_bytes (default 12000, 2000..60000) and shrink by value via index.fit_to_budget.
 _BUDGETED_TOOLS = frozenset({
     "get_mechanics", "get_state_bus", "get_ui_map", "get_interaction_surface", "get_protocol", "get_game_brain",
-    "get_remote_protocol", "get_packet_protocol",
+    "get_remote_protocol", "get_packet_protocol", "lookup",
 })
 for _tool in _ALL_TOOLS + _COMPOSITE_TOOLS:
     if _tool["name"] in _BUDGETED_TOOLS:
@@ -656,7 +700,20 @@ def _dispatch_tool(index: GameRefIndex, name: str, args: dict) -> dict:
     return data
 
 
+def _lookup_target(args: dict) -> tuple:
+    section = str(args.get("section", "") or "")
+    if section not in _LOOKUP_SECTIONS:
+        raise QueryError(f"Unknown lookup section: {section!r}; use one of: {', '.join(_LOOKUP_SECTIONS)}")
+    return _LOOKUP_SECTIONS[section]
+
+
 def _dispatch_tool_raw(index: GameRefIndex, name: str, args: dict) -> dict:
+    if name == "lookup":
+        legacy, filter_key, default_limit = _lookup_target(args)
+        largs = {"query": args.get("query", ""), "limit": args.get("limit", default_limit)}
+        if filter_key and str(args.get("filter", "") or ""):
+            largs[filter_key] = args.get("filter")
+        return _dispatch_legacy(index, legacy, largs)
     if name == "get_protocol":
         if str(args.get("kind", "remote")) == "packet":
             return _dispatch_legacy(index, "get_packet_protocol", {"query": args.get("query", ""), "direction": args.get("direction", ""), "limit": args.get("limit", 30)})
@@ -668,6 +725,8 @@ def _dispatch_tool_raw(index: GameRefIndex, name: str, args: dict) -> dict:
             return _dispatch_legacy(index, "find_remote_callers_deep", {"query": query, "depth": args.get("depth", 3)})
         if mode == "impact":
             return _dispatch_legacy(index, "analyze_impact", {"query": query, "depth": args.get("depth", 3), "direction": args.get("direction", "both"), "include_libraries": args.get("include_libraries", False)})
+        if mode == "subgraph":
+            return _dispatch_legacy(index, "render_subgraph", {"query": query, "depth": args.get("depth", 2), "format": args.get("format", "compact"), "max_nodes": args.get("max_nodes", 24), "include_libraries": args.get("include_libraries", False)})
         if mode == "path":
             return _dispatch_legacy(index, "find_shortest_path", {"source": query, "target": args.get("target", ""), "max_hops": args.get("max_hops", 6), "undirected": args.get("undirected", False)})
         if mode != "dependencies":
@@ -682,6 +741,8 @@ def _dispatch_tool_raw(index: GameRefIndex, name: str, args: dict) -> dict:
         return _dispatch_legacy(index, "find_symbol", {"query": args.get("query", ""), "limit": args.get("limit", 30)})
     if name == "get_script":
         view = str(args.get("view", "dossier"))
+        if view == "data":
+            return _dispatch_legacy(index, "inspect_data_table", {"script": args.get("query", ""), "key_filter": args.get("key_filter", ""), "limit": args.get("limit", 30)})
         if view == "lines":
             return _dispatch_legacy(index, "read_script_lines", {"script": args.get("query", ""), "start_line": args.get("start_line", 1), "end_line": args.get("end_line", 80)})
         if view != "dossier":
@@ -819,13 +880,39 @@ def _ref_dir_of(active: Path) -> Path:
     return active if active.name == "_ref" and (active / "graph.json").is_file() else active / "_ref"
 
 
-class _IndexHolder:
-    """Owns the current GameRefIndex and hot-reloads it when the converted workspace (or live generation) changes."""
+def _close_index(index) -> None:
+    try:
+        if index is not None and index._db is not None:
+            index._db.close()
+    except Exception:
+        pass
 
-    def __init__(self, path: str | Path):
+
+PREWARM_ENV = "POTASSIUM_MCP_PREWARM"
+PREWARM_INTERVAL = 2.0
+
+
+def _prewarm_enabled() -> bool:
+    return os.environ.get(PREWARM_ENV, "1").strip().lower() not in {"0", "false", "no", "off"}
+
+
+class _IndexHolder:
+    """Owns the current GameRefIndex and hot-reloads it when the converted workspace (or live generation) changes.
+
+    With prewarm on (the MCP server's default; POTASSIUM_MCP_PREWARM=0 turns it off), a daemon thread watches the same
+    signature every PREWARM_INTERVAL seconds and builds the next index with graph.json and the typed graph already loaded.
+    It only stages that index; the main thread swaps it in on its next get(), so self.index is only ever touched by one
+    thread and nothing is written to stdout from the background."""
+
+    def __init__(self, path: str | Path, prewarm: bool = False, prewarm_interval: float = PREWARM_INTERVAL):
         self.path = Path(os.path.abspath(str(path)))
         self.reloads = 0
         self.changed = False
+        self.warm = False
+        self._staged = None  # (signature, active, live, warm GameRefIndex) built by the prewarm thread
+        self._staged_lock = threading.Lock()
+        self._prewarm_thread = None
+        self._stop = threading.Event()
         self._live: dict | None = None
         self._active: Path | None = None
         self.index: GameRefIndex | None = None
@@ -839,6 +926,60 @@ class _IndexHolder:
         self._active, self._live = active, live
         self._sig = self._signature(active, live)
         self._sync_overlay()
+        if prewarm:
+            self._prewarm_thread = threading.Thread(target=self._prewarm_loop, args=(prewarm_interval,), name="mcp-prewarm", daemon=True)
+            self._prewarm_thread.start()
+
+    def _prewarm_once(self) -> bool:
+        """Stage a fully loaded index for the current signature if neither the live index nor the staged one is warm for it."""
+        resolved = self._resolve()
+        if resolved is None:
+            return False
+        active, live = resolved
+        sig = self._signature(active, live)
+        if sig == self._sig and self.warm:
+            return False
+        with self._staged_lock:
+            if self._staged is not None and self._staged[0] == sig:
+                return False
+        # fast=False loads graph.json directly without opening query.sqlite, avoiding Windows file locks on re-export.
+        idx = GameRefIndex(active, fast=False)
+        idx._typed_graph()
+        if self._signature(active, live) != sig:  # files changed while loading: drop it, the next round retries
+            _close_index(idx)
+            return False
+        with self._staged_lock:
+            old, self._staged = self._staged, (sig, active, live, idx)
+        if old is not None:
+            _close_index(old[3])
+        return True
+
+    def _prewarm_loop(self, interval: float) -> None:
+        while not self._stop.is_set():
+            try:
+                self._prewarm_once()
+            except Exception:
+                pass  # a half-written export: the main thread's own reload path still works
+            self._stop.wait(interval)
+
+    def close(self) -> None:
+        """Stop the prewarm thread and close every index this holder opened (Windows cannot delete open files)."""
+        self._stop.set()
+        if self._prewarm_thread is not None:
+            self._prewarm_thread.join(timeout=30)
+        with self._staged_lock:
+            staged, self._staged = self._staged, None
+        if staged is not None:
+            _close_index(staged[3])
+        _close_index(self.index)
+
+    def _take_staged(self, sig):
+        with self._staged_lock:
+            staged = self._staged
+            if staged is None or staged[0] != sig:
+                return None
+            self._staged = None
+        return staged[3]
 
     @property
     def is_live(self) -> bool:
@@ -884,23 +1025,24 @@ class _IndexHolder:
                 return self.index
             active, live = resolved
             sig = self._signature(active, live)
+            warm = self._take_staged(sig)
             if sig == self._sig:
                 self._live = live
+                if warm is not None:  # same data, already loaded: swap without a reload notice
+                    old, self.index, self.warm = self.index, warm, True
+                    _close_index(old)
                 self._sync_overlay()
                 return self.index
-            new = GameRefIndex(active, fast=True)
+            new = warm if warm is not None else GameRefIndex(active, fast=True)
         except Exception:
             return self.index
         old = self.index
         self.index, self._sig, self._active, self._live = new, sig, active, live
+        self.warm = warm is not None
         self._sync_overlay()
         self.reloads += 1
         self.changed = True
-        try:
-            if old is not None and old._db is not None:
-                old._db.close()
-        except Exception:
-            pass
+        _close_index(old)
         return self.index
 
     def _sync_overlay(self) -> None:
@@ -912,7 +1054,10 @@ class _IndexHolder:
             key = (stat, live.get("evidenceRev"), live.get("evidenceFolded"), live.get("placeId"), live.get("generation"))
             if key != self._ov_key:
                 self._ov_key, self._ov_active = key, None
-                if stat != self._ov_stat:
+                # Re-read too when the cached file is older than the status says: a rewrite of the same size within one
+                # filesystem tick keeps (mtime, size) but changes the revision.
+                cached_rev = self._ov_raw.get("rev") if isinstance(self._ov_raw, dict) else None
+                if stat != self._ov_stat or cached_rev != live.get("evidenceRev"):
                     self._ov_stat, self._ov_raw = stat, None
                     try:
                         raw = json.loads((self.path / "live-evidence.json").read_text(encoding="utf-8"))
@@ -985,7 +1130,7 @@ def _live_status(holder: _IndexHolder) -> dict:
     else:
         out["liveDiff"] = None
         out["agent"] = {"connected": False, "reason": live_probe.NOT_AVAILABLE}
-        out["hint"] = 'Static workspace (no live-status.json). Use get_update_diff {"old_workspace": "<previous converted workspace>", "as_markdown": true} to compare updates.'
+        out["hint"] = 'Static workspace (no live-status.json). get_game_brain shows changesSinceLastExport; get_update_diff {"old_workspace": "<previous converted workspace>", "as_markdown": true} gives the full semantic diff.'
     return out
 
 
@@ -1125,13 +1270,12 @@ def _prompt_text(name: str, args: dict) -> str:
         return f"Reverse-engineer the feature {_j(f)} using these exact calls:\n" + "\n".join(steps)
     if name == "onboard-game":
         steps = [
-            "1. get_game_brain {} - architecture, hubs, top remotes.",
+            "1. get_game_brain {} - architecture, hubs, top remotes, feature clusters.",
             "2. get_live_status {} - is a Live Mode generation active, and what changed.",
             '3. Read resource ref:///AGENT-QUICKSTART.md (resources/read).',
-            "4. get_feature_clusters {} - functional subsystems with entry scripts.",
-            '5. get_protocol {"kind":"remote","limit":10} and get_protocol {"kind":"packet","limit":10} - network surface.',
-            "6. get_anti_cheat_map {} - integrity checks and server validators.",
-            "7. Summarize: genre/core loop, main features, network model, integrity model, and what to inspect next.",
+            '4. get_protocol {"kind":"remote","limit":10} and get_protocol {"kind":"packet","limit":10} - network surface.',
+            "5. get_anti_cheat_map {} - integrity checks and server validators.",
+            "6. Summarize: genre/core loop, main features, network model, integrity model, and what to inspect next.",
         ]
         return "Onboard to this game with these exact calls:\n" + "\n".join(steps)
     if name == "audit-anticheat":
@@ -1139,7 +1283,7 @@ def _prompt_text(name: str, args: dict) -> str:
         ac_args = {"category": focus} if focus in {"kick", "property-watch", "property-compare", "movement-delta", "heartbeat-watchdog", "time-delta", "hook-trap", "log-watch", "instance-watch", "rate-limit"} else ({"query": focus} if focus else {})
         steps = [
             f"1. get_anti_cheat_map {_j(ac_args)} - findings with script:line evidence and serverValidators.",
-            '2. get_runtime_snapshot {"kind":"connections"} - which checks are actually connected at runtime.',
+            '2. lookup {"section":"runtime","filter":"connections"} - which checks are actually connected at runtime.',
             f"3. trace {_j({'mode': 'impact', 'query': '<each server validator>'})} - what each validator protects.",
             f"4. get_script {_j({'view': 'lines', 'query': '<finding script>', 'start_line': 1, 'end_line': 80})} around each cited line.",
             "5. Report per check: side, trigger, punishment, how a client could be affected; label unverified items.",
@@ -1150,7 +1294,7 @@ def _prompt_text(name: str, args: dict) -> str:
         first = (
             f"1. get_update_diff {_j({'old_workspace': old, 'as_markdown': True})} - semantic diff against the previous workspace."
             if old else
-            '1. get_live_status {} in Live Mode (read liveDiff); otherwise get_update_diff {"old_workspace": "<previous converted workspace>", "as_markdown": true}.'
+            '1. get_live_status {} in Live Mode (read liveDiff); otherwise get_game_brain {} (read changesSinceLastExport), and for balance-value and command diffs get_update_diff {"old_workspace": "<previous converted workspace>", "as_markdown": true}.'
         )
         steps = [
             first,
@@ -1177,7 +1321,7 @@ def _get_prompt(params: dict) -> dict:
 
 
 def serve_mcp(workspace: str | Path) -> int:
-    holder = _IndexHolder(workspace)
+    holder = _IndexHolder(workspace, prewarm=_prewarm_enabled())
     stdin = sys.stdin.buffer
     stdout = sys.stdout.buffer
     initialized = False
@@ -1189,8 +1333,10 @@ def serve_mcp(workspace: str | Path) -> int:
         except Exception as err:
             sys.stderr.write(f"MCP read error: {err}\n")
             sys.stderr.flush()
+            holder.close()
             return 1
         if req is None:
+            holder.close()
             return 0
         method = req.get("method")
         req_id = req.get("id")

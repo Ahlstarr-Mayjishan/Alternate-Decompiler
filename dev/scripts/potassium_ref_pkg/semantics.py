@@ -7,6 +7,7 @@ Extracts from decompiled Luau source (without executing code):
 - Decompile Provenance & Readability Health (per-script provenance, anonymous var density, score)
 """
 from __future__ import annotations
+import bisect
 from collections import defaultdict
 import re
 from .model import is_roblox_core_segments
@@ -22,6 +23,22 @@ _PHYSICS_CFRAME_WRITE_RE = re.compile(
 _PHYSICS_PROP_READ_RE = re.compile(
     r"([A-Za-z_][A-Za-z0-9_.]*)\.(WalkSpeed|JumpPower|JumpHeight|HipHeight|AutoRotate|PlatformStand|FieldOfView|CameraType|AssemblyLinearVelocity)\b(?!\s*(?:\+|-|\*|/)?=)"
 )
+
+
+def _newline_offsets(text: str) -> list[int]:
+    """Offsets of every "\\n" in text, built once so line lookups are O(log N)."""
+    offsets = []
+    find = text.find
+    pos = find("\n")
+    while pos != -1:
+        offsets.append(pos)
+        pos = find("\n", pos + 1)
+    return offsets
+
+
+def _line_at(newline_offsets: list[int], pos: int) -> int:
+    """1-based line of character position pos; equal to text.count("\\n", 0, pos) + 1."""
+    return bisect.bisect_left(newline_offsets, pos) + 1
 
 
 def _is_hex_hash_ident(name: str) -> bool:
@@ -261,10 +278,11 @@ def extract_script_semantics(node) -> dict:
     classes = []
     if not node.missing and ".__index" in text:
         class_vars = {}
+        newline_offsets = _newline_offsets(text)
         for m in _CLASS_INDEX_RE.finditer(text):
             cvar = m.group(1)
             if cvar not in class_vars:
-                lineno = text.count("\n", 0, m.start()) + 1
+                lineno = _line_at(newline_offsets, m.start())
                 class_vars[cvar] = {
                     "varName": cvar,
                     "typeName": None,
@@ -285,7 +303,7 @@ def extract_script_semantics(node) -> dict:
             for m in _CLASS_METHOD_RE.finditer(text):
                 owner, sep, mname, params = m.group(1), m.group(2), m.group(3), m.group(4).strip()
                 if owner in class_vars:
-                    lineno = text.count("\n", 0, m.start()) + 1
+                    lineno = _line_at(newline_offsets, m.start())
                     entry = {"name": mname, "sep": sep, "params": params, "line": lineno}
                     if mname.lower() in {"new", "create", "init", "construct"}:
                         class_vars[owner]["constructors"].append(entry)
@@ -442,6 +460,18 @@ def aggregate_semantics(export, scripts_map, hubs, clone_to_canonical, is_librar
                 "api": op["api"],
                 "line": op["line"],
             })
+
+        # Tag-bound components (analyzer + knowledge.py): the class that runs for every instance with the tag.
+        for bound in (scripts_map.get(node.id) or {}).get("tagComponents") or ():
+            sig = (bound["tag"], "listen", bound["line"])
+            if sig in seen_tag:
+                continue
+            seen_tag.add(sig)
+            hit = {"script": node.id, "logicalPath": node.logical, "context": ctx, "api": bound["framework"],
+                   "line": bound["line"], "component": bound["component"]}
+            if bound.get("componentScript") in export.nodes:
+                hit["componentScript"] = export.nodes[bound["componentScript"]].logical
+            tag_bus[bound["tag"]]["listeners"].append(hit)
 
         for aref in sem["assetRefs"]:
             if len(asset_xrefs[aref["assetId"]]) < 12:

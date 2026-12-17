@@ -1066,11 +1066,35 @@ do
 	end
 end
 local function failureText(value)
-	local lower = string.lower(value:match("^[^\r\n]*") or value)
-	return lower:match("^%s*%-%-.*failed to decompile")
-		or lower:match("^%s*%-%-.*decompilation failed")
-		or lower:match("^%s*%-%-.*empty bytecode")
-		or lower:match("^%s*%-%-.*https://lua%.expert/")
+	if type(value) ~= "string" then
+		return false
+	end
+	local matched = false
+	local comments = 0
+	for line in (value .. "\n"):gmatch("([^\r\n]*)\r?\n") do
+		local trimmed = line:match("^%s*(.-)%s*$") or ""
+		if trimmed ~= "" then
+			if trimmed:sub(1, 2) == "--" then
+				comments += 1
+				if comments <= 12 then
+					local lower = string.lower(trimmed:sub(1, 256))
+					if
+						lower:match("^%-%-.*failed to decompile")
+						or lower:match("^%-%-.*decompilation failed")
+						or lower:match("^%-%-.*deserialization failed")
+						or lower:match("^%-%-.*decompiler error")
+						or lower:match("^%-%-.*empty bytecode")
+						or lower:match("^%-%-.*https://lua%.expert/")
+					then
+						matched = true
+					end
+				end
+			else
+				return false
+			end
+		end
+	end
+	return matched
 end
 local function validUtf8(value)
 	local ok, length = pcall(utf8.len, value)

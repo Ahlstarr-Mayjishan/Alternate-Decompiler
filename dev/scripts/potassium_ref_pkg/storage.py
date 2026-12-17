@@ -161,6 +161,30 @@ def publish(root, stage):
     recover(root)
 
 
+def _place_id(export):
+    place = export.manifest.get("placeId") if isinstance(export.manifest, dict) else None
+    return place if isinstance(place, int) and not isinstance(place, bool) and place > 0 else None
+
+
+def auto_previous(export):
+    """Same-folder baseline when no --previous is given: the last complete _ref of this export folder, used only when
+    both runs carry the same PlaceId. Returns (hashes or None, reason it was skipped or None)."""
+    place = _place_id(export)
+    ref_dir = export.ref
+    if place is None or not (ref_dir / "hashes.json").is_file() or not (ref_dir / "graph.json").is_file():
+        return None, None
+    try:
+        stored = read_json(ref_dir / "hashes.json")
+    except Exception:
+        return None, "earlier snapshot unreadable"
+    if not isinstance(stored, dict) or stored.get("placeId") != place:
+        return None, "earlier snapshot is from another or an unknown place"
+    try:
+        return load_previous(ref_dir), None
+    except RefError as error:
+        return None, str(error)
+
+
 def run(directory, previous=None, watch=None, progress=None, spy_log=None, render_fn=None, tui_exe=None):
     progress = progress or (lambda text: None)
     start = time.perf_counter()
@@ -182,9 +206,20 @@ def run(directory, previous=None, watch=None, progress=None, spy_log=None, rende
         with reference_lock(export.ref):
             recover(export.ref)
     # Load comparison before any generated files can be replaced, including same-folder baselines.
-    previous_hashes = load_previous(previous)
+    skipped = None
+    if previous is not None:
+        previous_hashes, source = load_previous(previous), "explicit"
+    else:
+        previous_hashes, skipped = auto_previous(export)
+        source = "auto-same-place" if previous_hashes is not None else None
     progress(f"Phân tích {len(export.scripts)} file; không thực thi Luau...")
     graph, hashes = build_graph(export, watchlist, previous_hashes, spy_events=spy_events)
+    if source is not None:
+        graph["comparisonSource"] = source
+    if skipped is not None:
+        graph["comparisonSkipped"] = skipped
+    if _place_id(export) is not None:
+        hashes["placeId"] = _place_id(export)  # lets the next same-folder run check it compares the same place
     export.unchanged()
     with reference_lock(export.ref):
         recover(export.ref)

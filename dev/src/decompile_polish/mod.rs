@@ -14,10 +14,11 @@ pub mod types;
 
 use cleanup::{
     SourceQualityMetrics, annotate_string_char_calls, compute_readability_score, detect_provenance,
+    strip_redundant_semicolons,
 };
 use deobf::{ObfuscationFingerprint, annotate_obfuscated_literals, detect_obfuscation_fingerprint};
 use lexer::tokenize;
-use renamer::rename_anonymous_locals;
+use renamer::{dedupe_service_aliases, rename_anonymous_locals};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs;
@@ -77,13 +78,25 @@ pub fn polish_luau_source_with_options(source: &str, annotate_types: bool) -> Po
     } else {
         tokenize(&renamed.source)
     };
-    let (param_src, renamed_params) = params::rename_parameters(&renamed.source, &tokens_after);
+    let (deduped_src, deduped_services) = dedupe_service_aliases(&renamed.source, &tokens_after);
+    let tokens_after = if deduped_services > 0 {
+        tokenize(&deduped_src)
+    } else {
+        tokens_after
+    };
+    let (param_src, renamed_params) = params::rename_parameters(&deduped_src, &tokens_after);
     let tokens_after = if renamed_params > 0 {
         tokenize(&param_src)
     } else {
         tokens_after
     };
-    let (after_sc, decoded_string_chars) = annotate_string_char_calls(&param_src, &tokens_after);
+    let (semi_src, stripped_semis) = strip_redundant_semicolons(&param_src, &tokens_after);
+    let tokens_after = if stripped_semis > 0 {
+        tokenize(&semi_src)
+    } else {
+        tokens_after
+    };
+    let (after_sc, decoded_string_chars) = annotate_string_char_calls(&semi_src, &tokens_after);
     let tokens_after_sc = if decoded_string_chars > 0 {
         tokenize(&after_sc)
     } else {
@@ -442,5 +455,202 @@ return _6fd18d0bbba9a233f86971a6c37d16d5, p3, a, b
         // Idempotent on second pass
         let res2 = polish_luau_source(&res.source);
         assert!(!res2.changed);
+    }
+
+    #[test]
+    fn annotation_comments_survive_closing_brackets_in_decoded_text() {
+        // Decoded text that contains `]]` (or `]]]`) used to be escaped as `] ]`,
+        // which still closed `--[[ ... ]]` early for `]]]` and left `" ]]` as code.
+        let input = r#"local a = "\093\093\093"
+local b = table.concat({"x]]", "]y", "z"})
+local c = string.char(93, 93, 93, 61)
+local d = "a]" .. "]=]" .. "b"
+return a, b, c, d
+"#;
+        let res = polish_luau_source_with_options(input, true);
+        assert!(res.source.contains(r#"--[=[ "]]]" ]=]"#), "{}", res.source);
+        assert!(
+            res.source.contains(r#"--[=[ "x]]]yz" ]=]"#),
+            "{}",
+            res.source
+        );
+        assert!(res.source.contains(r#"--[=[ "]]]=" ]=]"#), "{}", res.source);
+        assert!(
+            res.source.contains(r#"--[==[ "a]]=]b" ]==]"#),
+            "{}",
+            res.source
+        );
+
+        // Every comment must run to the end of its line: nothing after it may be
+        // re-read as code.
+        let tokens = tokenize(&res.source);
+        for tok in tokens
+            .iter()
+            .filter(|t| t.kind == lexer::TokenKind::Comment)
+        {
+            let rest = &res.source[tok.end..];
+            let line_rest = rest.split('\n').next().unwrap_or("");
+            assert!(
+                line_rest.trim().is_empty(),
+                "comment closed early, left {line_rest:?} in:\n{}",
+                res.source
+            );
+        }
+
+        // Leveled comments are recognised on the next pass, so nothing is added twice.
+        let again = polish_luau_source_with_options(&res.source, true);
+        assert_eq!(again.source, res.source);
+    }
+
+    #[test]
+    fn block_comment_picks_a_bracket_level_absent_from_the_text() {
+        assert_eq!(cleanup::block_comment("\"Hello\""), "--[[ \"Hello\" ]]");
+        assert_eq!(cleanup::block_comment("]]]"), "--[=[ ]]] ]=]");
+        assert_eq!(cleanup::block_comment("]] ]=]"), "--[==[ ]] ]=] ]==]");
+        assert!(cleanup::starts_with_block_comment("  --[[ x ]]"));
+        assert!(cleanup::starts_with_block_comment(" --[==[ x ]==]"));
+        assert!(!cleanup::starts_with_block_comment(" -- [[ x"));
+        assert!(!cleanup::starts_with_block_comment(" --[= x"));
+    }
+
+    #[test]
+    fn strips_redundant_semicolons_safely_and_is_idempotent() {
+        let input = r#"-- Decompiled with Potassium's decompiler.
+
+local u1 = {};
+local t = {
+    a = 1;
+    b = function()
+        local x = if true then 1 else 2;
+        return x; -- keep comment
+    end;
+};
+local a = b;
+(fn)();
+f(); g();
+return u1, t, a;
+"#;
+        let first = polish_luau_source(input);
+        assert!(first.changed);
+        // Statement-end semicolons removed (including before trailing comment & after if-expr)
+        assert!(first.source.contains("local u1 = {}\n"), "{}", first.source);
+        assert!(
+            first.source.contains("local x = if true then 1 else 2\n"),
+            "{}",
+            first.source
+        );
+        assert!(
+            first.source.contains("return x -- keep comment\n"),
+            "{}",
+            first.source
+        );
+        assert!(
+            first.source.contains("return u1, t, a\n"),
+            "{}",
+            first.source
+        );
+        // Semicolons inside table constructors are preserved
+        assert!(first.source.contains("a = 1;\n"), "{}", first.source);
+        assert!(!first.source.contains("end;\n};\n"));
+        assert!(first.source.contains("end;\n}\n"), "{}", first.source);
+        // Semicolon before next-line `(` is preserved (avoids ambiguous Luau call syntax)
+        assert!(
+            first.source.contains("local a = b;\n(fn)()\n"),
+            "{}",
+            first.source
+        );
+        // Same-line statement separator is preserved while trailing `;` is removed
+        assert!(first.source.contains("f(); g()\n"), "{}", first.source);
+
+        let second = polish_luau_source(&first.source);
+        assert!(!second.changed);
+        assert_eq!(second.source, first.source);
+    }
+
+    #[test]
+    fn dedupes_duplicate_service_aliases_with_safety_guards() {
+        let input = r#"-- Decompiled with Potassium's decompiler.
+
+local UserInputService = game:GetService("UserInputService");
+local UserInputService2 = game:GetService("UserInputService");
+local tbl = { UserInputService2 = "key", field = obj.UserInputService2 };
+UserInputService.InputBegan:Connect(function()
+    return UserInputService2:IsKeyDown(Enum.KeyCode.E);
+end);
+return tbl;
+"#;
+        let res = polish_luau_source(input);
+        assert!(res.changed);
+        assert!(
+            !res.source.contains("local UserInputService2"),
+            "{}",
+            res.source
+        );
+        assert!(
+            res.source
+                .contains("return UserInputService:IsKeyDown(Enum.KeyCode.E)\n"),
+            "{}",
+            res.source
+        );
+        assert!(
+            res.source.contains("UserInputService2 = \"key\""),
+            "table key must stay: {}",
+            res.source
+        );
+        assert!(
+            res.source.contains("obj.UserInputService2"),
+            "member access must stay: {}",
+            res.source
+        );
+        let again = polish_luau_source(&res.source);
+        assert!(!again.changed);
+
+        // Negative: reassigned or shadowed duplicate must NOT be collapsed.
+        let unsafe_cases = [
+            "local RunService = game:GetService(\"RunService\")\nlocal RunService2 = game:GetService(\"RunService\")\nRunService2 = nil\nreturn RunService, RunService2\n",
+            "local RunService = game:GetService(\"RunService\")\nlocal RunService2 = game:GetService(\"RunService\")\nlocal function f(RunService)\n    return RunService2\nend\nreturn f\n",
+            "local RunService = game:GetService(\"RunService\")\nlocal RunService2 = game:GetService(\"RunService\") -- keep note\nreturn RunService, RunService2\n",
+        ];
+        for src in unsafe_cases {
+            let out = polish_luau_source(src);
+            assert!(
+                out.source
+                    .contains("local RunService2 = game:GetService(\"RunService\")"),
+                "must preserve unsafe duplicate in:\n{src}\ngot:\n{}",
+                out.source
+            );
+        }
+    }
+
+    #[test]
+    fn recognizes_unnamed_upvalues_and_potassium_failure_stubs() {
+        assert!(renamer::is_anonymous_var("UNNAMED_1501852298872"));
+        assert!(!renamer::is_anonymous_var("UNNAMED_foo"));
+
+        let closure_src = "-- Decompiled with Potassium's decompiler.\n\nUNNAMED_1501852294312(UNNAMED_1501852326472(UNNAMED_1501852272040));\n";
+        let res = polish_luau_source(closure_src);
+        assert_eq!(res.metrics.provenance, "native-potassium");
+        assert_eq!(res.metrics.anon_local_decls, 3);
+        assert!(res.metrics.readability_score < 100);
+        assert!(
+            res.source
+                .ends_with("UNNAMED_1501852294312(UNNAMED_1501852326472(UNNAMED_1501852272040))\n")
+        );
+
+        let deser_fail = "-- Decompiled with Potassium's decompiler.\n\n-- Deserialization failed: \"Parsing Failure: Error { code: Tag }\"\n";
+        let r1 = polish_luau_source(deser_fail);
+        assert_eq!(r1.metrics.provenance, "missing-source");
+        assert_eq!(r1.metrics.readability_score, 0);
+
+        let decomp_fail = "-- Decompiled with Potassium's decompiler.\n\n-- Decompilation failed: called `Option::unwrap()` on a `None` value\n";
+        let r2 = polish_luau_source(decomp_fail);
+        assert_eq!(r2.metrics.provenance, "missing-source");
+        assert_eq!(r2.metrics.readability_score, 0);
+
+        // Real script mentioning "Deserialization failed" in code must NOT be misclassified.
+        let real_script = "-- Decompiled with Potassium's decompiler.\n\nlocal msg = \"Deserialization failed\"\nreturn msg\n";
+        let r3 = polish_luau_source(real_script);
+        assert_eq!(r3.metrics.provenance, "native-potassium");
+        assert!(r3.metrics.readability_score >= 90);
     }
 }

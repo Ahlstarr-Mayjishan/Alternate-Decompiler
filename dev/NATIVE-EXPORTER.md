@@ -26,7 +26,7 @@ Run `Potassium Decompiler.luau` in Potassium:
 - **Pass 2 / 2b (dispatcher retry)**: retries strict-mode structuring refusals with `--allow-certified-dispatcher`, then `--no-synth-helpers --allow-certified-dispatcher`.
 - **Pass 3 (`fallbackDecompilers`)**: optionally runs additional user-configured CLI decompilers (such as LunaUX or PumbaaDev) on remaining failed bytecodes.
 - **Pass 4 (`tovekDisasmFallback`, on by default)**: pure-Rust Luau v3–v14 bytecode intelligence & disassembler emitting valid `--!nocheck` Luau comments (services, remote hints, global imports, asset URLs, table schemas, string constants, prototypes, and decoded opcodes) whenever all external decompilers refuse a bytecode.
-- **Verified auto-update**: checks `Kiet1308/Tovek` GitHub releases every 24h (or on demand via `U` in TUI / `--update-tovek`), verifies `SHA256SUMS.txt`, and installs into a versioned folder with rollback.
+- **Verified auto-update (opt-in)**: off by default. Update on demand via `U` in TUI / `--update-tovek`, or set `"tovekAutoUpdate": true` (or `POTASSIUM_TOVEK_AUTO_UPDATE=1`) to check `Kiet1308/Tovek` GitHub releases every 24h. It verifies `SHA256SUMS.txt` from the same release, which proves integrity but not origin, and installs into a versioned folder with rollback.
 
 ## Configuration (`potassium-rojo-tui.json`)
 
@@ -36,7 +36,7 @@ Copy `potassium-rojo-tui.example.json` to `potassium-rojo-tui.json` beside the a
 {
   "tovekPath": "",
   "tovekArgs": ["-e"],
-  "tovekAutoUpdate": true,
+  "tovekAutoUpdate": false,
   "tovekStyle": "default",
   "tovekAssumeStandardLibraries": false,
   "tovekAssumeNoNan": false,

@@ -4,6 +4,7 @@ import importlib.util
 import inspect
 import json
 import re
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -294,6 +295,22 @@ class OverlayTests(OverlayBase, unittest.TestCase):
             finally:
                 close_index(holder.index)
 
+    def test_same_size_rewrite_within_one_tick_is_read_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = self.make(tmp)
+            holder = self.mcp._IndexHolder(out)
+            try:
+                self.write_overlay(out, 1, [shape(ACTION, "S->C", 9, [1], ["string"])])
+                self.assertEqual(self.action(holder)[1]["evidenceOverlay"]["rev"], 1)
+                path = out / "live-evidence.json"
+                before = os.stat(path)
+                self.write_overlay(out, 2, [shape(ACTION, "S->C", 9, [1], ["string"])])  # same length as rev 1
+                os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))  # as if written in the same tick
+                self.assertEqual(os.stat(path).st_size, before.st_size)
+                self.assertEqual(self.action(holder)[1]["evidenceOverlay"]["rev"], 2)
+            finally:
+                close_index(holder.index)
+
     def test_slot_counters_follow_the_overlay_exactly_and_never_double_count(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = self.make(tmp)
@@ -395,13 +412,27 @@ class ArityBoundTests(unittest.TestCase):
         for count, absent in ((19, False), (20, True), (89, True)):
             m = self.sig(synth([sc_listener("a", "b")], spy=spy_s2c(count, [1], ["Instance:Part"])))
             self.assertEqual(m["signature"]["s2c"], "OnClientEvent(Instance:Part, nil)" if absent else "OnClientEvent(Instance:Part, ??)", count)
-            self.assertEqual(m["signatureSources"]["s2c"], "OO" if absent else "O?", count)
-            self.assertEqual((m["typedSlots"], m["totalSlots"]), (2, 2) if absent else (1, 2), count)
+            self.assertEqual(m["signatureSources"]["s2c"], "OA" if absent else "O?", count)
+            # an absent slot is known not to be sent, not an observed type: it is reported beside typedSlots, never inside it
+            self.assertEqual((m["typedSlots"], m["totalSlots"]), (1, 2), count)
             self.assertEqual(m.get("absent"), {"s2c": [2]} if absent else None, count)
+            self.assertEqual(m.get("absentSlots"), 1 if absent else None, count)
+
+    def test_absent_slots_are_not_typed_and_not_untyped(self):
+        # 1 observed slot + 2 absent ones: typed 1/3 with 2 absent, and nothing left for a live watch to resolve
+        absent_only = synth([sc_listener("a", "b", "c")], spy=spy_s2c(25, [1], ["string"]))
+        m = self.sig(absent_only)
+        self.assertEqual((m["signature"]["s2c"], m["signatureSources"]["s2c"]), ("OnClientEvent(string, nil, nil)", "OAA"))
+        self.assertEqual((m["typedSlots"], m["absentSlots"], m["totalSlots"]), (1, 2, 3))
+        from potassium_ref_pkg import surface
+        self.assertEqual(surface.merge_remote_signature(absent_only), m)
+        unknown = synth([sc_listener("a", "b", "c")], spy=spy_s2c(19, [1], ["string"]))  # too few events: slots 2-3 stay unknown
+        rows = GameRefIndex._untyped_protocol("", [absent_only, unknown], 10)
+        self.assertEqual([r["signatureSources"]["s2c"] for r in rows["remotes"]], ["O??"])
 
     def test_variable_arity_uses_the_max_and_bigger_params_stay_unknown(self):
         m = self.sig(synth([sc_listener("a", "b", "c")], spy=spy_s2c(40, [1, 2], ["string", "number"])))
-        self.assertEqual((m["signature"]["s2c"], m["signatureSources"]["s2c"], m["absent"]), ("OnClientEvent(string, number?, nil)", "OOO", {"s2c": [3]}))
+        self.assertEqual((m["signature"]["s2c"], m["signatureSources"]["s2c"], m["absent"]), ("OnClientEvent(string, number?, nil)", "OOA", {"s2c": [3]}))
         full = self.sig(synth([sc_listener("a", "b")], spy=spy_s2c(40, [1, 2], ["string", "number"])))  # arity reaches the params: nothing absent
         self.assertNotIn("absent", full)
         self.assertEqual(full["typedSlots"], full["totalSlots"])
@@ -426,7 +457,7 @@ class ArityBoundTests(unittest.TestCase):
         self.assertEqual((m["signatureSources"]["s2c"], m.get("absent")), ("OO?", None))
         two = synth([sc_listener("a", "b", "c")], sends=[send(3, ["p", "f(x)", "v"])], spy=spy_s2c(50, [1, 2], ["string", "number"]))
         m = self.sig(two)  # static max arity 2 equals the live max: slot 3 is absent
-        self.assertEqual((m["signatureSources"]["s2c"], m["absent"]), ("OOO", {"s2c": [3]}))
+        self.assertEqual((m["signatureSources"]["s2c"], m["absent"]), ("OOA", {"s2c": [3]}))
         all_clients = synth([sc_listener("a", "b", "c")], sends=[send(3, ["f(x)", "g(y)", "h"], "FireAllClients")], spy=spy_s2c(50, [1, 2], ["string", "number"]))
         self.assertNotIn("absent", self.sig(all_clients))  # FireAllClients has no player argument
         for vararg in (["p", "f(x)", "..."], ["p", "table.unpack(t)"], ["p", "f()"], ["p", "self:Get()"], ["p", "a.b(x)"], ["p", "g(y)", "call"]):
@@ -452,7 +483,7 @@ class ArityBoundTests(unittest.TestCase):
         spy = {"count": 30, "clientToServerCount": 30, "serverToClientCount": 0, "observedArgTypes": ["string"],
                "liveShape": {"evidence": "observed-live-shape", "clientToServerCount": 30, "serverToClientCount": 0, "arities": {"C->S": [1]}}}
         m = self.sig(synth([handler], spy=spy))
-        self.assertEqual((m["signature"]["c2s"], m["signatureSources"]["c2s"], m["absent"]), ("FireServer(string, nil)", "OO", {"c2s": [2]}))
+        self.assertEqual((m["signature"]["c2s"], m["signatureSources"]["c2s"], m["absent"]), ("FireServer(string, nil)", "OA", {"c2s": [2]}))
         spy["liveShape"]["clientToServerCount"] = 19
         spy["clientToServerCount"] = 19
         self.assertNotIn("absent", self.sig(synth([handler], spy=spy)))
@@ -591,9 +622,24 @@ class ListenerOverlayTests(OverlayBase, unittest.TestCase):
             # D1 agrees between the rebuild path (surface) and the query path (index): both see 30 events of arity 1 vs 2 params
             a, b = surface.merge_remote_signature(expected), index_mod.merge_remote_signature(got)
             self.assertEqual(a, b)
-            self.assertEqual((a["signature"]["s2c"], a["signatureSources"]["s2c"], a["absent"]), ("OnClientEvent(string, nil)", "OO", {"s2c": [2]}))
+            self.assertEqual((a["signature"]["s2c"], a["signatureSources"]["s2c"], a["absent"]), ("OnClientEvent(string, nil)", "OA", {"s2c": [2]}))
             md = (gen / "_ref" / "PROTOCOL.md").read_text(encoding="utf-8")
             self.assertIn("OnClientEvent(string, nil)", md)
+
+
+    def test_rebuild_keeps_the_latest_listener_state_when_two_paths_match(self):
+        # Two records reach the same remote (its own path and a by-name match elsewhere); the later observation must win
+        # even though observation times are not written to graph.json and the newer record sorts first by path.
+        with tempfile.TemporaryDirectory() as tmp:
+            plain = build_fixture(Path(tmp) / "plain")
+            shutil.rmtree(plain / "_ref")
+            listeners = [listener(ACTION, "released", at=2000), listener("Workspace/Zed/Action", "connected", at=1000)]
+            (plain / "live-evidence.json").write_text(json.dumps({"argShapes": [], "listenerState": listeners}), encoding="utf-8")
+            ref.run(plain)
+            built = json.loads((plain / "_ref" / "graph.json").read_text(encoding="utf-8"))
+            action = next(p for p in built["protocol"] if p["logicalPath"].endswith("Remotes/Action"))
+            self.assertEqual(action["liveListener"]["state"], "released")
+            self.assertNotIn("2000", json.dumps(built["mechanics"]["gameContext"]))
 
 
 class SweepAndAgentContractTests(probe_tests.Base):

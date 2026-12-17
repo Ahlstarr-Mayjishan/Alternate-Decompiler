@@ -1,6 +1,7 @@
 """Per-script static analyzer: requires, remotes, protocol payloads, exports, and mechanics."""
 import json
 import re
+from .knowledge import detect_library, extract_app_patterns, module_call_target, tag_component_from_call
 from .argtypes import make_arg_type_inferer, make_listener_usage_inferer, static_arg_slots
 from .pacing import make_pacer
 from .luau_parser import Expr, Parser, SyntaxIssue
@@ -221,23 +222,9 @@ def _infer_attr_value_type(val_expr, resolver):
     return None
 
 
-_THIRD_PARTY_NAMES = {
-    "knit", "promise", "signal", "goodsignal", "lemonsignal", "maid", "janitor", "trove", "roact", "react",
-    "fusion", "profileservice", "profilestore", "topbarplus", "fastcast", "zoneplus", "replicaservice",
-    "matter", "jecs", "testez", "jest", "janitor", "t", "bytenet", "blink", "zap", "bridgenet2", "bridgenet",
-    "comm", "red", "rodux", "flipper", "otter", "spr", "tween", "spring",
-}
-_LIB_DIRS = {"packages", "libs", "libraries", "vendor", "_index", "wally", "node_modules", "thirdparty", "third_party", "lib", "externals"}
-
-
 def _looks_third_party(node, text):
-    """Informational label only: needs a known library name AND a vendor-style location or license header."""
-    if str(node.name).lower() not in _THIRD_PARTY_NAMES:
-        return False
-    if any(str(seg).lower() in _LIB_DIRS for seg in node.segments[:-1]):
-        return True
-    head = text[:600].lower()
-    return "github.com" in head or "mit license" in head or "licensed under" in head
+    """Informational label only: the library table in knowledge.py decides (path, vendor folder, license or markers)."""
+    return detect_library(node) is not None
 
 
 def _classify_execution_context(node):
@@ -389,6 +376,8 @@ def build_shared_global_map(export, parse_cache):
                 slot["targets"]["/".join(base + tuple(parts))] = ("missing_child", res.value)
             elif res.kind == "local_bindable":
                 slot["targets"][f"{node.logical}:{right.token.line} (Instance.new)"] = ("local_bindable", res.value)
+            elif res.kind == "module" and res.value in export.nodes:  # `shared.Maid = require(...)` registries
+                slot["targets"][export.nodes[res.value].logical] = ("module", res.value)
             else:
                 slot["unknown"] += 1
     out = {}
@@ -417,6 +406,9 @@ def analyze_script(export, node, parse_cache=None):
               "parseStatus": "missing-source" if node.missing else "ok", "exportsStatus": "not-module",
               "executionContext": _classify_execution_context(node),
               "requireSites": 0, "remoteSites": 0, "proxyWrapperSites": 0, "deadInlinedHelperSites": 0, "unresolved": []}
+    library = detect_library(node)
+    if library is not None:
+        result["library"] = library
     mech = {"tags": [], "attributes": [], "keybinds": [], "loops": [], "marketplaceIds": [],
             "services": set(), "dataTable": None, "triggers": [], "gameplaySignals": [], "moduleCalls": [],
             "pitfalls": {"inPlaceMutations": [], "frozenTables": [], "antiTamper": []}}
@@ -683,6 +675,15 @@ def analyze_script(export, node, parse_cache=None):
                             )
                         )
                         issue("remote", call.token.line, f"{fallback_api}: dynamic remote name in dispatcher call {sym}(...)", FAMILY_DISPATCHER)
+        loader_call = module_call_target(resolver, call)  # roblox-ts TS.import / Nevermore require("Name")
+        if loader_call is not None:
+            via, target = loader_call
+            result["requireSites"] += 1
+            if target.kind == "module":
+                result["requires"].append(edge("require", target.value, call.token.line, via=via))
+            else:
+                issue("require", call.token.line, f"{via}: {target.reason}")
+            continue
         looks_require = callee.kind == "global" and callee.data == "require" or callee.kind == "binding" and callee.data.name == "require"
         if value.kind == "builtin" and value.value == "require" or looks_require:
             result["requireSites"] += 1
@@ -700,6 +701,10 @@ def analyze_script(export, node, parse_cache=None):
         if callee.kind != "member":
             continue
         owner, api = callee.data
+        if api in {"new", "decorate"}:
+            bound = tag_component_from_call(resolver, call, node.name)
+            if bound is not None:
+                result.setdefault("tagComponents", []).append({**bound, "line": call.token.line})
         if api == "GetService" and method and len(args) == 1:
             svc = resolver.resolve(args[0])
             if svc.kind == "string" and svc.value in _NOTABLE_SERVICES:
@@ -882,6 +887,12 @@ def analyze_script(export, node, parse_cache=None):
             result["exportsStatus"] = "unknown"
             issue("exports", parser.returns[0][0].token.line if parser.returns[0] else 1, "Returned value/table is dynamic or re-exported; exports are not guessed")
     mech["pitfalls"] = _detect_static_pitfalls(node, parser)
+
+    def parse_module(mid):
+        mod = export.nodes.get(mid)
+        return None if mod is None or mod.missing else _cached_parse(mod, parse_cache)[0]
+
+    result.update(extract_app_patterns(resolver, parser, node, result["remotes"], parse_module))  # codeUi / appState / playerData
     listener_types = None
     for ev in proto_events:
         params = ev.get("params")

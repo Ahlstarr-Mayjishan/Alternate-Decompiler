@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+from .brain_precompute import feature_clusters, top_called_symbols
 from .diff_engine import format_diff_markdown, semantic_diff_workspaces
 from .graph_ops import TypedGraph
 import stat
@@ -119,12 +120,12 @@ def _sig_direction(method, observed, static, static_src, sends, offset_of, live_
         elif _sig_union(lits, i):
             t, src = _sig_union(lits, i), "L"
         elif absent_from is not None and i >= absent_from:
-            t, src = "nil", "O"
+            t, src = "nil", "A"  # known not to be sent; not an observed type, so it is not counted as typed
             absent.append(i + 1)
             optional = False  # an absent slot is not "optional": no trailing `?`
         else:
             t, src = "?", "?"
-        typed += src != "?"
+        typed += src not in ("?", "A")
         if len(t) > 40:
             t = t[:39] + "…"
         parts.append(t + ("?" if optional else ""))
@@ -137,7 +138,9 @@ def merge_remote_signature(item):
     """One merged signature per direction: observed > static/usage > literal shape per slot.
 
     Returns {signature:{c2s,s2c,local}, signatureSources:{...}, typedSlots, totalSlots}; directions without sites are omitted.
-    Source letters per slot: O observed, S static, U usage, L literal, ? unknown. Trailing `?` on a type marks an optional slot."""
+    When live evidence shows trailing slots are never sent, `absent` lists them per direction and `absentSlots` counts them;
+    they are neither typed nor unknown, so typedSlots + absentSlots <= totalSlots.
+    Source letters per slot: O observed, S static, U usage, L literal, A absent, ? unknown. Trailing `?` on a type marks an optional slot."""
     cls = item.get("className") or ""
     sends, listeners = item.get("sends") or [], item.get("listeners") or []
     spy = item.get("liveSpy") or {}
@@ -189,6 +192,7 @@ def merge_remote_signature(item):
     result = {"signature": out_sig, "signatureSources": out_src, "typedSlots": typed, "totalSlots": total}
     if out_absent:
         result["absent"] = out_absent
+        result["absentSlots"] = sum(len(v) for v in out_absent.values())
     return result
 
 
@@ -677,7 +681,9 @@ class GameRefIndex:
         try:
             graph_size = (self.ref / "graph.json").stat().st_size
             uri = db_path.resolve().as_uri() + "?mode=ro"
-            conn = sqlite3.connect(uri, uri=True)
+            # check_same_thread=False: the MCP server may build an index on its prewarm thread and hand it to the main
+            # thread; the connection is still used by one thread at a time.
+            conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
             row = conn.execute("SELECT v FROM meta WHERE k = 'graphSize'").fetchone()
             if not row or int(row[0]) != graph_size:
                 conn.close()
@@ -733,6 +739,12 @@ class GameRefIndex:
             self._calls_by_target[mc["target"]].append(mc)
             self._calls_by_symbol[mc["symbol"].lower()].append(mc)
         self._full_loaded = True
+        if self._db is not None:
+            try:
+                self._db.close()
+            except Exception:
+                pass
+            self._db = None
 
     @property
     def graph(self) -> dict:
@@ -998,25 +1010,9 @@ class GameRefIndex:
         return counts
 
     def get_game_brain(self) -> dict:
-        clone_set = set((self.graph.get("dedup") or {}).get("canonicalMap") or {})
-        lib_segs = {"packages", "_index", "devpackages", "wallypackages", "node_modules"}
-        call_counts = collections.Counter()
-        call_callers = collections.defaultdict(set)
-        for mc in self.module_calls:
-            if mc["source"] in clone_set:
-                continue
-            tgt_node = self.nodes.get(mc["target"], {})
-            segs = [s.lower() for s in tgt_node.get("pathSegments", [])]
-            if any(s in lib_segs for s in segs):
-                continue
-            tgt = tgt_node.get("logicalPath", mc["target"])
-            key = f"{tgt}.{mc['symbol']}"
-            call_counts[key] += 1
-            call_callers[key].add(mc["source"])
-        top_symbols = [
-            {"symbol": sym, "calls": cnt, "callers": len(call_callers[sym])}
-            for sym, cnt in sorted(call_counts.items(), key=lambda kv: (-len(call_callers[kv[0]]), -kv[1], kv[0]))[:15]
-        ]
+        top_symbols = self._meta("topCalledSymbols", None)
+        if top_symbols is None:  # workspace exported before the analyzer precomputed it
+            top_symbols = top_called_symbols(self.graph, self.nodes)
         gameplay_hubs = [h for h in self.hubs if not h.get("isLibrary")]
         mech_counts = {
             "tags": len(self.mechanics.get("tags", {})),
@@ -1048,12 +1044,52 @@ class GameRefIndex:
             ],
             "topFlows": self.flows[:10],
             "topCalledSymbols": top_symbols,
+            "featureClusters": self._brain_clusters(),
+            "decompileHealth": self._health_summary(),
+            "changesSinceLastExport": self._changes_summary(),
             "mechanicsSummary": mech_counts,
             "networkArchitecture": self._meta("networkArchitecture", None),
             "verifiedLiveFlows": self._meta("verifiedLiveFlows", None),
             "gameContextSummary": self._game_context_summary(),
             "argTypeGaps": self._arg_type_gaps(),
             "clientPacing": self._client_pacing_line(),
+        }
+
+    def _brain_clusters(self, limit: int = 8) -> list:
+        """Top feature clusters, one compact line each (full lists: get_feature_clusters, a deprecated alias that stays callable)."""
+        return [
+            {"cluster": c["cluster"], "scripts": c["scriptCount"], "remotes": len(c["remotes"]),
+             "entry": (c["entryScripts"] or [None])[0], "topModule": (c["topModules"] or [{}])[0].get("logicalPath")}
+            for c in self.get_feature_clusters(limit)["clusters"]
+        ]
+
+    def _changes_summary(self, top: int = 8) -> dict | None:
+        """What changed against the compared snapshot (explicit --previous or the same-place same-folder baseline)."""
+        if not self._meta("comparisonProvided", False):
+            skipped = self._meta("comparisonSkipped", None)
+            return {"compared": False, "skipped": skipped} if skipped else None
+        changes = self._meta("changes", []) or []
+        by_kind: dict = {}
+        for item in changes:
+            label = f"{item.get('collection')}:{item.get('kind')}"
+            by_kind[label] = by_kind.get(label, 0) + 1
+        return {
+            "compared": True,
+            "source": self._meta("comparisonSource", None) or "explicit",
+            "count": len(changes),
+            "watched": sum(1 for item in changes if item.get("watch")),
+            "byKind": dict(sorted(by_kind.items())),
+            "top": [f"{item.get('kind')} {item.get('path')}" for item in changes[:top]],
+        }
+
+    def _health_summary(self) -> dict:
+        health = self._meta("decompileHealth", {}) or {}
+        return {
+            "uniqueScripts": health.get("uniqueScripts", 0),
+            "averageReadability": health.get("averageReadability", 0.0),
+            "provenanceCounts": health.get("provenanceCounts") or {},
+            "missingOrFallbackCount": health.get("missingOrFallbackCount", 0),
+            "lowReadabilityCritical": len(health.get("lowReadabilityCritical") or []),
         }
 
     def _client_pacing_line(self) -> str | None:
@@ -1235,20 +1271,20 @@ class GameRefIndex:
 
     @staticmethod
     def _untyped_protocol(query: str, hits: list, limit: int, live_any: bool = False) -> dict:
-        """Network remotes with unresolved argument slots (typedSlots < totalSlots), busiest first: candidates for a live watch."""
+        """Network remotes with unresolved argument slots (typedSlots + absentSlots < totalSlots), busiest first: candidates for a live watch."""
         rows, reason_counts = [], {}
         for p in hits:
             if p.get("className") not in NETWORK_REMOTE_CLASSES:
                 continue
             m = GameRefIndex._signature_extras(p, live_any, hint=False)
-            if m["typedSlots"] >= m["totalSlots"]:
+            if m["typedSlots"] + m.get("absentSlots", 0) >= m["totalSlots"]:
                 continue
             for direction, reason in (m.get("unknownReason") or {}).items():
                 n = (m["signatureSources"].get(direction) or "").count("?")
                 reason_counts[reason] = reason_counts.get(reason, 0) + n
             spy = p.get("liveSpy") or {}
             rows.append((
-                (-int(spy.get("count") or 0), -(len(p.get("sends", [])) + len(p.get("listeners", []))), m["typedSlots"] - m["totalSlots"], str(p.get("logicalPath", "")), str(p.get("id", ""))),
+                (-int(spy.get("count") or 0), -(len(p.get("sends", [])) + len(p.get("listeners", []))), m["typedSlots"] + m.get("absentSlots", 0) - m["totalSlots"], str(p.get("logicalPath", "")), str(p.get("id", ""))),
                 {
                     "id": p.get("id"),
                     "logicalPath": p.get("logicalPath"),
@@ -1563,54 +1599,11 @@ class GameRefIndex:
     def get_feature_clusters(self, limit: int = 16) -> dict:
         """Group non-library, non-clone scripts into functional feature/domain clusters for rapid AI onboarding."""
         limit = max(1, min(int(limit), 100))
-        clone_set = set((self.graph.get("dedup") or {}).get("canonicalMap") or {})
-        lib_segs = {"packages", "_index", "devpackages", "wallypackages", "node_modules", "roblox_packages"}
-        clusters = collections.defaultdict(lambda: {"scripts": [], "modules": [], "entries": [], "remotes": set(), "hubScore": 0})
-        for sid, an in self.scripts.items():
-            if sid in clone_set:
-                continue
-            node = self.nodes.get(sid)
-            if not node:
-                continue
-            segs = node.get("pathSegments") or []
-            if any(s.lower() in lib_segs for s in segs):
-                continue
-            # Build a meaningful 2- or 3-segment feature domain key.
-            if len(segs) >= 3 and segs[0] == "ReplicatedStorage" and segs[1] in {"Shared", "Mods", "Modules", "Systems", "Controllers"}:
-                domain = f"{segs[0]}/{segs[1]}/{segs[2]}"
-            elif len(segs) >= 2 and segs[0] in {"ReplicatedStorage", "StarterGui", "StarterPlayer", "ServerScriptService", "ServerStorage", "Workspace"}:
-                domain = f"{segs[0]}/{segs[1]}"
-            elif len(segs) >= 4 and segs[0] == "Players" and segs[2] in {"PlayerGui", "PlayerScripts"}:
-                domain = f"{segs[2]}/{segs[3]}"
-            else:
-                domain = segs[0] if segs else "[detached]"
-            c = clusters[domain]
-            c["scripts"].append(node)
-            if node["className"] == "ModuleScript":
-                fan_in = len([x for x in an.get("requiredBy", []) if x not in clone_set])
-                c["modules"].append((fan_in, node["logicalPath"], node.get("readableFile")))
-                c["hubScore"] += fan_in
-            else:
-                c["entries"].append(node["logicalPath"])
-            for rem_edge in an.get("remotes", []):
-                tgt = self.nodes.get(rem_edge["target"])
-                if tgt:
-                    c["remotes"].add(tgt["logicalPath"])
-        ranked = sorted(
-            clusters.items(),
-            key=lambda kv: (-(len(kv[1]["remotes"]) * 3 + kv[1]["hubScore"] + len(kv[1]["scripts"])), kv[0]),
-        )[: max(1, int(limit))]
-        out = []
-        for domain, c in ranked:
-            mods_sorted = sorted(c["modules"], key=lambda x: (-x[0], x[1]))
-            out.append({
-                "cluster": domain,
-                "scriptCount": len(c["scripts"]),
-                "entryScripts": sorted(c["entries"])[:8],
-                "topModules": [{"logicalPath": lp, "fanIn": fi, "readableFile": rf} for fi, lp, rf in mods_sorted[:6]],
-                "remotes": sorted(c["remotes"])[:10],
-            })
-        return {"clusterCount": len(out), "totalDomains": len(clusters), "clusters": out}
+        pre = self._meta("featureClusters", None)
+        if not isinstance(pre, dict):  # workspace exported before the analyzer precomputed it
+            pre = feature_clusters(self.graph, self.nodes)
+        out = pre.get("clusters", [])[:limit]
+        return {"clusterCount": len(out), "totalDomains": pre.get("totalDomains", 0), "clusters": out}
 
     def find_remote_callers_deep(self, query: str, depth: int = 3) -> dict:
         """Trace multi-hop transitive callers backwards from a Remote/Bindable up to UI/Input/Loop entrypoints."""
@@ -1751,7 +1744,12 @@ class GameRefIndex:
 
         attrs = _match(sbus.get("attributes") or [])
         tags = _match(sbus.get("tags") or [])
-        return {
+        extra = {}
+        for key, buckets in (("appState", ("stores", "dispatches")), ("playerData", ("profileStores", "replicaClasses", "writes", "listens"))):
+            block = sbus.get(key)
+            if block:  # Rodux/Reflex/Charm stores + dispatches; ProfileStore + Replica classes
+                extra[key] = {b: [x for x in block.get(b) or [] if not q or q in json.dumps(x).lower()][:lim] for b in buckets}
+        return {**extra,
             "query": query,
             "attributeTotal": len(sbus.get("attributes") or []),
             "tagTotal": len(sbus.get("tags") or []),
@@ -1879,6 +1877,7 @@ class GameRefIndex:
             "context": hinfo.get("context"),
             "executionContext": an.get("executionContext"),
             "isLibrary": hinfo.get("isLibrary"),
+            "library": an.get("library"),
             "health": {
                 "provenance": hinfo.get("provenance"),
                 "readabilityScore": hinfo.get("readabilityScore"),
@@ -1896,6 +1895,7 @@ class GameRefIndex:
             "attributes": attrs_touched[:30],
             "tags": tags_touched[:30],
             "classes": defined_classes,
+            **{k: an[k] for k in ("codeUi", "appState", "playerData") if an.get(k)},  # UI in code, stores, player data sync
             "functionOutline": fn_outline,
             "otherMatches": [m["logicalPath"] for m in matched[1:]],
         }
@@ -2053,14 +2053,18 @@ class GameRefIndex:
     def get_update_diff(self, old_workspace: str = "", as_markdown: bool = False) -> dict:
         """Compute semantic game update diff against an older converted workspace."""
         if not old_workspace.strip():
-            # Fallback to current workspace's built-in CHANGES snapshot summary
-            changes = self.graph.get("changes") or []
-            return {
+            # Fallback to current workspace's built-in CHANGES snapshot summary (query.sqlite, no graph.json load)
+            changes = self._meta("changes", []) or []
+            out = {
                 "mode": "embedded-changes",
-                "comparisonProvided": bool(self.graph.get("comparisonProvided")),
+                "comparisonProvided": bool(self._meta("comparisonProvided", False)),
                 "changeCount": len(changes),
                 "changes": changes[:60],
             }
+            for key in ("comparisonSource", "comparisonSkipped"):
+                if self._meta(key, None) is not None:
+                    out[key] = self._meta(key)
+            return out
         diff = semantic_diff_workspaces(old_workspace, self.workspace)
         if as_markdown:
             diff["markdown"] = format_diff_markdown(diff)
@@ -2346,7 +2350,7 @@ class GameRefIndex:
         if not any(coverage[k] for k in coverage if k != "truncated"):
             return {
                 "query": query, "matched": False,
-                "hint": "No remote, packet, flow, state key or script matched; try search {\"mode\":\"text\",\"query\":\"<regex>\"} or get_feature_clusters {}",
+                "hint": "No remote, packet, flow, state key or script matched; try search {\"mode\":\"text\",\"query\":\"<regex>\"} or get_game_brain {} (featureClusters)",
             }
         scripts = sorted(script_paths)[:20]
         nxt = []
