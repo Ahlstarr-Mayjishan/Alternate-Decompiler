@@ -538,7 +538,8 @@ def _tokens(
     def origin(r: int) -> str:
         # A closure may have changed the value since initialization.
         if r in ref_cells:
-            return f"cell{ref_cells[r]}"
+            # A direct read is equivalent to a snapshot at the same point.
+            return f"0:cell{ref_cells[r]}:at{len(flow)}"
         v = values.get(r)
         if v is None:
             return "?"
