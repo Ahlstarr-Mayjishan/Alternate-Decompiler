@@ -38,6 +38,10 @@ except rt.CompilerMissing:
 MUTATIONS = [
     ("conditional copy vs unconditional source", "local function f(a,b,c) if a then b=c end return b end return f",
      "local function f(a,b,c) if a then b=c end return c end return f", False),
+    ("conditional copy after register comparison", "local function f(a,b,c) if a<b then b=c end return b end return f",
+     "local function f(a,b,c) if a<b then b=c end return c end return f", False),
+    ("conditional copy after nil comparison", "local function f(a,b,c) if a==nil then b=c end return b end return f",
+     "local function f(a,b,c) if a==nil then b=c end return c end return f", False),
     ("conditional copy renamed", "local function f(a,b,c) if a then b=c end return b end return f",
      "local function f(x,y,z) if x then y=z end return y end return f", True),
     ("return a -> b", "local function f(a, b) return a end\nreturn f\n", "local function f(a, b) return b end\nreturn f\n", False),

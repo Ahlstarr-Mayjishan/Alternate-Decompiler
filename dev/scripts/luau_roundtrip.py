@@ -586,8 +586,9 @@ def _tokens(
         d = struct.unpack("<h", struct.pack("<H", (w >> 16) & 0xFFFF))[0]
         if (name == "JUMP" and d == 0) or (name == "JUMPX" and (w >> 8) == 0):
             continue  # jump to the next instruction: a `continue` at the end of a loop body does nothing
-        if name in ("JUMPIF", "JUMPIFNOT") and d == 1:
-            conditional_move = pc + 1
+        # D counts from pc+1, but the next instruction follows any AUX word.
+        if (name in BRANCH or name.startswith("JUMPXEQK")) and pc + 1 + d == i + 1:
+            conditional_move = i
         start = len(out)
         parts = [origin(r) for r in _reads(name, a, b, c, aux)]
         tail = (name == "SETLIST" and c == 0) or (name in ("RETURN", "CALL", "CALLFB") and b == 0)
