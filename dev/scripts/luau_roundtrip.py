@@ -220,6 +220,7 @@ class Proto:
     # tokens plus, on each instruction's first token, where its register operands came from
     # (see _tokens); the score compares these, so "return a" and "return b" differ
     flow: list[str] = field(default_factory=list)
+    unproven: list[str] = field(default_factory=list)  # why flow cannot prove this function exact
     upvalue_names: list[str] = field(default_factory=list)  # only with -g2 debug info
 
 
@@ -500,6 +501,7 @@ def _tokens(
     out: list[str] = []
     flow: list[str] = []
     closure_child: int | None = None  # the closure the following CAPTURE instructions belong to
+    top: int | None = None  # first register of the last "values up to the stack top" (CALL C=0, GETVARARGS B=0)
     values: dict[int, tuple[str, int]] = {r: ("p", r) for r in range(p.num_params)}
     produced = 0
 
@@ -558,12 +560,22 @@ def _tokens(
             continue  # jump to the next instruction: a `continue` at the end of a loop body does nothing
         start = len(out)
         parts = [origin(r) for r in _reads(name, a, b, c, aux)]
+        tail = (name == "SETLIST" and c == 0) or (name in ("RETURN", "CALL", "CALLFB") and b == 0)
+        if tail:
+            # Values run to the stack top: fixed ones from the base register, then whatever the
+            # last open call or ... produced. Without that producer the values are not known.
+            base = b if name == "SETLIST" else a
+            if top is not None and top >= base:
+                parts = ([origin(a)] if name == "SETLIST" else []) + [origin(r) for r in range(base, top + 1)]
+                parts.append("*")
+            else:
+                parts.append("*?")
+                p.unproven.append(f"{name.lower()} up to the stack top without a known start")
+            top = None
         if name in ("GETUPVAL", "SETUPVAL"):
             parts.append(f"u{b}")  # replaced by what the parent captured into slot B (_resolve_upvalues)
         elif name == "SETLIST":
             parts.append(f"i{aux}")  # first array index written
-        if (name == "SETLIST" and c == 0) or (name in ("RETURN", "CALL", "CALLFB") and b == 0):
-            parts.append("*")  # values up to the stack top: the count comes from the call before
         source = "@" + ".".join(parts)
         if name in ("NEWCLOSURE", "DUPCLOSURE"):
             child = None
@@ -644,6 +656,8 @@ def _tokens(
         for r in targets:
             produced += 1
             values[r] = ("w", produced)
+        if (name in ("CALL", "CALLFB") and c == 0) or (name == "GETVARARGS" and b == 0):
+            top = a
         if self_value is not None:
             values[a + 1] = self_value  # NAMECALL also copies the object into A+1 as self
     return out, flow
@@ -694,6 +708,10 @@ def score_pair(orig: Proto, cand: Proto) -> tuple[float, dict]:
     total = sum(v * w for v, w in weights) / sum(w for _, w in weights)
     if sig == 1.0 and seq == 1.0 and const == 1.0:
         total = 1.0
+    if orig.unproven or cand.unproven:
+        # matching tokens are not evidence here (see Proto.unproven): never report exact
+        detail["evidence"] = "insufficient"
+        total = min(total, 0.9999)
     return total, detail
 
 
@@ -768,6 +786,8 @@ def compare(orig: Chunk, cand: Chunk) -> dict:
         cp = cand.protos[ci]
         total, detail = score_pair(op, cp)
         record.update(score=round(total, 4), candidateLine=cp.line, candidateIndex=ci, **detail)
+        if detail.get("evidence") == "insufficient":
+            record["reason"] = "insufficient-evidence"
         functions.append(record)
         for o_child, c_child in _align(op.children, cp.children, orig, cand):
             walk(o_child, c_child, depth + 1)

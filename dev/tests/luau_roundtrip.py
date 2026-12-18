@@ -58,6 +58,14 @@ MUTATIONS = [
      "local function f(a, b) return function(v) b = v end, function() return a, b end end\nreturn f\n", False),
     ("nested upvalue a -> b", "local function f(a, b) return function() return function() return a end end end\nreturn f\n",
      "local function f(a, b) return function() return function() return b end end end\nreturn f\n", False),
+    ("{a, a, ...} -> {a, b, ...}", "local function f(a, b, ...) return {a, a, ...} end\nreturn f\n",
+     "local function f(a, b, ...) return {a, b, ...} end\nreturn f\n", False),
+    ("return a, g() -> b, g()", "local function f(a, b) return a, g() end\nreturn f\n",
+     "local function f(a, b) return b, g() end\nreturn f\n", False),
+    ("g(a, ...) -> g(b, ...)", "local function f(a, b, ...) return g(a, ...) end\nreturn f\n",
+     "local function f(a, b, ...) return g(b, ...) end\nreturn f\n", False),
+    ("rename with ...", "local function f(a, b, ...) return {a, b, ...}, g(a, ...) end\nreturn f\n",
+     "local function f(x, y, ...) return {x, y, ...}, g(x, ...) end\nreturn f\n", True),
     ("rename table values", "local function f(a, b) return {a, b} end\nreturn f\n", "local function f(x, y) return {x, y} end\nreturn f\n", True),
     ("rename upvalues", "local function f(a, b) return function() return a, b end end\nreturn f\n",
      "local function f(x, y) return function() return x, y end end\nreturn f\n", True),
@@ -129,6 +137,32 @@ class Parse(unittest.TestCase):
         other = resolve({1: (2, ["val:p1", "ref:3"]), 0: (1, ["up:u1"])})
         self.assertNotEqual(got[1], other[1], "same slot, different capture: not the same value")
         self.assertEqual(resolve({})[1][0], "uv@{?}")
+
+    def test_values_up_to_the_stack_top_keep_the_fixed_ones_before_them(self):
+        def ins(name, a=0, b=0, c=0):
+            return rt.OP[name] | a << 8 | b << 16 | c << 24
+
+        def proto(code):
+            p = rt.Proto(0, 2, 0, True, code, [], [], 1, None)
+            p.tokens, p.flow = rt._tokens(p, 1, [p])
+            return p
+
+        def table(second, varargs=True):
+            # {a, <second>, ...}: NEWTABLE R2; MOVE R3 R0; MOVE R4 R<second>; GETVARARGS R5 B=0;
+            # SETLIST R2 R3 C=0 AUX=1; RETURN R2 1
+            code = [ins("NEWTABLE", 2), 0, ins("MOVE", 3, 0), ins("MOVE", 4, second)]
+            code += [ins("GETVARARGS", 5, 0)] if varargs else []
+            return proto(code + [ins("SETLIST", 2, 3, 0), 1, ins("RETURN", 2, 2)])
+
+        same, other = table(0), table(1)
+        self.assertEqual(same.unproven, [])
+        self.assertLess(rt.score_pair(same, other)[0], rt.CLOSE, "{a, a, ...} is not {a, b, ...}")
+        self.assertEqual(rt.score_pair(same, table(0))[0], rt.EXACT)
+        blind = table(0, varargs=False)  # SETLIST C=0 with nothing that set the stack top
+        self.assertTrue(blind.unproven)
+        score, detail = rt.score_pair(blind, table(0, varargs=False))
+        self.assertLess(score, rt.EXACT)
+        self.assertEqual(detail["evidence"], "insufficient")
 
     def test_flow_keeps_operand_origins_but_not_registers(self):
         plain, renamed = load("sample.bin"), load("sample-renamed.bin")
