@@ -554,7 +554,9 @@ def _tokens(
         w = code[i]
         op = ((w & 0xFF) * key) & 0xFF
         pc = i
-        aux = code[i + 1] if op in AUX_OPS and i + 1 < n else 0
+        if op in AUX_OPS and i + 1 >= n:
+            raise DecodeError(f"missing AUX in proto {p.index} at instruction {pc}")
+        aux = code[i + 1] if op in AUX_OPS else 0
         i += 2 if op in AUX_OPS else 1
         a = (w >> 8) & 0xFF
         b = (w >> 16) & 0xFF

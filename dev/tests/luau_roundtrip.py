@@ -250,6 +250,20 @@ class Parse(unittest.TestCase):
         self.assertEqual([p.tokens for p in plain.protos], [p.tokens for p in decoded.protos])
         self.assertEqual(rt.compare(plain, decoded)["score"], 1.0)
 
+    def test_truncated_aux_is_not_an_explicit_zero(self):
+        # v3, no strings, one proto, no params. The header still declares
+        # the right word count, so only the instruction decoder sees the gap.
+        def chunk(words):
+            header = bytes([3, 0, 1, 1, 0, 0, 0, len(words)])
+            return header + struct.pack(f"<{len(words)}I", *words) + bytes(7)
+
+        op = rt.OP["NEWTABLE"]
+        valid = rt.parse(chunk([op, 0, rt.OP["RETURN"]]), roblox_encoded=False)
+        self.assertEqual(valid.protos[0].tokens, ["newtable", "ret"])
+        for opcode in sorted(rt.AUX_OPS):
+            with self.subTest(opcode=opcode), self.assertRaisesRegex(rt.DecodeError, "missing AUX"):
+                rt.parse(chunk([opcode]), roblox_encoded=False)
+
     def test_containers_from_the_names_audit_fixtures(self):
         plain = rt.parse((NAMES_FIX / "sample-g2.bin").read_bytes())
         have_zstd = bool(sys.modules["bytecode_names_audit"]._zstd_backend())
