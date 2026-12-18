@@ -68,6 +68,11 @@ def main(argv: list[str] | None = None) -> int:
     args.luau = str(Path(args.luau).resolve()) if Path(args.luau).exists() else args.luau
     args.luau_compile = str(Path(args.luau_compile).resolve()) if Path(args.luau_compile).exists() else args.luau_compile
 
+    for corpus in args.corpus:
+        if not corpus.is_dir() or not any(src.is_file() for src in corpus.glob("*.luau")):
+            print(f"--corpus requires a directory containing .luau files: {corpus}", file=sys.stderr)
+            return 2
+
     bench = _load_bench(args.bench_dir)
     only = args.only.split(",") if args.only else None
     tools, missing = bench.load_tools(args.bench_dir / "decompilers.json", args.bin, set(only) if only else None)
@@ -85,7 +90,7 @@ def main(argv: list[str] | None = None) -> int:
     cases: dict[str, tuple[str, tuple[int, bytes]]] = {}  # stem -> (file name to run as, expected)
     originals: dict[str, Path] = {}
     for d in args.corpus:
-        for src in sorted(d.glob("*.luau")):
+        for src in sorted(path for path in d.glob("*.luau") if path.is_file()):
             exp_dir = work / "expected" / d.name
             exp_dir.mkdir(parents=True, exist_ok=True)
             shutil.copy(src, exp_dir / src.name)

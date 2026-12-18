@@ -706,5 +706,21 @@ class WithCompiler(unittest.TestCase):
                          ("undeclared local", "v2"))  # fmt: skip
 
 
+class CorpusValidation(unittest.TestCase):
+    def test_invalid_second_corpus_stops_before_loading_tools(self):
+        import roundtrip_bench as bench
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            empty = root / "empty"
+            empty.mkdir()
+            (empty / "folder.luau").mkdir()
+            args = ["--bench-dir", tmp, "--bin", tmp, "--luau", "luau",
+                    "--luau-compile", "luau-compile", "--corpus", str(FIX)]
+            for bad in (root / "missing", empty, FIX / "sample.luau"):
+                with self.subTest(path=bad), contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(bench.main(args + ["--corpus", str(bad)]), 2)
+                    self.assertIn(str(bad), err.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
