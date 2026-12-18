@@ -524,6 +524,7 @@ def _tokens(
     top: int | None = None  # first register of the last "values up to the stack top" (CALL C=0, GETVARARGS B=0)
     values: dict[int, tuple[str, int]] = {r: ("p", r) for r in range(p.num_params)}
     produced = 0
+    conditional_move = -1
 
     def origin(r: int) -> str:
         v = values.get(r)
@@ -567,7 +568,13 @@ def _tokens(
                 flow.append(f"op{op}")
             elif op == OP["MOVE"]:
                 written[a] = pc
-                if b in values:
+                if pc == conditional_move and values.get(a) != values.get(b):
+                    # A one-instruction branch can skip this assignment. Record
+                    # both incoming values and give the join its own identity.
+                    flow[-1] += f".select:{origin(a)}:{origin(b)}"
+                    produced += 1
+                    values[a] = ("w", produced)
+                elif b in values:
                     values[a] = values[b]
                 else:
                     values.pop(a, None)
@@ -590,6 +597,9 @@ def _tokens(
         d = struct.unpack("<h", struct.pack("<H", (w >> 16) & 0xFFFF))[0]
         if (name == "JUMP" and d == 0) or (name == "JUMPX" and (w >> 8) == 0):
             continue  # jump to the next instruction: a `continue` at the end of a loop body does nothing
+        # D counts from pc+1, but the next instruction follows any AUX word.
+        if (name in BRANCH or name.startswith("JUMPXEQK")) and pc + 1 + d == i + 1:
+            conditional_move = i
         start = len(out)
         parts = [origin(r) for r in _reads(name, a, b, c, aux)]
         tail = (name == "SETLIST" and c == 0) or (name in ("RETURN", "CALL", "CALLFB") and b == 0)
