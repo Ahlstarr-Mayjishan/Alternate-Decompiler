@@ -73,6 +73,7 @@ from __future__ import annotations
 import argparse
 import bisect
 import difflib
+import hashlib
 import json
 import os
 import re
@@ -248,7 +249,14 @@ def _read_constants(r: Reader, count: int, strings: list[bytes]) -> list[object]
     def s(idx: int) -> str:
         if idx == 0 or idx - 1 >= len(strings):
             return ""
-        return strings[idx - 1].decode("utf-8", "replace")
+        # Luau strings may contain arbitrary bytes. Keep invalid bytes out of
+        # diagnostics and reserve the prefix so literal text cannot mimic a digest.
+        raw = strings[idx - 1]
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return "~bytes:" + hashlib.sha256(raw).hexdigest()
+        return "~bytes:text:" + text if text.startswith("~bytes:") else text
 
     out: list[object] = []
     for _ in range(count):

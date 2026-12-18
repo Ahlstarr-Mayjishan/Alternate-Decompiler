@@ -260,6 +260,18 @@ class Parse(unittest.TestCase):
                 other = rt.parse((NAMES_FIX / name).read_bytes())
                 self.assertEqual(rt.compare(plain, other)["score"], 1.0)
 
+    def test_binary_strings_do_not_collapse_to_replacement_characters(self):
+        def proto(raw):
+            consts = rt._read_constants(rt.Reader(bytes([rt.K_STRING, 1])), 1, [raw])
+            return rt.Proto(0, 0, 0, False, [], consts, [], 1, None, tokens=[rt._const_token(consts[0]), "ret"])
+
+        orig = proto(b"\xff")
+        self.assertEqual(rt.score_pair(orig, proto(b"\xff"))[0], rt.EXACT)
+        for other in (b"\xfe", "\ufffd".encode(), b"\\xff", orig.consts[0][1].encode()):
+            self.assertLess(rt.score_pair(orig, proto(other))[0], rt.EXACT)
+        self.assertEqual(proto("t\u00ean".encode()).tokens[0], "k:t\u00ean")
+        json.dumps(orig.tokens, ensure_ascii=False).encode("utf-8")
+
     def test_garbage_is_a_decode_error(self):
         with self.assertRaises(rt.DecodeError):
             rt.parse(b"\x06\x03garbage")
