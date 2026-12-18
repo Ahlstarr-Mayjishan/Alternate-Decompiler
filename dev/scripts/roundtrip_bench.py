@@ -77,6 +77,8 @@ def main(argv: list[str] | None = None) -> int:
         print("no decompiler binaries found", file=sys.stderr)
         return 2
     compiler = Path(args.luau_compile)
+    opts = [int(x) for x in args.opt.split(",")]
+    coverage = dict(planned=0, included=0, referenceFailed=0, compileFailed=0, duplicate=0)
     work = Path(tempfile.mkdtemp(prefix="rtbench_"))
     bc_dir = work / "bc"
     bc_dir.mkdir()
@@ -86,21 +88,39 @@ def main(argv: list[str] | None = None) -> int:
     originals: dict[str, Path] = {}
     for d in args.corpus:
         for src in sorted(d.glob("*.luau")):
+            coverage["planned"] += len(opts)
             exp_dir = work / "expected" / d.name
             exp_dir.mkdir(parents=True, exist_ok=True)
             shutil.copy(src, exp_dir / src.name)
             expected = bench.run_script(args.luau, exp_dir, src.name, args.run_timeout)
             if expected is None or expected[0] != 0:
+                coverage["referenceFailed"] += len(opts)
                 continue
-            for o in (int(x) for x in args.opt.split(",")):
+            for o in opts:
                 proc = subprocess.run([args.luau_compile, "--binary", f"-O{o}", "-g1", str(src)], capture_output=True, check=False)
                 if proc.returncode != 0 or not proc.stdout or proc.stdout[0] == 0:
+                    coverage["compileFailed"] += 1
                     continue
                 stem = f"{d.name}__O{o}__{src.stem}"
+                if stem in cases:
+                    coverage["duplicate"] += 1
+                    continue
                 (bc_dir / f"{stem}.bin").write_bytes(proc.stdout)
                 cases[stem] = (src.name, expected)
                 originals[stem] = src
     print(f"{len(cases)} bytecode cases, decompilers: {[t.name for t in tools]}, missing: {missing}", file=sys.stderr)
+
+    coverage["included"] = len(cases)
+    summary = ("Corpus coverage: {included}/{planned} cases included. Excluded by reference failure: "
+               "{referenceFailed}, compile failure: {compileFailed}, duplicate key: {duplicate}.").format(**coverage)
+    if not cases:
+        shutil.rmtree(work, ignore_errors=True)
+        print(summary, file=sys.stderr)
+        if args.md:
+            args.md.write_text(summary + "\n", "utf-8")
+        if args.json:
+            args.json.write_text(json.dumps({"coverage": coverage, "rows": {}, "totals": {}}, indent=1), "utf-8")
+        return 2
 
     # 2. decompile
     alts = []
@@ -189,6 +209,7 @@ def main(argv: list[str] | None = None) -> int:
         fn += f"\n\nbetter functions not swapped in, by reason: {why}"
     runs = "; ".join(f"{name}: " + ", ".join(f"{k} {v}" for k, v in sorted(c.items())) for name, c in status.items())
     md = "\n".join(lines) + "\n\n" + fn + "\n\ndecompiler runs: " + runs + "\n"
+    md += "\n" + summary + "\n"
     print(md)
     if args.diagnose:
         diag = diagnose(report, bc_dir, compiler, alts, chosen, behaved, originals)
@@ -197,7 +218,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.md:
         args.md.write_text(md, "utf-8")
     if args.json:
-        args.json.write_text(json.dumps({"rows": rows, "totals": totals}, indent=1), "utf-8")
+        args.json.write_text(json.dumps({"rows": rows, "totals": totals, "coverage": coverage}, indent=1), "utf-8")
     shutil.rmtree(work, ignore_errors=True)
     return 0
 
