@@ -121,6 +121,38 @@ def function(result, name):
     return next(f for f in result["functions"] if f["name"] == name)
 
 
+class BenchmarkCoverage(unittest.TestCase):
+    def test_dropped_cases_are_visible(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        import roundtrip_bench as bench
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("a", "b", "c"):
+                (root / (name + ".luau")).touch()
+            args = ["--bench-dir", tmp, "--bin", tmp, "--corpus", tmp, "--luau", "fake", "--luau-compile",
+                    "fake", "--json", str(root / "report.json"), "--md", str(root / "report.md")]
+            with patch.object(bench, "_load_bench") as loader, patch.object(bench.subprocess, "run") as compile_case:
+                harness = loader.return_value
+                harness.load_tools.return_value = ([SimpleNamespace(name="mock")], [])
+                harness.run_script.side_effect = [None, (1, b""), (0, b"")]
+                harness.run_tool.return_value = SimpleNamespace(produced=False, timed_out=True)
+                compile_case.side_effect = [SimpleNamespace(returncode=0, stdout=data) for data in (b"", b"ok")]
+                with patch.object(bench.rt, "score_folder", return_value={"scripts": [], "totals": {}}):
+                    self.assertEqual(bench.main(args), 0)
+                report = json.loads((root / "report.json").read_text())
+                self.assertEqual(report["coverage"], {"planned": 6, "included": 1, "referenceFailed": 4,
+                                                      "compileFailed": 1, "duplicate": 0})
+                self.assertIn("1/6", (root / "report.md").read_text())
+                harness.run_script.side_effect = [None] * 3
+                self.assertEqual(bench.main(args), 2)
+                empty = json.loads((root / "report.json").read_text())
+                self.assertEqual(empty["coverage"]["included"], 0)
+                self.assertEqual(empty["rows"], {})
+
+
 class Parse(unittest.TestCase):
     def test_upvalue_slots_become_what_the_parent_captured(self):
         def proto(index, flow, children=()):
@@ -230,6 +262,26 @@ class Compare(unittest.TestCase):
                 res = rt.compare(self.orig, load(name))
                 self.assertEqual(res["score"], 1.0)
                 self.assertEqual(res["counts"]["exact"], len(self.orig.protos))
+
+    def test_large_near_matches_never_round_to_exact(self):
+        def chunk(tokens, children=None):
+            main = rt.Proto(0, 0, 0, False, [], [], [], 1, None, tokens=tokens)
+            if children is None:
+                return rt.Chunk(6, 3, [main], 0)
+            main.children = [1]
+            child = rt.Proto(1, 0, 0, False, [], [], [], 2, None, tokens=children)
+            return rt.Chunk(6, 3, [main, child], 0)
+
+        prefix = ["nil"] * max(30000, rt.BIG_SEQUENCE + 1)
+        orig = chunk(prefix + ["not", "minus", "ret"])
+        self.assertEqual(rt.compare(orig, orig)["score"], rt.EXACT)
+        for tail in (["minus", "not", "ret"], ["not", "not", "ret"]):
+            result = rt.compare(orig, chunk(prefix + tail))
+            self.assertLess(result["functions"][0]["score"], rt.EXACT)
+            self.assertLess(result["score"], rt.EXACT)
+        result = rt.compare(chunk(prefix, ["not"]), chunk(prefix, ["minus"]))
+        self.assertEqual(result["functions"][0]["score"], rt.EXACT)
+        self.assertLess(result["score"], rt.EXACT)
 
     def test_inverted_condition_is_caught_in_the_right_function(self):
         res = rt.compare(self.orig, load("sample-inverted.bin"))
