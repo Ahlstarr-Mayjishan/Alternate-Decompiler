@@ -164,6 +164,15 @@ class Parse(unittest.TestCase):
         self.assertLess(score, rt.EXACT)
         self.assertEqual(detail["evidence"], "insufficient")
 
+    def test_unknown_capture_is_not_exact(self):
+        for captures in ({}, {0: (1, ["up:u0"])}, {0: (1, ["ref:?"])}):
+            p = rt.Proto(0, 0, 1, False, [], [], [], 1, None)
+            p.tokens, p.flow = ["uv"], ["uv@u0"]
+            rt._resolve_upvalues([p], captures)
+            score, detail = rt.score_pair(p, p)
+            self.assertLess(score, rt.EXACT)
+            self.assertEqual(detail["evidence"], "insufficient")
+
     def test_flow_keeps_operand_origins_but_not_registers(self):
         plain, renamed = load("sample.bin"), load("sample-renamed.bin")
         self.assertEqual([p.flow for p in plain.protos], [p.flow for p in renamed.protos])
@@ -510,6 +519,14 @@ class Ensemble(unittest.TestCase):
         self.assertEqual((export / "sources" / "abc.luau").read_bytes(), self.inverted, "input must not change")
 
 
+class UndeclaredLocals(unittest.TestCase):
+    def test_only_generated_names_new_to_the_candidate_count(self):
+        orig = ["gg:print", "imp:game.Players", "gg:v9"]
+        cand = ["gg:print", "gg:v2", "sg:u3", "imp:p1.Name", "gg:v9", "gg:Players", "imp:vector.create", "gg:value1"]
+        self.assertEqual(rt.undeclared_locals(orig, cand), ["p1", "u3", "v2"])
+        self.assertEqual(rt.undeclared_locals(orig, orig), [])
+
+
 @unittest.skipUnless(COMPILER, "luau-compile not found")
 class WithCompiler(unittest.TestCase):
     def test_check_source_round_trips(self):
@@ -646,6 +663,25 @@ class WithCompiler(unittest.TestCase):
         self.assertIn("1", example)
         self.assertEqual(rt.difference_kind(fa, fc)[0], "signature: upvalues")
         self.assertEqual(rt.difference_kind(fa, None)[0], "missing in the candidate")
+
+    def test_compare_names_a_local_used_out_of_its_scope(self):
+        orig_src = b"local function f()\n\tlocal n = 1\n\treturn function() return n + 1 end\nend\nreturn f\n"
+        good = b"local function v1()\n\tlocal v2 = 1\n\treturn function() return v2 + 1 end\nend\nreturn v1\n"
+        leaked = b"local function v1()\n\tdo local v2 = 1 end\n\treturn function() return v2 + 1 end\nend\nreturn v1\n"
+        binary, err = rt.compile_source(COMPILER, orig_src, 1)
+        self.assertIsNone(err)
+        orig = rt.parse(binary, roblox_encoded=False)
+        res = rt.pick(orig, COMPILER, [("good", good), ("leaky", leaked)])
+        self.assertEqual(res["best"], "good")
+        good_fns, leaky_fns = (c["functions"] for c in res["candidates"])
+        self.assertFalse(any(f.get("undeclared") for f in good_fns))
+        hit = [f for f in leaky_fns if f.get("undeclared")]
+        self.assertEqual([f["undeclared"] for f in hit], [["v2"]])
+        self.assertEqual(hit[0]["reason"], "undeclared-local")
+        cand, _ = rt.recompiled(orig, COMPILER, leaked)
+        index = hit[0]["index"]
+        self.assertEqual(rt.difference_kind(orig.protos[index], cand.protos[hit[0]["candidateIndex"]]),
+                         ("undeclared local", "v2"))  # fmt: skip
 
 
 if __name__ == "__main__":
