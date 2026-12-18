@@ -90,9 +90,11 @@ def main(argv: list[str] | None = None) -> int:
     cases: dict[str, tuple[str, tuple[int, bytes]]] = {}  # stem -> (file name to run as, expected)
     originals: dict[str, Path] = {}
     for d in args.corpus:
-        for src in sorted(path for path in d.glob("*.luau") if path.is_file()):
+        for src in sorted(d.glob("*.luau")):
             exp_dir = work / "expected" / d.name
             exp_dir.mkdir(parents=True, exist_ok=True)
+            if not src.is_file():
+                continue
             shutil.copy(src, exp_dir / src.name)
             expected = bench.run_script(args.luau, exp_dir, src.name, args.run_timeout)
             if expected is None or expected[0] != 0:
