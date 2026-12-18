@@ -536,6 +536,9 @@ def _tokens(
     next_cell = 0
 
     def origin(r: int) -> str:
+        # A closure may have changed the value since initialization.
+        if r in ref_cells:
+            return f"cell{ref_cells[r]}"
         v = values.get(r)
         if v is None:
             return "?"
@@ -594,6 +597,9 @@ def _tokens(
                     flow[-1] += f".select:{origin(a)}:{origin(b)}"
                     produced += 1
                     values[a] = ("w", produced)
+                elif b in ref_cells:
+                    # A copy observes the cell at this point in the value stream.
+                    values[a] = (f":cell{ref_cells[b]}", produced)
                 elif b in values:
                     values[a] = values[b]
                 else:
@@ -605,6 +611,10 @@ def _tokens(
                     flow.append(f"cellwrite@cell{ref_cells[a]}:{origin(b)}")
             elif op == OP["CLOSEUPVALS"]:
                 # A later local may reuse a register after its cell closes.
+                # RETURN can still consume the register after the close.
+                for r, cell in ref_cells.items():
+                    if r >= a:
+                        values[r] = (f":cell{cell}", produced)
                 ref_cells = {r: cell for r, cell in ref_cells.items() if r < a}
             elif op == OP["CAPTURE"]:
                 # LuauCaptureType: 0 value of register B, 1 reference to register B, 2 this function's upvalue B.
