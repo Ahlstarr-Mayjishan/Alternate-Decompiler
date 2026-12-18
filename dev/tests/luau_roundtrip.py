@@ -231,6 +231,26 @@ class Compare(unittest.TestCase):
                 self.assertEqual(res["score"], 1.0)
                 self.assertEqual(res["counts"]["exact"], len(self.orig.protos))
 
+    def test_large_near_matches_never_round_to_exact(self):
+        def chunk(tokens, children=None):
+            main = rt.Proto(0, 0, 0, False, [], [], [], 1, None, tokens=tokens)
+            if children is None:
+                return rt.Chunk(6, 3, [main], 0)
+            main.children = [1]
+            child = rt.Proto(1, 0, 0, False, [], [], [], 2, None, tokens=children)
+            return rt.Chunk(6, 3, [main, child], 0)
+
+        prefix = ["nil"] * max(30000, rt.BIG_SEQUENCE + 1)
+        orig = chunk(prefix + ["not", "minus", "ret"])
+        self.assertEqual(rt.compare(orig, orig)["score"], rt.EXACT)
+        for tail in (["minus", "not", "ret"], ["not", "not", "ret"]):
+            result = rt.compare(orig, chunk(prefix + tail))
+            self.assertLess(result["functions"][0]["score"], rt.EXACT)
+            self.assertLess(result["score"], rt.EXACT)
+        result = rt.compare(chunk(prefix, ["not"]), chunk(prefix, ["minus"]))
+        self.assertEqual(result["functions"][0]["score"], rt.EXACT)
+        self.assertLess(result["score"], rt.EXACT)
+
     def test_inverted_condition_is_caught_in_the_right_function(self):
         res = rt.compare(self.orig, load("sample-inverted.bin"))
         self.assertLess(res["score"], 1.0)
