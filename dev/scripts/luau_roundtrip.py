@@ -217,6 +217,9 @@ class Proto:
     name: str | None
     types: TypeInfo | None = None
     tokens: list[str] = field(default_factory=list)
+    # tokens plus, on each instruction's first token, where its register operands came from
+    # (see _tokens); the score compares these, so "return a" and "return b" differ
+    flow: list[str] = field(default_factory=list)
     upvalue_names: list[str] = field(default_factory=list)  # only with -g2 debug info
 
 
@@ -376,7 +379,7 @@ def parse(data: bytes, roblox_encoded: bool | None = None) -> Chunk:
     chunk = Chunk(version, types_version, protos, main)
     chunk.decode_key = _detect_key(chunk, roblox_encoded)
     for p in protos:
-        p.tokens = _tokens(p, chunk.decode_key, protos)
+        p.tokens, p.flow = _tokens(p, chunk.decode_key, protos)
     return chunk
 
 
@@ -410,8 +413,63 @@ def _const_token(c: object) -> str:
     return "k?"
 
 
-def _tokens(p: Proto, key: int, protos: list[Proto]) -> list[str]:
+# Register operands each instruction reads, and the registers it writes. Registers
+# themselves are dropped (equivalent sources allocate them differently); what is
+# kept is where each operand's value came from: parameter n ("p0"), or how many
+# writes ago it was produced ("3"). MOVE only copies, so an extra local alias
+# changes nothing. This tells "return a" from "return b" and "a - b" from "b - a",
+# which compile to the same instructions on different registers.
+_ARITH_REG = set(ARITH)
+_ARITH_K = {n + "K" for n in ARITH} | {"ANDK", "ORK"}
+
+
+def _reads(name: str, a: int, b: int, c: int, aux: int) -> range | tuple:
+    if name == "RETURN":
+        return range(a, a + b - 1) if b else (a,)
+    if name in ("CALL", "CALLFB"):
+        return range(a, a + b) if b else (a,)
+    if name in _ARITH_REG or name in ("AND", "OR", "GETTABLE"):
+        return (b, c)
+    if name in _ARITH_K or name in ("NOT", "MINUS", "LENGTH", "GETTABLEKS", "GETUDATAKS", "GETTABLEN",
+                                    "NAMECALL", "NAMECALLUDATA"):  # fmt: skip
+        return (b,)
+    if name in ("SUBRK", "DIVRK"):
+        return (c,)
+    if name == "CONCAT":
+        return range(b, c + 1)
+    if name in ("JUMPIF", "JUMPIFNOT", "SETGLOBAL", "SETUPVAL") or name.startswith("JUMPXEQK"):
+        return (a,)
+    if name in BRANCH:
+        return (a, aux & 0xFF)
+    if name in ("SETTABLEKS", "SETUDATAKS", "SETTABLEN"):
+        return (a, b)
+    if name == "SETTABLE":
+        return (a, b, c)
+    return ()
+
+
+def _writes(name: str, a: int, b: int, c: int, aux: int) -> range | tuple:
+    if name in NO_WRITE:
+        return ()
+    if name in ("CALL", "CALLFB"):
+        return range(a, a + c - 1) if c else (a,)
+    if name == "GETVARARGS":
+        return range(a, a + b - 1) if b else (a,)
+    return (a,)
+
+
+def _tokens(p: Proto, key: int, protos: list[Proto]) -> tuple[list[str], list[str]]:
     out: list[str] = []
+    flow: list[str] = []
+    values: dict[int, tuple[str, int]] = {r: ("p", r) for r in range(p.num_params)}
+    produced = 0
+
+    def origin(r: int) -> str:
+        v = values.get(r)
+        if v is None:
+            return "?"
+        return f"p{v[1]}" if v[0] == "p" else str(produced - v[1])
+
     code = p.code
     consts = p.consts
 
@@ -443,13 +501,20 @@ def _tokens(p: Proto, key: int, protos: list[Proto]) -> list[str]:
         if op >= len(OPS) or op in IGNORED_OPS:
             if op >= len(OPS):
                 out.append(f"op{op}")
+                flow.append(f"op{op}")
             elif op == OP["MOVE"]:
                 written[a] = pc
+                if b in values:
+                    values[a] = values[b]
+                else:
+                    values.pop(a, None)
             continue
         name = OPS[op]
         d = struct.unpack("<h", struct.pack("<H", (w >> 16) & 0xFFFF))[0]
         if (name == "JUMP" and d == 0) or (name == "JUMPX" and (w >> 8) == 0):
             continue  # jump to the next instruction: a `continue` at the end of a loop body does nothing
+        start = len(out)
+        source = "@" + ".".join(origin(r) for r in _reads(name, a, b, c, aux))
         if name == "LOADB":
             out.append(f"b:{'true' if b else 'false'}")
         elif name == "LOADN":
@@ -507,7 +572,22 @@ def _tokens(p: Proto, key: int, protos: list[Proto]) -> list[str]:
             out.append(name.lower())
         if name not in NO_WRITE:
             written[a] = pc
-    return out
+        if len(out) > start:
+            flow.extend(t + (source if n == 0 and source != "@" else "") for n, t in enumerate(out[start:]))
+        self_value = values.get(b) if name in ("NAMECALL", "NAMECALLUDATA") else None
+        targets = _writes(name, a, b, c, aux)
+        if name.startswith("FORGPREP"):
+            # the loop body sits between FORGPREP and the FORGLOOP it jumps to, whose AUX
+            # holds the number of loop variables; they are written at A+3.. before the body runs
+            loop = pc + 1 + d
+            count = code[loop + 1] & 0xFF if 0 <= loop + 1 < n and ((code[loop] & 0xFF) * key) & 0xFF == OP["FORGLOOP"] else 0
+            targets = range(a + 3, a + 3 + count)
+        for r in targets:
+            produced += 1
+            values[r] = ("w", produced)
+        if self_value is not None:
+            values[a + 1] = self_value  # NAMECALL also copies the object into A+1 as self
+    return out, flow
 
 
 # --------------------------------------------------------------------------- scoring
@@ -544,7 +624,7 @@ def score_pair(orig: Proto, cand: Proto) -> tuple[float, dict]:
         len(orig.children) == len(cand.children),
     ]
     sig = sum(sig_parts) / len(sig_parts)
-    seq = _seq_ratio(orig.tokens, cand.tokens)
+    seq = _seq_ratio(orig.flow or orig.tokens, cand.flow or cand.tokens)
     const = _multiset_jaccard(_consts(orig.tokens), _consts(cand.tokens))
     detail = {"signature": round(sig, 4), "sequence": round(seq, 4), "constants": round(const, 4)}
     weights = [(sig, 0.2), (seq, 0.6), (const, 0.2)]
@@ -1164,7 +1244,7 @@ def recompiled(orig: Chunk, compiler: Path, source: bytes) -> tuple[Chunk | None
 
 
 def _token_kind(token: str) -> str:
-    return token.split(":", 1)[0]
+    return token.split("@", 1)[0].split(":", 1)[0]
 
 
 def difference_kind(op: Proto, cp: Proto | None) -> tuple[str, str]:
@@ -1183,9 +1263,9 @@ def difference_kind(op: Proto, cp: Proto | None) -> tuple[str, str]:
     ]
     if sig:
         return "signature: " + "+".join(sig), f"upvalues {op.nups}->{cp.nups}, children {len(op.children)}->{len(cp.children)}"
-    if op.tokens == cp.tokens:
+    if op.flow == cp.flow:
         return "types only", ""
-    sm = difflib.SequenceMatcher(None, op.tokens, cp.tokens, autojunk=False)
+    sm = difflib.SequenceMatcher(None, op.flow, cp.flow, autojunk=False)
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
         if tag == "equal":
             continue

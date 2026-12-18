@@ -33,6 +33,42 @@ except rt.CompilerMissing:
     COMPILER = None
 
 
+# Small mutation set for the scorer itself: (what changed, original, other source, same behaviour?).
+# A wrong source scoring exact is a false acceptance; a same-behaviour source below exact is a false alarm.
+MUTATIONS = [
+    ("return a -> b", "local function f(a, b) return a end\nreturn f\n", "local function f(a, b) return b end\nreturn f\n", False),
+    ("a - b -> b - a", "local function f(a, b) return a - b end\nreturn f\n", "local function f(a, b) return b - a end\nreturn f\n", False),
+    ("a / b -> b / a", "local function f(a, b) return a / b end\nreturn f\n", "local function f(a, b) return b / a end\nreturn f\n", False),
+    ("a < b -> a <= b", "local function f(a, b) if a < b then return 1 end return 2 end\nreturn f\n",
+     "local function f(a, b) if a <= b then return 1 end return 2 end\nreturn f\n", False),
+    ("return a, b -> b, a", "local function f(a, b) return a, b end\nreturn f\n", "local function f(a, b) return b, a end\nreturn f\n", False),
+    ("and -> or", "local function f(a, b) return a and b end\nreturn f\n", "local function f(a, b) return a or b end\nreturn f\n", False),
+    ("t.Value = a -> b", "local function f(t, a, b) t.Value = a end\nreturn f\n", "local function f(t, a, b) t.Value = b end\nreturn f\n", False),
+    ("g(a, b) -> g(b, a)", "local function f(a, b) return g(a, b) end\nreturn f\n", "local function f(a, b) return g(b, a) end\nreturn f\n", False),
+    ("rename parameters", "local function f(a, b) return a - b end\nreturn f\n", "local function f(x, y) return x - y end\nreturn f\n", True),
+    ("extra local", "local function f(a, b) return a - b end\nreturn f\n", "local function f(a, b) local r = a - b return r end\nreturn f\n", True),
+    ("local alias", "local function f(t) return t.Value end\nreturn f\n", "local function f(t) local o = t return o.Value end\nreturn f\n", True),
+    ("rename locals", "local function f(t) local n = #t return n * 2, n end\nreturn f\n",
+     "local function f(p1) local v1 = #p1 return v1 * 2, v1 end\nreturn f\n", True),
+]  # fmt: skip
+
+
+def false_acceptance(module, compiler):
+    """Run MUTATIONS through ``module``'s scorer: wrong sources scored exact, same-behaviour ones not."""
+    accepted, alarms = [], []
+    for what, orig_src, other, same in MUTATIONS:
+        binary, err = module.compile_source(compiler, orig_src.encode(), 1)
+        assert err is None, (what, err)
+        score = module.check_source(module.parse(binary, roblox_encoded=False), compiler, other.encode())["score"]
+        if not same and score >= module.EXACT:
+            accepted.append(what)
+        if same and score < module.EXACT:
+            alarms.append(f"{what} ({score})")
+    wrong = sum(1 for m in MUTATIONS if not m[3])
+    return {"falseAcceptance": f"{len(accepted)}/{wrong}", "accepted": accepted,
+            "falseAlarm": f"{len(alarms)}/{len(MUTATIONS) - wrong}", "alarms": alarms}  # fmt: skip
+
+
 def load(name, encoded=False):
     return rt.parse((FIX / name).read_bytes(), roblox_encoded=encoded)
 
@@ -58,6 +94,14 @@ def function(result, name):
 
 
 class Parse(unittest.TestCase):
+    def test_flow_keeps_operand_origins_but_not_registers(self):
+        plain, renamed = load("sample.bin"), load("sample-renamed.bin")
+        self.assertEqual([p.flow for p in plain.protos], [p.flow for p in renamed.protos])
+        damage = plain.protos[0]
+        self.assertEqual(len(damage.flow), len(damage.tokens))
+        self.assertIn("gk:Health@p0", damage.flow)  # hum.Health reads parameter 0
+        self.assertEqual(damage.flow[-1], "ret@0")  # returns the value just read
+
     def test_tokens_keep_names_and_constants_not_registers(self):
         c = load("sample.bin")
         self.assertEqual(c.version, 14)
@@ -510,6 +554,12 @@ class WithCompiler(unittest.TestCase):
         orig = rt.parse(binary, roblox_encoded=False)
         self.assertTrue(rt.layout_problem(orig, COMPILER, b"local f = function() if x then end").startswith("spans"))
         self.assertTrue(rt.layout_problem(orig, COMPILER, b"local x = (\n").startswith(("spans", "compile")))
+
+    def test_scorer_rejects_wrong_dataflow_and_keeps_renames(self):
+        result = false_acceptance(rt, COMPILER)
+        print("\nmutation check:", json.dumps(result), file=sys.stderr)
+        self.assertEqual(result["accepted"], [])
+        self.assertEqual(result["alarms"], [])
 
     def test_difference_kind_names_the_first_difference(self):
         def chunk(src):
