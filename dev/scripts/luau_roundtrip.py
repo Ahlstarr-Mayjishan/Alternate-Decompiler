@@ -598,8 +598,9 @@ def _tokens(
                     produced += 1
                     values[a] = ("w", produced)
                 elif b in ref_cells:
-                    # A copy observes the cell at this point in the value stream.
-                    values[a] = (f":cell{ref_cells[b]}", produced)
+                    # Void calls and parent MOVEs can mutate a cell without
+                    # producing a value. Include their normalized position.
+                    values[a] = (f":cell{ref_cells[b]}:at{len(flow)}", produced)
                 elif b in values:
                     values[a] = values[b]
                 else:
@@ -614,7 +615,7 @@ def _tokens(
                 # RETURN can still consume the register after the close.
                 for r, cell in ref_cells.items():
                     if r >= a:
-                        values[r] = (f":cell{cell}", produced)
+                        values[r] = (f":cell{cell}:at{len(flow)}", produced)
                 ref_cells = {r: cell for r, cell in ref_cells.items() if r < a}
             elif op == OP["CAPTURE"]:
                 # LuauCaptureType: 0 value of register B, 1 reference to register B, 2 this function's upvalue B.

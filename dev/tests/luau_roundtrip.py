@@ -36,6 +36,10 @@ except rt.CompilerMissing:
 # Small mutation set for the scorer itself: (what changed, original, other source, same behaviour?).
 # A wrong source scoring exact is a false acceptance; a same-behaviour source below exact is a false alarm.
 MUTATIONS = [
+    ("snapshot before void call", "return function(x,z) local a=x local function w(t) a=t end local r=a w(z) return r end",
+     "return function(x,z) local a=x local function w(t) a=t end w(z) local r=a return r end", False),
+    ("snapshot before parent move", "return function(x,z) local a=x local function w(t) a=t end local r=a a=z return r end",
+     "return function(x,z) local a=x local function w(t) a=t end a=z local r=a return r end", False),
     ("read after captured write", "return function(x,z) local a,b=x,x local function w(t) a=t end local function v(t) b=t end w(z) return a,v end",
      "return function(x,z) local a,b=x,x local function w(t) a=t end local function v(t) b=t end w(z) return b,v end", False),
     ("conditional copy vs unconditional source", "local function f(a,b,c) if a then b=c end return b end return f",
