@@ -532,6 +532,8 @@ def _tokens(
     values: dict[int, tuple[str, int]] = {r: ("p", r) for r in range(p.num_params)}
     produced = 0
     conditional_move = -1
+    ref_cells: dict[int, int] = {}
+    next_cell = 0
 
     def origin(r: int) -> str:
         v = values.get(r)
@@ -596,18 +598,28 @@ def _tokens(
                     values[a] = values[b]
                 else:
                     values.pop(a, None)
+            elif op == OP["CLOSEUPVALS"]:
+                # A later local may reuse a register after its cell closes.
+                ref_cells = {r: cell for r, cell in ref_cells.items() if r < a}
             elif op == OP["CAPTURE"]:
                 # LuauCaptureType: 0 value of register B, 1 reference to register B, 2 this function's upvalue B.
                 # Where the value came from belongs to this function, so it goes on the closure token here;
                 # the child only learns the capture kind and slot (its own body decides how slots are used).
                 kind = {0: "val", 1: "ref"}.get(a)
                 where = origin(b) if kind else f"u{b}" if a == 2 else "?"
+                if kind == "ref":
+                    # Equal initial values can belong to independent mutable cells.
+                    # Number by first capture so register allocation is irrelevant.
+                    if b not in ref_cells:
+                        ref_cells[b] = next_cell
+                        next_cell += 1
+                    where += f":cell{ref_cells[b]}"
                 if closure_flow is not None:
                     flow[closure_flow] += ("." if "@" in flow[closure_flow] else "@") + f"c={kind or 'up'}:{where}"
                 if closure_child is not None and captures is not None:
                     slots = captures[closure_child][1]
                     if kind:
-                        slots.append(f"{kind}{len(slots)}" + (":?" if where == "?" else ""))
+                        slots.append(f"{kind}{len(slots)}" + (":?" if where.startswith("?") else ""))
                     else:
                         slots.append(f"up:u{b}" if a == 2 else "?")
             continue
