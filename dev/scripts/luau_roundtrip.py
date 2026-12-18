@@ -217,6 +217,10 @@ class Proto:
     name: str | None
     types: TypeInfo | None = None
     tokens: list[str] = field(default_factory=list)
+    # tokens plus, on each instruction's first token, where its register operands came from
+    # (see _tokens); the score compares these, so "return a" and "return b" differ
+    flow: list[str] = field(default_factory=list)
+    unproven: list[str] = field(default_factory=list)  # why flow cannot prove this function exact
     upvalue_names: list[str] = field(default_factory=list)  # only with -g2 debug info
 
 
@@ -375,9 +379,51 @@ def parse(data: bytes, roblox_encoded: bool | None = None) -> Chunk:
         raise DecodeError("main function index out of range")
     chunk = Chunk(version, types_version, protos, main)
     chunk.decode_key = _detect_key(chunk, roblox_encoded)
+    captures: dict[int, tuple[int, list[str]]] = {}
     for p in protos:
-        p.tokens = _tokens(p, chunk.decode_key, protos)
+        p.tokens, p.flow = _tokens(p, chunk.decode_key, protos, captures)
+    _resolve_upvalues(protos, captures)
     return chunk
+
+
+_UPVALUE_SLOT = re.compile(r"(?<=[@.])u(\d+)(?=\.|$)")
+
+
+def _resolve_upvalues(protos: list[Proto], captures: dict[int, tuple[int, list[str]]]) -> None:
+    """Replace upvalue slot numbers in ``flow`` with what the parent captured into that slot.
+
+    A slot number alone says nothing: slots are numbered by first use inside the
+    function, so "return x" and "return y" both read slot 0 when each is the only
+    capture. What tells them apart is the parent's CAPTURE: the capture kind (by
+    value, by reference, or one of the parent's own upvalues) and the slot. Which
+    value went in is on the parent's closure token, so it is judged in the parent:
+    a distance measured over the parent's code says nothing about the closure.
+    """
+    memo: dict[tuple[int, int], str] = {}
+
+    def describe(index: int, slot: int, depth: int = 0) -> str:
+        if (index, slot) in memo:
+            return memo[(index, slot)]
+        parent, slots = captures.get(index, (None, []))
+        text = slots[slot] if slot < len(slots) else "?"
+        if text.startswith("up:u"):
+            if parent is None or depth >= 50:
+                return "?"
+            text = "up:" + describe(parent, int(text[4:]), depth + 1)
+        memo[(index, slot)] = text
+        return text
+
+    def resolve_slot(p: Proto, match: re.Match) -> str:
+        value = describe(p.index, int(match.group(1)))
+        if "?" in value and not p.unproven:
+            p.unproven.append("unknown upvalue capture")
+        return "{" + value + "}"
+
+    for p in protos:
+        for i, token in enumerate(p.flow):
+            if "@" in token and "u" in token:
+                head, _, operands = token.partition("@")
+                p.flow[i] = head + _UPVALUE_SLOT.sub(lambda m, proto=p: resolve_slot(proto, m), "@" + operands)
 
 
 def _ends_with_return(code: list[int], key: int) -> bool:
@@ -410,8 +456,72 @@ def _const_token(c: object) -> str:
     return "k?"
 
 
-def _tokens(p: Proto, key: int, protos: list[Proto]) -> list[str]:
+# Register operands each instruction reads, and the registers it writes. Registers
+# themselves are dropped (equivalent sources allocate them differently); what is
+# kept is where each operand's value came from: parameter n ("p0"), or how many
+# writes ago it was produced ("3"). MOVE only copies, so an extra local alias
+# changes nothing. This tells "return a" from "return b" and "a - b" from "b - a",
+# which compile to the same instructions on different registers.
+_ARITH_REG = set(ARITH)
+_ARITH_K = {n + "K" for n in ARITH} | {"ANDK", "ORK"}
+
+
+def _reads(name: str, a: int, b: int, c: int, aux: int) -> range | tuple:
+    if name == "RETURN":
+        return range(a, a + b - 1) if b else (a,)
+    if name in ("CALL", "CALLFB"):
+        return range(a, a + b) if b else (a,)
+    if name in _ARITH_REG or name in ("AND", "OR", "GETTABLE"):
+        return (b, c)
+    if name in _ARITH_K or name in ("NOT", "MINUS", "LENGTH", "GETTABLEKS", "GETUDATAKS", "GETTABLEN",
+                                    "NAMECALL", "NAMECALLUDATA"):  # fmt: skip
+        return (b,)
+    if name in ("SUBRK", "DIVRK"):
+        return (c,)
+    if name == "CONCAT":
+        return range(b, c + 1)
+    if name in ("JUMPIF", "JUMPIFNOT", "SETGLOBAL", "SETUPVAL") or name.startswith("JUMPXEQK"):
+        return (a,)
+    if name in BRANCH:
+        return (a, aux & 0xFF)
+    if name in ("SETTABLEKS", "SETUDATAKS", "SETTABLEN"):
+        return (a, b)
+    if name == "SETTABLE":
+        return (a, b, c)
+    if name == "SETLIST":
+        return (a, *range(b, b + c - 1)) if c else (a, b)
+    return ()
+
+
+def _writes(name: str, a: int, b: int, c: int, aux: int) -> range | tuple:
+    if name in NO_WRITE:
+        return ()
+    if name in ("CALL", "CALLFB"):
+        return range(a, a + c - 1) if c else (a,)
+    if name == "GETVARARGS":
+        return range(a, a + b - 1) if b else (a,)
+    return (a,)
+
+
+def _tokens(
+    p: Proto, key: int, protos: list[Proto], captures: dict[int, tuple[int, list[str]]] | None = None
+) -> tuple[list[str], list[str]]:
+    """Tokens and flow for ``p``. What each closure it creates captures goes into ``captures``
+    (child proto -> (this proto, one entry per upvalue slot)); see _resolve_upvalues."""
     out: list[str] = []
+    flow: list[str] = []
+    closure_child: int | None = None  # the closure the following CAPTURE instructions belong to
+    closure_flow: int | None = None  # its NEWCLOSURE/DUPCLOSURE flow token, which lists what is captured
+    top: int | None = None  # first register of the last "values up to the stack top" (CALL C=0, GETVARARGS B=0)
+    values: dict[int, tuple[str, int]] = {r: ("p", r) for r in range(p.num_params)}
+    produced = 0
+
+    def origin(r: int) -> str:
+        v = values.get(r)
+        if v is None:
+            return "?"
+        return f"p{v[1]}" if v[0] == "p" else str(produced - v[1])
+
     code = p.code
     consts = p.consts
 
@@ -443,13 +553,60 @@ def _tokens(p: Proto, key: int, protos: list[Proto]) -> list[str]:
         if op >= len(OPS) or op in IGNORED_OPS:
             if op >= len(OPS):
                 out.append(f"op{op}")
+                flow.append(f"op{op}")
             elif op == OP["MOVE"]:
                 written[a] = pc
+                if b in values:
+                    values[a] = values[b]
+                else:
+                    values.pop(a, None)
+            elif op == OP["CAPTURE"]:
+                # LuauCaptureType: 0 value of register B, 1 reference to register B, 2 this function's upvalue B.
+                # Where the value came from belongs to this function, so it goes on the closure token here;
+                # the child only learns the capture kind and slot (its own body decides how slots are used).
+                kind = {0: "val", 1: "ref"}.get(a)
+                where = origin(b) if kind else f"u{b}" if a == 2 else "?"
+                if closure_flow is not None:
+                    flow[closure_flow] += ("." if "@" in flow[closure_flow] else "@") + f"c={kind or 'up'}:{where}"
+                if closure_child is not None and captures is not None:
+                    slots = captures[closure_child][1]
+                    if kind:
+                        slots.append(f"{kind}{len(slots)}" + (":?" if where == "?" else ""))
+                    else:
+                        slots.append(f"up:u{b}" if a == 2 else "?")
             continue
         name = OPS[op]
         d = struct.unpack("<h", struct.pack("<H", (w >> 16) & 0xFFFF))[0]
         if (name == "JUMP" and d == 0) or (name == "JUMPX" and (w >> 8) == 0):
             continue  # jump to the next instruction: a `continue` at the end of a loop body does nothing
+        start = len(out)
+        parts = [origin(r) for r in _reads(name, a, b, c, aux)]
+        tail = (name == "SETLIST" and c == 0) or (name in ("RETURN", "CALL", "CALLFB") and b == 0)
+        if tail:
+            # Values run to the stack top: fixed ones from the base register, then whatever the
+            # last open call or ... produced. Without that producer the values are not known.
+            base = b if name == "SETLIST" else a
+            if top is not None and top >= base:
+                parts = ([origin(a)] if name == "SETLIST" else []) + [origin(r) for r in range(base, top + 1)]
+                parts.append("*")
+            else:
+                parts.append("*?")
+                p.unproven.append(f"{name.lower()} up to the stack top without a known start")
+            top = None
+        if name in ("GETUPVAL", "SETUPVAL"):
+            parts.append(f"u{b}")  # replaced by what the parent captured into slot B (_resolve_upvalues)
+        elif name == "SETLIST":
+            parts.append(f"i{aux}")  # first array index written
+        source = "@" + ".".join(parts)
+        if name in ("NEWCLOSURE", "DUPCLOSURE"):
+            child = None
+            if name == "NEWCLOSURE" and 0 <= d < len(p.children):
+                child = p.children[d]
+            elif name == "DUPCLOSURE" and 0 <= d < len(consts) and isinstance(consts[d], tuple) and consts[d][0] == "closure":
+                child = consts[d][1]
+            closure_child = child if isinstance(child, int) and 0 <= child < len(protos) else None
+            if closure_child is not None and captures is not None:
+                captures[closure_child] = (p.index, [])
         if name == "LOADB":
             out.append(f"b:{'true' if b else 'false'}")
         elif name == "LOADN":
@@ -507,7 +664,25 @@ def _tokens(p: Proto, key: int, protos: list[Proto]) -> list[str]:
             out.append(name.lower())
         if name not in NO_WRITE:
             written[a] = pc
-    return out
+        closure_flow = len(flow) if name in ("NEWCLOSURE", "DUPCLOSURE") and len(out) > start else None
+        if len(out) > start:
+            flow.extend(t + (source if n == 0 and source != "@" else "") for n, t in enumerate(out[start:]))
+        self_value = values.get(b) if name in ("NAMECALL", "NAMECALLUDATA") else None
+        targets = _writes(name, a, b, c, aux)
+        if name.startswith("FORGPREP"):
+            # the loop body sits between FORGPREP and the FORGLOOP it jumps to, whose AUX
+            # holds the number of loop variables; they are written at A+3.. before the body runs
+            loop = pc + 1 + d
+            count = code[loop + 1] & 0xFF if 0 <= loop + 1 < n and ((code[loop] & 0xFF) * key) & 0xFF == OP["FORGLOOP"] else 0
+            targets = range(a + 3, a + 3 + count)
+        for r in targets:
+            produced += 1
+            values[r] = ("w", produced)
+        if (name in ("CALL", "CALLFB") and c == 0) or (name == "GETVARARGS" and b == 0):
+            top = a
+        if self_value is not None:
+            values[a + 1] = self_value  # NAMECALL also copies the object into A+1 as self
+    return out, flow
 
 
 # --------------------------------------------------------------------------- scoring
@@ -544,7 +719,7 @@ def score_pair(orig: Proto, cand: Proto) -> tuple[float, dict]:
         len(orig.children) == len(cand.children),
     ]
     sig = sum(sig_parts) / len(sig_parts)
-    seq = _seq_ratio(orig.tokens, cand.tokens)
+    seq = _seq_ratio(orig.flow or orig.tokens, cand.flow or cand.tokens)
     const = _multiset_jaccard(_consts(orig.tokens), _consts(cand.tokens))
     detail = {"signature": round(sig, 4), "sequence": round(seq, 4), "constants": round(const, 4)}
     weights = [(sig, 0.2), (seq, 0.6), (const, 0.2)]
@@ -555,6 +730,10 @@ def score_pair(orig: Proto, cand: Proto) -> tuple[float, dict]:
     total = sum(v * w for v, w in weights) / sum(w for _, w in weights)
     if sig == 1.0 and seq == 1.0 and const == 1.0:
         total = 1.0
+    if orig.unproven or cand.unproven:
+        # matching tokens are not evidence here (see Proto.unproven): never report exact
+        detail["evidence"] = "insufficient"
+        total = min(total, 0.9999)
     return total, detail
 
 
@@ -650,6 +829,8 @@ def compare(orig: Chunk, cand: Chunk) -> dict:
         cp = cand.protos[ci]
         total, detail = score_pair(op, cp)
         record.update(score=round(total, 4), candidateLine=cp.line, candidateIndex=ci, **detail)
+        if detail.get("evidence") == "insufficient":
+            record["reason"] = "insufficient-evidence"
         leaked = undeclared_locals(op.tokens, cp.tokens)
         if leaked:
             record.update(reason="undeclared-local", undeclared=leaked)
@@ -1188,7 +1369,7 @@ def recompiled(orig: Chunk, compiler: Path, source: bytes) -> tuple[Chunk | None
 
 
 def _token_kind(token: str) -> str:
-    return token.split(":", 1)[0]
+    return token.split("@", 1)[0].split(":", 1)[0]
 
 
 def difference_kind(op: Proto, cp: Proto | None) -> tuple[str, str]:
@@ -1210,9 +1391,9 @@ def difference_kind(op: Proto, cp: Proto | None) -> tuple[str, str]:
     ]
     if sig:
         return "signature: " + "+".join(sig), f"upvalues {op.nups}->{cp.nups}, children {len(op.children)}->{len(cp.children)}"
-    if op.tokens == cp.tokens:
+    if op.flow == cp.flow:
         return "types only", ""
-    sm = difflib.SequenceMatcher(None, op.tokens, cp.tokens, autojunk=False)
+    sm = difflib.SequenceMatcher(None, op.flow, cp.flow, autojunk=False)
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
         if tag == "equal":
             continue

@@ -33,6 +33,70 @@ except rt.CompilerMissing:
     COMPILER = None
 
 
+# Small mutation set for the scorer itself: (what changed, original, other source, same behaviour?).
+# A wrong source scoring exact is a false acceptance; a same-behaviour source below exact is a false alarm.
+MUTATIONS = [
+    ("return a -> b", "local function f(a, b) return a end\nreturn f\n", "local function f(a, b) return b end\nreturn f\n", False),
+    ("a - b -> b - a", "local function f(a, b) return a - b end\nreturn f\n", "local function f(a, b) return b - a end\nreturn f\n", False),
+    ("a / b -> b / a", "local function f(a, b) return a / b end\nreturn f\n", "local function f(a, b) return b / a end\nreturn f\n", False),
+    ("a < b -> a <= b", "local function f(a, b) if a < b then return 1 end return 2 end\nreturn f\n",
+     "local function f(a, b) if a <= b then return 1 end return 2 end\nreturn f\n", False),
+    ("return a, b -> b, a", "local function f(a, b) return a, b end\nreturn f\n", "local function f(a, b) return b, a end\nreturn f\n", False),
+    ("and -> or", "local function f(a, b) return a and b end\nreturn f\n", "local function f(a, b) return a or b end\nreturn f\n", False),
+    ("t.Value = a -> b", "local function f(t, a, b) t.Value = a end\nreturn f\n", "local function f(t, a, b) t.Value = b end\nreturn f\n", False),
+    ("g(a, b) -> g(b, a)", "local function f(a, b) return g(a, b) end\nreturn f\n", "local function f(a, b) return g(b, a) end\nreturn f\n", False),
+    ("{a} -> {b}", "local function f(a, b) return {a} end\nreturn f\n", "local function f(a, b) return {b} end\nreturn f\n", False),
+    ("{a, b} -> {b, a}", "local function f(a, b) return {a, b} end\nreturn f\n", "local function f(a, b) return {b, a} end\nreturn f\n", False),
+    ("{a, g()} -> {b, g()}", "local function f(a, b) return {a, g()} end\nreturn f\n",
+     "local function f(a, b) return {b, g()} end\nreturn f\n", False),
+    ("{g()} -> {(g())}", "local function f() return {g()} end\nreturn f\n", "local function f() return {(g())} end\nreturn f\n", False),
+    ("upvalue a -> b", "local function f(a, b) return function() return a end end\nreturn f\n",
+     "local function f(a, b) return function() return b end end\nreturn f\n", False),
+    ("upvalues a, b -> b, a", "local function f(a, b) return function() return a, b end end\nreturn f\n",
+     "local function f(a, b) return function() return b, a end end\nreturn f\n", False),
+    ("set upvalue a -> b", "local function f(a, b) return function(v) a = v end, function() return a, b end end\nreturn f\n",
+     "local function f(a, b) return function(v) b = v end, function() return a, b end end\nreturn f\n", False),
+    ("nested upvalue a -> b", "local function f(a, b) return function() return function() return a end end end\nreturn f\n",
+     "local function f(a, b) return function() return function() return b end end end\nreturn f\n", False),
+    ("{a, a, ...} -> {a, b, ...}", "local function f(a, b, ...) return {a, a, ...} end\nreturn f\n",
+     "local function f(a, b, ...) return {a, b, ...} end\nreturn f\n", False),
+    ("return a, g() -> b, g()", "local function f(a, b) return a, g() end\nreturn f\n",
+     "local function f(a, b) return b, g() end\nreturn f\n", False),
+    ("g(a, ...) -> g(b, ...)", "local function f(a, b, ...) return g(a, ...) end\nreturn f\n",
+     "local function f(a, b, ...) return g(b, ...) end\nreturn f\n", False),
+    ("rename with ...", "local function f(a, b, ...) return {a, b, ...}, g(a, ...) end\nreturn f\n",
+     "local function f(x, y, ...) return {x, y, ...}, g(x, ...) end\nreturn f\n", True),
+    ("upvalues a, b, a -> a, b, b", "local function f(a, b) return function() return a, b, a end end\nreturn f\n",
+     "local function f(a, b) return function() return a, b, b end end\nreturn f\n", False),
+    ("rename table values", "local function f(a, b) return {a, b} end\nreturn f\n", "local function f(x, y) return {x, y} end\nreturn f\n", True),
+    ("rename upvalues", "local function f(a, b) return function() return a, b end end\nreturn f\n",
+     "local function f(x, y) return function() return x, y end end\nreturn f\n", True),
+    ("upvalue through an alias", "local function f(a) return function() return a end end\nreturn f\n",
+     "local function f(a) local c = a return function() return c end end\nreturn f\n", True),
+    ("rename parameters", "local function f(a, b) return a - b end\nreturn f\n", "local function f(x, y) return x - y end\nreturn f\n", True),
+    ("extra local", "local function f(a, b) return a - b end\nreturn f\n", "local function f(a, b) local r = a - b return r end\nreturn f\n", True),
+    ("local alias", "local function f(t) return t.Value end\nreturn f\n", "local function f(t) local o = t return o.Value end\nreturn f\n", True),
+    ("rename locals", "local function f(t) local n = #t return n * 2, n end\nreturn f\n",
+     "local function f(p1) local v1 = #p1 return v1 * 2, v1 end\nreturn f\n", True),
+]  # fmt: skip
+
+
+def false_acceptance(module, compiler):
+    """Run MUTATIONS through ``module``'s scorer: wrong sources scored exact, same-behaviour ones not."""
+    accepted, alarms = [], []
+    for what, orig_src, other, same in MUTATIONS:
+        binary, err = module.compile_source(compiler, orig_src.encode(), 1)
+        assert err is None, (what, err)
+        score = module.check_source(module.parse(binary, roblox_encoded=False), compiler, other.encode())["score"]
+        if not same and score >= module.EXACT:
+            accepted.append(what)
+        if same and score < module.EXACT:
+            alarms.append(f"{what} ({score})")
+    wrong = sum(1 for m in MUTATIONS if not m[3])
+    return {"falseAcceptance": f"{len(accepted)}/{wrong}", "accepted": accepted,
+            "falseAlarm": f"{len(alarms)}/{len(MUTATIONS) - wrong}", "alarms": alarms}  # fmt: skip
+
+
 def load(name, encoded=False):
     return rt.parse((FIX / name).read_bytes(), roblox_encoded=encoded)
 
@@ -58,6 +122,67 @@ def function(result, name):
 
 
 class Parse(unittest.TestCase):
+    def test_upvalue_slots_become_what_the_parent_captured(self):
+        def proto(index, flow, children=()):
+            p = rt.Proto(index, 0, 0, False, [], [], list(children), 1, None)
+            p.flow = list(flow)
+            return p
+
+        def resolve(caps):
+            protos = [proto(0, ["uv@u0", "ret@0"]), proto(1, ["uv@u0", "suv@0.u1"]), proto(2, ["closure"], [1, 0])]
+            rt._resolve_upvalues(protos, caps)
+            return [p.flow for p in protos]
+
+        got = resolve({1: (2, ["val:p0", "ref:3"]), 0: (1, ["up:u1"])})
+        self.assertEqual(got[1], ["uv@{val:p0}", "suv@0.{ref:3}"])
+        self.assertEqual(got[0][0], "uv@{up:ref:3}")  # slot 0 of the inner function is the parent's slot 1
+        other = resolve({1: (2, ["val:p1", "ref:3"]), 0: (1, ["up:u1"])})
+        self.assertNotEqual(got[1], other[1], "same slot, different capture: not the same value")
+        self.assertEqual(resolve({})[1][0], "uv@{?}")
+
+    def test_values_up_to_the_stack_top_keep_the_fixed_ones_before_them(self):
+        def ins(name, a=0, b=0, c=0):
+            return rt.OP[name] | a << 8 | b << 16 | c << 24
+
+        def proto(code):
+            p = rt.Proto(0, 2, 0, True, code, [], [], 1, None)
+            p.tokens, p.flow = rt._tokens(p, 1, [p])
+            return p
+
+        def table(second, varargs=True):
+            # {a, <second>, ...}: NEWTABLE R2; MOVE R3 R0; MOVE R4 R<second>; GETVARARGS R5 B=0;
+            # SETLIST R2 R3 C=0 AUX=1; RETURN R2 1
+            code = [ins("NEWTABLE", 2), 0, ins("MOVE", 3, 0), ins("MOVE", 4, second)]
+            code += [ins("GETVARARGS", 5, 0)] if varargs else []
+            return proto(code + [ins("SETLIST", 2, 3, 0), 1, ins("RETURN", 2, 2)])
+
+        same, other = table(0), table(1)
+        self.assertEqual(same.unproven, [])
+        self.assertLess(rt.score_pair(same, other)[0], rt.CLOSE, "{a, a, ...} is not {a, b, ...}")
+        self.assertEqual(rt.score_pair(same, table(0))[0], rt.EXACT)
+        blind = table(0, varargs=False)  # SETLIST C=0 with nothing that set the stack top
+        self.assertTrue(blind.unproven)
+        score, detail = rt.score_pair(blind, table(0, varargs=False))
+        self.assertLess(score, rt.EXACT)
+        self.assertEqual(detail["evidence"], "insufficient")
+
+    def test_unknown_capture_is_not_exact(self):
+        for captures in ({}, {0: (1, ["up:u0"])}, {0: (1, ["ref:?"])}):
+            p = rt.Proto(0, 0, 1, False, [], [], [], 1, None)
+            p.tokens, p.flow = ["uv"], ["uv@u0"]
+            rt._resolve_upvalues([p], captures)
+            score, detail = rt.score_pair(p, p)
+            self.assertLess(score, rt.EXACT)
+            self.assertEqual(detail["evidence"], "insufficient")
+
+    def test_flow_keeps_operand_origins_but_not_registers(self):
+        plain, renamed = load("sample.bin"), load("sample-renamed.bin")
+        self.assertEqual([p.flow for p in plain.protos], [p.flow for p in renamed.protos])
+        damage = plain.protos[0]
+        self.assertEqual(len(damage.flow), len(damage.tokens))
+        self.assertIn("gk:Health@p0", damage.flow)  # hum.Health reads parameter 0
+        self.assertEqual(damage.flow[-1], "ret@0")  # returns the value just read
+
     def test_tokens_keep_names_and_constants_not_registers(self):
         c = load("sample.bin")
         self.assertEqual(c.version, 14)
@@ -519,6 +644,12 @@ class WithCompiler(unittest.TestCase):
         self.assertTrue(rt.layout_problem(orig, COMPILER, b"local f = function() if x then end").startswith("spans"))
         self.assertTrue(rt.layout_problem(orig, COMPILER, b"local x = (\n").startswith(("spans", "compile")))
 
+    def test_scorer_rejects_wrong_dataflow_and_keeps_renames(self):
+        result = false_acceptance(rt, COMPILER)
+        print("\nmutation check:", json.dumps(result), file=sys.stderr)
+        self.assertEqual(result["accepted"], [])
+        self.assertEqual(result["alarms"], [])
+
     def test_difference_kind_names_the_first_difference(self):
         def chunk(src):
             binary, err = rt.compile_source(COMPILER, src, 1)
@@ -534,6 +665,26 @@ class WithCompiler(unittest.TestCase):
         self.assertIn("1", example)
         self.assertEqual(rt.difference_kind(fa, fc)[0], "signature: upvalues")
         self.assertEqual(rt.difference_kind(fa, None)[0], "missing in the candidate")
+
+    def test_capture_origin_is_judged_in_the_parent_not_the_closure(self):
+        orig_src = b"local function f()\n\tlocal x = g()\n\treturn function() return x end\nend\nreturn f\n"
+        more = b"local function f()\n\tlocal x = g()\n\th()\n\treturn function() return x end\nend\nreturn f\n"
+        other = b"local function f()\n\tlocal x = g()\n\tlocal y = h()\n\treturn function() return y end\nend\nreturn f\n"
+        binary, err = rt.compile_source(COMPILER, orig_src, 1)
+        self.assertIsNone(err)
+        orig = rt.parse(binary, roblox_encoded=False)
+        child = next(p.index for p in orig.protos if p.nups == 1)
+
+        def scores(src):
+            _, res = rt.recompiled(orig, COMPILER, src)
+            return {f["index"]: f["score"] for f in res["functions"]}
+
+        got = scores(more)  # extra code in the parent moves where x was written; the closure is the same
+        self.assertEqual(got[child], rt.EXACT)
+        self.assertLess(min(got.values()), rt.EXACT)
+        got = scores(other)  # the closure captures another value: the parent, which made it, is not exact
+        parent = next(p.index for p in orig.protos if child in p.children)
+        self.assertLess(got[parent], rt.EXACT)
 
     def test_compare_names_a_local_used_out_of_its_scope(self):
         orig_src = b"local function f()\n\tlocal n = 1\n\treturn function() return n + 1 end\nend\nreturn f\n"
