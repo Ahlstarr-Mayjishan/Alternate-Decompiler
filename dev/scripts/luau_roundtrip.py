@@ -394,8 +394,10 @@ def _resolve_upvalues(protos: list[Proto], captures: dict[int, tuple[int, list[s
 
     A slot number alone says nothing: slots are numbered by first use inside the
     function, so "return x" and "return y" both read slot 0 when each is the only
-    capture. What tells them apart is the parent's CAPTURE: which register (by
-    value or by reference) or which of the parent's own upvalues went into the slot.
+    capture. What tells them apart is the parent's CAPTURE: the capture kind (by
+    value, by reference, or one of the parent's own upvalues) and the slot. Which
+    value went in is on the parent's closure token, so it is judged in the parent:
+    a distance measured over the parent's code says nothing about the closure.
     """
     memo: dict[tuple[int, int], str] = {}
 
@@ -509,6 +511,7 @@ def _tokens(
     out: list[str] = []
     flow: list[str] = []
     closure_child: int | None = None  # the closure the following CAPTURE instructions belong to
+    closure_flow: int | None = None  # its NEWCLOSURE/DUPCLOSURE flow token, which lists what is captured
     top: int | None = None  # first register of the last "values up to the stack top" (CALL C=0, GETVARARGS B=0)
     values: dict[int, tuple[str, int]] = {r: ("p", r) for r in range(p.num_params)}
     produced = 0
@@ -557,10 +560,20 @@ def _tokens(
                     values[a] = values[b]
                 else:
                     values.pop(a, None)
-            elif op == OP["CAPTURE"] and closure_child is not None and captures is not None:
-                # LuauCaptureType: 0 value of register B, 1 reference to register B, 2 this function's upvalue B
+            elif op == OP["CAPTURE"]:
+                # LuauCaptureType: 0 value of register B, 1 reference to register B, 2 this function's upvalue B.
+                # Where the value came from belongs to this function, so it goes on the closure token here;
+                # the child only learns the capture kind and slot (its own body decides how slots are used).
                 kind = {0: "val", 1: "ref"}.get(a)
-                captures[closure_child][1].append(f"{kind}:{origin(b)}" if kind else f"up:u{b}" if a == 2 else "?")
+                where = origin(b) if kind else f"u{b}" if a == 2 else "?"
+                if closure_flow is not None:
+                    flow[closure_flow] += ("." if "@" in flow[closure_flow] else "@") + f"c={kind or 'up'}:{where}"
+                if closure_child is not None and captures is not None:
+                    slots = captures[closure_child][1]
+                    if kind:
+                        slots.append(f"{kind}{len(slots)}" + (":?" if where == "?" else ""))
+                    else:
+                        slots.append(f"up:u{b}" if a == 2 else "?")
             continue
         name = OPS[op]
         d = struct.unpack("<h", struct.pack("<H", (w >> 16) & 0xFFFF))[0]
@@ -651,6 +664,7 @@ def _tokens(
             out.append(name.lower())
         if name not in NO_WRITE:
             written[a] = pc
+        closure_flow = len(flow) if name in ("NEWCLOSURE", "DUPCLOSURE") and len(out) > start else None
         if len(out) > start:
             flow.extend(t + (source if n == 0 and source != "@" else "") for n, t in enumerate(out[start:]))
         self_value = values.get(b) if name in ("NAMECALL", "NAMECALLUDATA") else None

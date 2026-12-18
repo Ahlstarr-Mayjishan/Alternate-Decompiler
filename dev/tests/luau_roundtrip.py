@@ -66,6 +66,8 @@ MUTATIONS = [
      "local function f(a, b, ...) return g(b, ...) end\nreturn f\n", False),
     ("rename with ...", "local function f(a, b, ...) return {a, b, ...}, g(a, ...) end\nreturn f\n",
      "local function f(x, y, ...) return {x, y, ...}, g(x, ...) end\nreturn f\n", True),
+    ("upvalues a, b, a -> a, b, b", "local function f(a, b) return function() return a, b, a end end\nreturn f\n",
+     "local function f(a, b) return function() return a, b, b end end\nreturn f\n", False),
     ("rename table values", "local function f(a, b) return {a, b} end\nreturn f\n", "local function f(x, y) return {x, y} end\nreturn f\n", True),
     ("rename upvalues", "local function f(a, b) return function() return a, b end end\nreturn f\n",
      "local function f(x, y) return function() return x, y end end\nreturn f\n", True),
@@ -663,6 +665,26 @@ class WithCompiler(unittest.TestCase):
         self.assertIn("1", example)
         self.assertEqual(rt.difference_kind(fa, fc)[0], "signature: upvalues")
         self.assertEqual(rt.difference_kind(fa, None)[0], "missing in the candidate")
+
+    def test_capture_origin_is_judged_in_the_parent_not_the_closure(self):
+        orig_src = b"local function f()\n\tlocal x = g()\n\treturn function() return x end\nend\nreturn f\n"
+        more = b"local function f()\n\tlocal x = g()\n\th()\n\treturn function() return x end\nend\nreturn f\n"
+        other = b"local function f()\n\tlocal x = g()\n\tlocal y = h()\n\treturn function() return y end\nend\nreturn f\n"
+        binary, err = rt.compile_source(COMPILER, orig_src, 1)
+        self.assertIsNone(err)
+        orig = rt.parse(binary, roblox_encoded=False)
+        child = next(p.index for p in orig.protos if p.nups == 1)
+
+        def scores(src):
+            _, res = rt.recompiled(orig, COMPILER, src)
+            return {f["index"]: f["score"] for f in res["functions"]}
+
+        got = scores(more)  # extra code in the parent moves where x was written; the closure is the same
+        self.assertEqual(got[child], rt.EXACT)
+        self.assertLess(min(got.values()), rt.EXACT)
+        got = scores(other)  # the closure captures another value: the parent, which made it, is not exact
+        parent = next(p.index for p in orig.protos if child in p.children)
+        self.assertLess(got[parent], rt.EXACT)
 
     def test_compare_names_a_local_used_out_of_its_scope(self):
         orig_src = b"local function f()\n\tlocal n = 1\n\treturn function() return n + 1 end\nend\nreturn f\n"
