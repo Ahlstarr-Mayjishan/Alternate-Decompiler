@@ -553,7 +553,7 @@ def score_pair(orig: Proto, cand: Proto) -> tuple[float, dict]:
         detail["types"] = typed
         weights.append((typed, 0.1))
     total = sum(v * w for v, w in weights) / sum(w for _, w in weights)
-    if sig == 1.0 and seq == 1.0 and const == 1.0:
+    if all(value == 1.0 for value, _ in weights):
         total = 1.0
     return total, detail
 
