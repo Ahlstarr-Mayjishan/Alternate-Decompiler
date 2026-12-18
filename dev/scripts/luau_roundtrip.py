@@ -604,6 +604,27 @@ def _align(orig_ids: list[int], cand_ids: list[int], orig: Chunk, cand: Chunk) -
     return pairs
 
 
+# A decompiler's own local names (v1, u2, p3 ... as in luau_names.GENERATED) can only
+# compile to a global read or write when the output uses the local outside its scope
+# or before its declaration. The original never names such a global, so the recompiled
+# function says exactly which locals leaked; the score alone only says "differs".
+_GENERATED = re.compile(r"^(?:[vupal]|var|arg|upv|upval|param|local)_?\d+$")
+
+
+def _global_names(tokens: list[str]) -> set[str]:
+    names = set()
+    for t in tokens:
+        kind, _, value = t.partition(":")
+        if kind in ("gg", "sg", "imp"):
+            names.add(value.split(".", 1)[0])
+    return names
+
+
+def undeclared_locals(orig_tokens: list[str], cand_tokens: list[str]) -> list[str]:
+    """Generated local names the candidate reads or writes as globals and the original does not."""
+    return sorted(n for n in _global_names(cand_tokens) - _global_names(orig_tokens) if _GENERATED.match(n))
+
+
 def compare(orig: Chunk, cand: Chunk) -> dict:
     """Score every original function against its match in the recompiled candidate."""
     functions: list[dict] = []
@@ -629,6 +650,9 @@ def compare(orig: Chunk, cand: Chunk) -> dict:
         cp = cand.protos[ci]
         total, detail = score_pair(op, cp)
         record.update(score=round(total, 4), candidateLine=cp.line, candidateIndex=ci, **detail)
+        leaked = undeclared_locals(op.tokens, cp.tokens)
+        if leaked:
+            record.update(reason="undeclared-local", undeclared=leaked)
         functions.append(record)
         for o_child, c_child in _align(op.children, cp.children, orig, cand):
             walk(o_child, c_child, depth + 1)
@@ -1171,6 +1195,9 @@ def difference_kind(op: Proto, cp: Proto | None) -> tuple[str, str]:
     """(group, example) for why a recompiled function differs from the original."""
     if cp is None:
         return "missing in the candidate", ""
+    leaked = undeclared_locals(op.tokens, cp.tokens)
+    if leaked:  # first: it also shows up as a lost upvalue, but this is the cause
+        return "undeclared local", ", ".join(leaked[:3])
     sig = [
         name
         for name, same in (
@@ -1249,6 +1276,10 @@ def _tally(totals: Counter, result: dict) -> None:
             totals["fn:noneExact"] += 1
         if row["score"] < DIFFERS:
             totals["fn:allFar"] += 1
+    for cand in result["candidates"]:
+        leaked = sum(1 for f in cand["functions"] if f.get("undeclared"))
+        if leaked:
+            totals["fn:undeclared:" + cand["candidate"]] += leaked  # output uses a local out of its scope
     merged = result.get("merged")
     if merged and merged.get("swapped"):
         totals["merged:improvedScripts"] += 1

@@ -164,6 +164,7 @@ def main(argv: list[str] | None = None) -> int:
         rows[name]["functionsExact"] = totals.get("fn:exact:" + name, 0)
         rows[name]["functionsOnlyExact"] = totals.get("fn:onlyExact:" + name, 0)
         rows[name]["scriptWins"] = totals.get("scriptWin:" + name, 0)
+        rows[name]["undeclaredLocals"] = totals.get("fn:undeclared:" + name, 0)
     def final_functions(entry: dict) -> list[dict]:
         merged = entry.get("merged") or {}
         if merged.get("functions"):
@@ -175,7 +176,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     cols = ["cases", "output", "behaves", "roundTripExact", "exactButMisbehaves", "functionsWon", "functionsExact",
-            "functionsOnlyExact", "scriptWins"]  # fmt: skip
+            "functionsOnlyExact", "scriptWins", "undeclaredLocals"]  # fmt: skip
     lines = ["| source | " + " | ".join(cols) + " |", "|---|" + "---|" * len(cols)]
     for name, c in rows.items():
         lines.append(f"| {name} | " + " | ".join(str(c.get(k, 0)) for k in cols) + " |")
