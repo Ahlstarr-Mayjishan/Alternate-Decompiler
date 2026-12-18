@@ -536,7 +536,10 @@ def _tokens(
         v = values.get(r)
         if v is None:
             return "?"
-        return f"p{v[1]}" if v[0] == "p" else str(produced - v[1])
+        if v[0] == "p":
+            return f"p{v[1]}"
+        distance = str(produced - v[1])
+        return distance if v[0] == "w" else distance + v[0]
 
     code = p.code
     consts = p.consts
@@ -702,9 +705,16 @@ def _tokens(
             loop = pc + 1 + d
             count = code[loop + 1] & 0xFF if 0 <= loop + 1 < n and ((code[loop] & 0xFF) * key) & 0xFF == OP["FORGLOOP"] else 0
             targets = range(a + 3, a + 3 + count)
-        for r in targets:
+        # A single producer can return several values. Track the selected slot
+        # without changing earlier origins when unused trailing results exist.
+        if name in ("CALL", "CALLFB", "GETVARARGS") and targets:
             produced += 1
-            values[r] = ("w", produced)
+            for slot, r in enumerate(targets):
+                values[r] = (f":result{slot + 1}" if slot else "w", produced)
+        else:
+            for r in targets:
+                produced += 1
+                values[r] = ("w", produced)
         if (name in ("CALL", "CALLFB") and c == 0) or (name == "GETVARARGS" and b == 0):
             top = a
         if self_value is not None:
