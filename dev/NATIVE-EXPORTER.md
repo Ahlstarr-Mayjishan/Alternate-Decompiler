@@ -3,6 +3,7 @@
 Owner: Ahlstarr Mayijshan.
 Primary unified exporter: `Potassium Decompiler.luau`.
 Legacy compatibility exporter: `scripts/Potassium Native Exporter.luau`.
+It writes one folder per place (`potassium_native_decompile_<PlaceId>`). Rerunning it on the same place keeps the earlier runs: sources with a known hash are reused (`cached`), and scripts or remotes not seen this run stay in the manifest with `carriedOver: true` (`KeepPreviousRuns = false` starts fresh).
 
 ## Unified Export Flow (Recommended)
 
