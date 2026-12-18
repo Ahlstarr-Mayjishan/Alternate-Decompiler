@@ -2429,6 +2429,112 @@ return Sched
                 idx._db.close()
 
 
+    def _shop_combat_fixture(self):
+        """Small Shop / Combat / Data game: a ScreenGui button and a key both reach server handlers through remotes."""
+        add_node = self.fixture.nodes.append
+        for ident, name, cls in (("r_buy", "BuyItem", "RemoteEvent"), ("r_attack", "Attack", "RemoteEvent"), ("r_shown", "DamageShown", "RemoteEvent")):
+            add_node(dict(id=ident, name=name, className=cls, parentId="remotes"))
+        add_node(dict(id="sss", name="ServerScriptService", className="ServerScriptService", parentId=None))
+        add_node(dict(id="sg", name="StarterGui", className="StarterGui", parentId=None))
+        add_node(dict(id="shopgui", name="ShopGui", className="ScreenGui", parentId="sg"))
+        add_node(dict(id="main", name="Main", className="Frame", parentId="shopgui"))
+        add_node(dict(id="buy", name="BuyButton", className="TextButton", parentId="main"))
+        add_node(dict(id="sps", name="StarterPlayerScripts", className="StarterPlayerScripts", parentId=None))
+        self.fixture.add("items", "ItemDatabase", "root", "return {\n  Katana = { Price = 100, Damage = 55 },\n}\n")
+        self.fixture.add("data", "DataService", "sss",
+            "local DataService = {}\nlocal profiles = {}\nfunction DataService.Get(player) return profiles[player] end\n"
+            "function DataService.SpendCoins(player, n) return true end\nreturn DataService\n")
+        self.fixture.add("shopsrv", "ShopService", "sss",
+            'local RS = game:GetService("ReplicatedStorage")\nlocal DataService = require(script.Parent.DataService)\n'
+            'local Items = require(RS.ItemDatabase)\n'
+            'RS.Remotes.BuyItem.OnServerEvent:Connect(function(player, itemName, amount)\n'
+            '    local item = Items[itemName]\n    if DataService.SpendCoins(player, item.Price * amount) then\n'
+            '        table.insert(DataService.Get(player), itemName)\n    end\nend)\n', "Script")
+        self.fixture.add("combatsrv", "CombatService", "sss",
+            'local RS = game:GetService("ReplicatedStorage")\nlocal Items = require(RS.ItemDatabase)\n'
+            'RS.Remotes.Attack.OnServerEvent:Connect(function(player, target, weapon)\n'
+            '    local hum = target:FindFirstChildOfClass("Humanoid")\n    hum:TakeDamage(Items[weapon].Damage)\n'
+            '    RS.Remotes.DamageShown:FireClient(player, target)\nend)\n', "Script")
+        self.fixture.add("shopui", "ShopController", "shopgui",
+            'local RS = game:GetService("ReplicatedStorage")\nlocal btn = script.Parent.Main.BuyButton\n'
+            'btn.MouseButton1Click:Connect(function()\n    RS.Remotes.BuyItem:FireServer("Katana", 1)\nend)\n', "LocalScript")
+        self.fixture.add("combatui", "CombatClient", "sps",
+            'local RS = game:GetService("ReplicatedStorage")\nlocal UIS = game:GetService("UserInputService")\n'
+            'UIS.InputBegan:Connect(function(input, gp)\n    if input.KeyCode == Enum.KeyCode.F then\n'
+            '        RS.Remotes.Attack:FireServer(workspace.Dummy, "Katana")\n    end\nend)\n'
+            'RS.Remotes.DamageShown.OnClientEvent:Connect(function(target) print(target) end)\n', "LocalScript")
+        return self.fixture.write().graph()
+
+    def test_action_chains_join_trigger_send_remote_and_server_handler(self):
+        graph = self._shop_combat_fixture()
+        by_remote = {a["remote"].rsplit("/", 1)[-1]: a for a in graph["actionMap"]["actions"]}
+        buy = by_remote["BuyItem"]
+        self.assertEqual(buy["trigger"]["kind"], "button")
+        self.assertEqual(buy["trigger"]["name"], "BuyButton")  # resolved through `local btn = script.Parent.Main.BuyButton`
+        self.assertEqual([p["name"] for p in buy["payload"]], ["itemName", "amount"])
+        self.assertEqual(buy["handlers"][0]["logicalPath"], "ServerScriptService/ShopService")
+        self.assertIn("DataService.SpendCoins", buy["handlers"][0]["calls"])
+        self.assertEqual(buy["confidence"], "high")
+        attack = by_remote["Attack"]
+        self.assertEqual(attack["trigger"]["kind"], "input")
+        self.assertEqual(attack["trigger"]["keys"], ["F"])
+        self.assertIn("TakeDamage", attack["handlers"][0]["effects"])
+        self.assertIn("ReplicatedStorage/Remotes/DamageShown", attack["handlers"][0]["replies"])
+
+    def test_feature_map_names_systems_and_mcp_answers_by_feature(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_query_pkg.index import GameRefIndex
+        from potassium_ref_query_pkg import mcp as mcp_mod
+        from potassium_ref_query_pkg import feature_map as query_side
+        self.assertEqual((ROOT / "scripts/potassium_ref_pkg/feature_map.py").read_bytes(),
+                         (ROOT / "scripts/potassium_ref_query_pkg/feature_map.py").read_bytes())
+        graph = self._shop_combat_fixture()
+        feats = {f["name"]: f for f in graph["features"]["features"]}
+        self.assertEqual({"Shop", "Combat"}, set(feats))
+        self.assertEqual(feats["Shop"]["confidence"], "high")
+        self.assertEqual(feats["Shop"]["client"], ["StarterGui/ShopGui/ShopController"])
+        # DataService has no remote and only ShopService requires it, so it belongs to Shop.
+        self.assertEqual(sorted(feats["Shop"]["server"]), ["ServerScriptService/DataService", "ServerScriptService/ShopService"])
+        self.assertIn("button ShopGui/BuyButton", feats["Shop"]["triggers"])
+        self.assertIn("key F", feats["Combat"]["triggers"])
+        self.assertIn("ItemDatabase", [m["path"].rsplit("/", 1)[-1] for m in graph["features"]["sharedModules"]])
+        # Stored result equals a fresh computation over the stored graph (the fallback for older workspaces).
+        self.assertEqual(graph["features"], query_side.build_features(graph))
+        page = (self.fixture.root / "_ref/FEATURES.md").read_text(encoding="utf-8")
+        self.assertLessEqual(len(page.encode("utf-8")), ref.PAGE_BYTES)
+        self.assertIn("## Shop", page)
+        self.assertIn("```mermaid", page)
+        self.assertIn("BuyButton MouseButton1Click -> ShopController:4 -> BuyItem(itemName", page)
+        brain_md = (self.fixture.root / "_ref/GAME-BRAIN.md").read_text(encoding="utf-8")
+        self.assertIn("## Game Systems", brain_md)
+        self.assertIn("[FEATURES.md](FEATURES.md)", (self.fixture.root / "_ref/INDEX.md").read_text(encoding="utf-8"))
+        idx = GameRefIndex(self.fixture.root, fast=True)
+        try:
+            listed = mcp_mod._dispatch_tool(idx, "lookup", {"section": "features"})
+            self.assertFalse(idx._full_loaded, "features must come from query.sqlite")
+            self.assertIn("Shop", [f["name"] for f in listed["features"]])
+            one = mcp_mod._dispatch_tool(idx, "lookup", {"section": "features", "query": "shop"})
+            self.assertEqual(one["feature"]["name"], "Shop")
+            self.assertTrue(one["feature"]["diagram"].startswith("flowchart LR"))
+            self.assertIn("BuyButton", one["feature"]["diagram"])
+            self.assertEqual(one["feature"]["diagram"].count("s_ShopService -.-> m_DataService"), 1)
+            missing = mcp_mod._dispatch_tool(idx, "lookup", {"section": "features", "query": "nothing-like-this"})
+            self.assertFalse(missing["matched"])
+            brief = mcp_mod._dispatch_tool(idx, "get_feature_brief", {"query": "BuyButton"})
+            self.assertTrue(brief["matched"])
+            self.assertEqual(brief["features"][0]["name"], "Shop")
+            self.assertIn("-> BuyItem(itemName:string, amount:number)", brief["actions"][0])
+            brain = idx.get_game_brain()
+            self.assertIn("Shop", [f["name"] for f in brain["features"]])
+            # Older workspace: no precomputed features, same answer.
+            idx._ensure_full_graph()
+            idx._graph.pop("features")
+            idx._meta_cache.pop("features", None)
+            self.assertEqual(mcp_mod._dispatch_tool(idx, "lookup", {"section": "features"}), listed)
+        finally:
+            if idx._db:
+                idx._db.close()
+
     def test_mcp_consolidation_keeps_deprecated_aliases_with_identical_results(self):
         sys.path.insert(0, str(ROOT / "scripts"))
         from potassium_ref_query_pkg.index import GameRefIndex, QueryError

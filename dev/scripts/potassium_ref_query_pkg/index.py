@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import sqlite3
 from .brain_precompute import feature_clusters, top_called_symbols
+from .feature_map import action_line, build_features, feature_mermaid
 from .diff_engine import format_diff_markdown, semantic_diff_workspaces
 from .graph_ops import TypedGraph
 import stat
@@ -1044,6 +1045,7 @@ class GameRefIndex:
             ],
             "topFlows": self.flows[:10],
             "topCalledSymbols": top_symbols,
+            "features": self._brain_features(),
             "featureClusters": self._brain_clusters(),
             "decompileHealth": self._health_summary(),
             "changesSinceLastExport": self._changes_summary(),
@@ -1054,6 +1056,14 @@ class GameRefIndex:
             "argTypeGaps": self._arg_type_gaps(),
             "clientPacing": self._client_pacing_line(),
         }
+
+    def _brain_features(self, limit: int = 12) -> list:
+        """Named game systems, one compact line each (whole system + diagram: lookup {"section":"features","query":name})."""
+        return [
+            {"name": f["name"], "confidence": f.get("confidence"), "scripts": f.get("scriptCount", 0),
+             "triggers": (f.get("triggers") or [])[:3], "remotes": len(f.get("remotes") or []), "uses": (f.get("uses") or [])[:4]}
+            for f in (self._features_map().get("features") or [])[:limit]
+        ]
 
     def _brain_clusters(self, limit: int = 8) -> list:
         """Top feature clusters, one compact line each (full lists: get_feature_clusters, a deprecated alias that stays callable)."""
@@ -1605,6 +1615,58 @@ class GameRefIndex:
         out = pre.get("clusters", [])[:limit]
         return {"clusterCount": len(out), "totalDomains": pre.get("totalDomains", 0), "clusters": out}
 
+    def _features_map(self) -> dict:
+        pre = self._meta("features", None)
+        if not isinstance(pre, dict):  # workspace exported before the analyzer precomputed it
+            pre = build_features(self.graph)
+        return pre
+
+    @staticmethod
+    def _feature_score(f: dict, q: str) -> int:
+        """3 = name/slug equals the query, 2 = name contains it, 1 = a member, trigger, GUI, remote or action line does."""
+        name = str(f.get("name", "")).lower()
+        if q in (name, str(f.get("slug", "")).lower()):
+            return 3
+        if q in name:
+            return 2
+        hay = [*f.get("client", []), *f.get("server", []), *f.get("modules", []), *f.get("triggers", []), *f.get("guis", []),
+               *(r.get("path", "") for r in f.get("remotes", [])), *f.get("actions", [])]
+        return 1 if any(q in str(h).lower() for h in hay) else 0
+
+    def get_features(self, query: str = "", limit: int = 20) -> dict:
+        """Named game systems (Shop, Combat, Quest ...) across client and server: members, triggers, remotes, action chains.
+
+        No query: compact list of every system. A query that picks one system returns it whole plus a Mermaid diagram."""
+        fmap = self._features_map()
+        feats = fmap.get("features") or []
+        q = str(query or "").strip().lower()
+        limit = max(1, min(int(limit), 60))
+        if q:
+            scored = sorted(((self._feature_score(f, q), i, f) for i, f in enumerate(feats)), key=lambda t: (-t[0], t[1]))
+            scored = [t for t in scored if t[0]]
+            if not scored:
+                return {"query": query, "matched": False, "features": [c["name"] for c in feats[:30]],
+                        "hint": "No system matched; pick a name above, or get_feature_brief {\"query\": ...} for a remote/script substring."}
+            best = scored[0][0]
+            top = [f for sc, _, f in scored if sc == best]
+            if len(top) == 1 and best >= 2 or len(scored) == 1:
+                f = dict(top[0])
+                f["diagram"] = feature_mermaid(f)
+                f.pop("flow", None)
+                return {"query": query, "matched": True, "feature": f,
+                        "others": [g["name"] for _, _, g in scored[1:8]],
+                        "next": [f"get_feature_brief {json.dumps({'query': f['name']}, ensure_ascii=False)}"]
+                                + [f"get_script {json.dumps({'view': 'dossier', 'query': p}, ensure_ascii=False)}" for p in (f.get("server") or f.get("client") or [])[:1]]}
+            feats = [f for _, _, f in scored]
+        out = [{k: f.get(k) for k in ("name", "confidence", "why", "scriptCount", "guis", "triggers", "uses", "usedBy", "actionCount")}
+               | {"remotes": [r.get("path") for r in f.get("remotes", [])][:6], "action": (f.get("actions") or [None])[0]}
+               for f in feats[:limit]]
+        res = {"query": query, "matched": True, "featureCount": len(out), "totalFeatures": fmap.get("totalFeatures", len(feats)),
+               "features": out, "sharedModules": (fmap.get("sharedModules") or [])[:8], "method": fmap.get("method")}
+        if not q:
+            res["hint"] = 'lookup {"section":"features","query":"<name>"} returns one system whole with its Mermaid diagram.'
+        return res
+
     def find_remote_callers_deep(self, query: str, depth: int = 3) -> dict:
         """Trace multi-hop transitive callers backwards from a Remote/Bindable up to UI/Input/Loop entrypoints."""
         q = query.strip().lower()
@@ -1935,6 +1997,32 @@ class GameRefIndex:
     ) -> dict:
         return self._typed_graph().analyze_impact(query, depth, direction, include_libraries)
 
+    def get_areas(self, query: str = "", limit: int = 40) -> dict:
+        """Coverage map: one row per area (network, UI, state, player data, ECS...) with its depth, what this game has
+        there, the _ref pages and the MCP call, plus the detected library copies (name, version, category, root)."""
+        areas = self._meta("areas", None)
+        libraries = self._meta("libraries", []) or []
+        if areas is None:
+            return {"query": query, "areas": [], "libraries": [],
+                    "hint": "This workspace predates the area map; rebuild it with --reindex to get _ref/README.md and this section."}
+        q = query.strip().lower()
+        lim = max(1, min(int(limit), 100))
+        matched = [a for a in areas if a.get("id", "").lower() == q] or [
+            a for a in areas if not q or q in a.get("id", "").lower() or q in a.get("title", "").lower()
+            or any(q in name.lower() for name in a.get("libraries", []))]
+        categories = {c for a in matched for c in a.get("categories", [])}
+        libs = [lib for lib in libraries if not q or lib.get("category") in categories
+                or q in (lib.get("name", "") + " " + (lib.get("package") or "")).lower()]
+        return {
+            "query": query,
+            "areaTotal": len(areas),
+            "areas": matched,
+            "libraryTotal": len(libraries),
+            "libraries": libs[:lim],
+            "note": "depth=analyzer: a dedicated pass reads the game's own use (found = items). depth=library-only: only which library, "
+                    "version and folder are known; scripts under a library root are vendor code and can be skipped.",
+        }
+
     def get_ui_map(self, query: str = "", limit: int = 30) -> dict:
         """Query ScreenGui -> Button -> Script -> Remote hierarchy."""
         ui_map = self._meta("uiMap", []) or []
@@ -2079,13 +2167,15 @@ class GameRefIndex:
 
     @staticmethod
     def _cap_strings(obj, limit: int) -> bool:
-        """Truncate every string longer than `limit` in place (dict/list values). Returns True if anything changed."""
+        """Truncate every string longer than `limit` in place (dict/list values). Returns True if anything changed.
+
+        A string already cut to `limit` + "…" counts as done, so a budget loop calling this again cannot spin forever."""
         changed = False
         if isinstance(obj, dict):
             for k in list(obj):
                 v = obj[k]
                 if isinstance(v, str):
-                    if len(v) > limit:
+                    if len(v) > limit + 1:
                         obj[k] = v[:limit] + "…"
                         changed = True
                 elif isinstance(v, (dict, list)):
@@ -2093,7 +2183,7 @@ class GameRefIndex:
         elif isinstance(obj, list):
             for i, v in enumerate(obj):
                 if isinstance(v, str):
-                    if len(v) > limit:
+                    if len(v) > limit + 1:
                         obj[i] = v[:limit] + "…"
                         changed = True
                 elif isinstance(v, (dict, list)):
@@ -2325,6 +2415,23 @@ class GameRefIndex:
         pit.sort(key=lambda x: json.dumps(x, ensure_ascii=False, sort_keys=True))
         pit = pit[:5]
 
+        # named systems and player action chains (button/key -> client send -> remote -> server handler)
+        feats = [f for sc, _, f in sorted(((self._feature_score(f, q), i, f) for i, f in enumerate(self._features_map().get("features") or [])),
+                                          key=lambda t: (-t[0], t[1])) if sc]
+        features = [{"name": f["name"], "confidence": f.get("confidence"), "triggers": (f.get("triggers") or [])[:4],
+                     "client": (f.get("client") or [])[:3], "server": (f.get("server") or [])[:3], "uses": (f.get("uses") or [])[:4]}
+                    for f in feats[:4]]
+        actions = []
+        for a in (self._meta("actionMap", {}) or {}).get("actions") or []:
+            trig = a.get("trigger") or {}
+            hay = [a.get("remote", ""), trig.get("name") or "", trig.get("gui") or "", " ".join(trig.get("keys") or []),
+                   (a.get("send") or {}).get("logicalPath", ""), *(h.get("logicalPath", "") for h in a.get("handlers") or [])]
+            if any(q in str(h).lower() for h in hay):
+                actions.append(action_line(a))
+                if len(actions) >= 8:
+                    break
+        actions.sort()
+
         # source slices: server-side listeners first, then sends
         slices = []
         seen_sites = set()
@@ -2345,12 +2452,12 @@ class GameRefIndex:
             "remotes": len(remotes), "packets": len(packets), "verifiedLiveFlows": len(live_flows), "flows": len(flows),
             "stateBusAttributes": len(state_bus["attributes"]), "stateBusTags": len(state_bus["tags"]),
             "antiCheat": anti_total, "runtimeSnapshots": len(runtime), "scripts": len(script_paths),
-            "sourceSlices": len(slices), "pitfalls": len(pit), "truncated": False,
+            "sourceSlices": len(slices), "pitfalls": len(pit), "features": len(features), "actions": len(actions), "truncated": False,
         }
         if not any(coverage[k] for k in coverage if k != "truncated"):
             return {
                 "query": query, "matched": False,
-                "hint": "No remote, packet, flow, state key or script matched; try search {\"mode\":\"text\",\"query\":\"<regex>\"} or get_game_brain {} (featureClusters)",
+                "hint": "No system, action, remote, packet, flow, state key or script matched; try lookup {\"section\":\"features\"} (all systems), search {\"mode\":\"text\",\"query\":\"<regex>\"} or get_game_brain {}",
             }
         scripts = sorted(script_paths)[:20]
         nxt = []
@@ -2363,7 +2470,7 @@ class GameRefIndex:
         if not nxt:
             nxt.append(f"search {json.dumps({'mode': 'text', 'query': str(query)}, ensure_ascii=False)}")
         result = {
-            "query": query, "matched": True, "remotes": remotes, "packets": packets, "verifiedLiveFlows": live_flows,
+            "query": query, "matched": True, "features": features, "actions": actions, "remotes": remotes, "packets": packets, "verifiedLiveFlows": live_flows,
             "flows": flows, "stateBus": state_bus, "antiCheat": anti, "runtimeSnapshots": runtime, "scripts": scripts,
             "sourceSlices": slices, "pitfalls": pit, "coverage": coverage, "next": nxt[:3],
         }
@@ -2371,7 +2478,7 @@ class GameRefIndex:
         def lists():
             return [
                 (result, "flows"), (result, "antiCheat"), (state_bus, "attributes"), (state_bus, "tags"), (result, "runtimeSnapshots"),
-                (result, "verifiedLiveFlows"), (result, "packets"), (result, "remotes"), (result, "scripts"),
+                (result, "verifiedLiveFlows"), (result, "packets"), (result, "remotes"), (result, "scripts"), (result, "actions"), (result, "features"),
             ]
 
         def mark():

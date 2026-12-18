@@ -47,6 +47,12 @@ local CONFIG = {
 	SnapshotModules = options.SnapshotModules ~= false,
 	SnapshotModuleLimit = type(options.SnapshotModuleLimit) == "number" and options.SnapshotModuleLimit or 40,
 	DumpBytecodeAlways = options.DumpBytecodeAlways == true,
+	-- Each .ahl is a snapshot of one run, but decompiled sources carry over: a script whose bytecode hash was
+	-- decompiled in an earlier run of this place (this exporter, Native Exporter or Live) is not decompiled again.
+	-- ReuseSources=false decompiles everything like before.
+	ReuseSources = options.ReuseSources ~= false,
+	SourceCacheRoot = type(options.SourceCacheRoot) == "string" and options.SourceCacheRoot
+		or ("potassium_export_" .. tostring(game.PlaceId) .. "_sources"),
 	BytecodeUsesRobloxEncoding = options.BytecodeUsesRobloxEncoding ~= false,
 }
 local api = {
@@ -1358,6 +1364,8 @@ local function collect(outputDirectory)
 		-- readable = real Script.Source only; closure-fallback stubs are counted separately.
 		closureFallback = 0,
 		cacheHits = 0,
+		-- Sources taken from an earlier run's file by bytecode hash (ReuseSources); also counted in decompiled.
+		reusedSources = 0,
 		-- Parse check (loadstring compile, never executed), counted per script that has source.
 		parseChecked = 0,
 		parseFailed = 0,
@@ -1438,6 +1446,43 @@ local function collect(outputDirectory)
 		end
 		return dumpedBytecodeByKey[safeKey]
 	end
+	-- REUSE-BEGIN
+	-- Earlier runs of this place, read-only except the exporter's own cache folder (written privacy-scrubbed).
+	local reuseDirs = {
+		CONFIG.SourceCacheRoot,
+		"potassium_native_decompile_" .. tostring(game.PlaceId) .. "/sources",
+		"AHL Live/" .. tostring(game.PlaceId) .. "/sources",
+	}
+	local reuseCacheReady = false
+	local function reusableHash(hash)
+		return type(hash) == "string" and string.match(hash, "^[%w_%-]+$") ~= nil
+	end
+	local function readReusedSource(hash)
+		if not CONFIG.ReuseSources or not reusableHash(hash) or type(api.readfile) ~= "function" then
+			return nil
+		end
+		for _, dir in ipairs(reuseDirs) do
+			local ok, text = pcall(api.readfile, dir .. "/" .. hash .. ".luau")
+			if ok and type(text) == "string" and #text > 0 and not failureText(text) and validUtf8(text) then
+				return text
+			end
+		end
+		return nil
+	end
+	local function writeReusedSource(hash, text)
+		if not CONFIG.ReuseSources or not reusableHash(hash) or type(api.writefile) ~= "function" then
+			return
+		end
+		if not reuseCacheReady then
+			-- makefolder may throw when the folder already exists; a failed write below is ignored too.
+			if type(api.makefolder) == "function" then
+				pcall(api.makefolder, CONFIG.SourceCacheRoot)
+			end
+			reuseCacheReady = true
+		end
+		pcall(api.writefile, CONFIG.SourceCacheRoot .. "/" .. hash .. ".luau", text)
+	end
+	-- REUSE-END
 	local explicitBytecode = CONFIG.DecompileMode == "bytecode"
 	-- Auto-degrade: a sliding window of the last 40 native attempts (non-empty bytecode only).
 	-- Enter when consecutive failures >= DegradeAfterFailures and window failure rate >= 0.75;
@@ -1577,9 +1622,15 @@ local function collect(outputDirectory)
 			addStep("sourceRead", startedAt)
 			-- Replicated Script.Source can be readable but stripped to "".
 			-- A successful property read alone must not claim code recovery.
+			local reused = if type(value) == "string" and #value > 0 then nil else readReusedSource(hash)
 			if type(value) == "string" and #value > 0 then
 				source = value
 				method = "readable"
+			elseif reused then
+				source = reused
+				method = "decompiled"
+				stats.reusedSources += 1
+				node.reused = true
 			elseif explicitBytecode then
 				local bytecode = fetchBytecode()
 				if type(bytecode) == "string" and #bytecode == 0 then
@@ -1741,6 +1792,9 @@ local function collect(outputDirectory)
 		local parseOk, parseError
 		if source then
 			source = privacySource(source)
+			if method == "decompiled" and not node.reused then
+				writeReusedSource(hash, source)
+			end
 			local sourceId = sourceByText[source]
 			if sourceId then
 				stats.duplicate += 1

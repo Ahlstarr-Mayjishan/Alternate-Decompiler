@@ -12,12 +12,13 @@ from .argtypes import (PROVENANCE as ARG_TYPE_PROVENANCE, USAGE_PROVENANCE, FORW
                        merge_payload_keys, merge_slot_types)
 from .arch_detect import build_unique_remote_name_map, detect_network_architecture, extract_module_oop_remote_wrappers, extract_service_rpc_map
 from .data_schemas import build_data_schemas
-from .knowledge import build_app_state, build_player_data, detect_library
+from .knowledge import build_app_state, build_areas, build_player_data, detect_library, summarize_libraries
 from .model import FORMAT, HEADER_LINES, REMOTES, SCRIPTS, VERSION, RefError, is_roblox_core_segments, no_links, normalize_player_segments, read_bytes, read_json, regular
 from .semantics import aggregate_semantics
 from .surface import (build_interaction_surface, fuse_live_listener, fuse_live_shape, fuse_live_timing, live_listener_map, live_remote_lookup,
                       live_shape_map, live_timing_map)
 from .ui_map import build_ui_map
+from .actions import build_actions
 
 def logical_key(node):
     return json.dumps([list(normalize_player_segments(node.segments)), list(node.ancestry)], ensure_ascii=False, separators=(",", ":"))
@@ -1049,6 +1050,7 @@ def build_graph(export, watch, previous, spy_events=None):
         if _value:
             sem_bundle["stateBus"][_key] = _value  # app state stores (Rodux/Reflex/Charm) and player data sync (Profile/Replica)
     ui_map = build_ui_map(export, scripts, flows, sem_bundle["stateBus"], clone_to_canonical)
+    action_map = build_actions(export, scripts, protocol, all_module_calls, clone_set, _is_library_node)
     mech_loops.sort(key=lambda x: (x["api"], export.nodes[x["script"]].logical, x["line"]))
     mech_tables.sort(key=lambda x: (x["isLibrary"], -x["entries"], x["logicalPath"], x["id"]))
     data_schemas = build_data_schemas(export, mech_tables)
@@ -1106,7 +1108,7 @@ def build_graph(export, watch, previous, spy_events=None):
              "packets": packet_table["packets"], "packetEdges": packet_table["packetEdges"],
              "packetNote": packet_table["note"],
              "antiCheat": anti_cheat, "executionDomains": dict(sorted(domain_counts.items())),
-             "uiMap": ui_map, "dataSchemas": data_schemas, "pitfalls": pitfalls_list[:80],
+             "uiMap": ui_map, "actionMap": action_map, "dataSchemas": data_schemas, "pitfalls": pitfalls_list[:80],
              "moduleCalls": all_module_calls, "flows": flows,
              "verifiedLiveFlows": verified_live_flows_summary,
              "dedup": {"runtimeClones": len(clone_to_canonical), "canonicalMap": clone_to_canonical},
@@ -1118,6 +1120,8 @@ def build_graph(export, watch, previous, spy_events=None):
                              "Sequential export IDs are not cross-snapshot identities.",
                              "Markdown budgets are measured in UTF-8 bytes, not exact model tokens."]}
     graph["changes"] = compare(hashes, previous, watch)
+    graph["libraries"] = summarize_libraries(export, scripts)
+    graph["areas"] = build_areas(graph, graph["libraries"])
     return graph, hashes
 
 

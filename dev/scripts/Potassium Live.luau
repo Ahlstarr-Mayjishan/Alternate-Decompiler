@@ -298,7 +298,9 @@ if CONFIG.Resume then
 	nextIndex, nextLiveId, nextRemoteIndex = #scripts, maxId, #remotes
 	state.carried = #scripts
 	if #scripts > 0 or #remotes > 0 then
-		print(("[AHL Live] continuing in %s: %d scripts, %d remotes from earlier runs"):format(root, #scripts, #remotes))
+		print(
+			("[AHL Live] continuing in %s: %d scripts, %d remotes from earlier runs"):format(root, #scripts, #remotes)
+		)
 	end
 else
 	writefile(root .. "/manifest.partial.jsonl", "")

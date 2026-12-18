@@ -1,5 +1,16 @@
 # Potassium Rojo TUI — Engineering Guardrails
 
+## How agents work here (Codex, Gemini, Claude)
+
+- **Branches**: work in your own worktree and branch. Open draft PRs only. Never merge, never push to `master`, never `git push --force`; merging is the owner's.
+- **Scope**: change only the files the task names and stop when the task's done-condition is met. Anything outside scope goes in the report, not in the diff.
+- **Never build**: anti-cheat or kick evasion, reading the live client outside Potassium, or tools that send or replay remotes. Never put keys, passwords, tokens or IPs in code, logs or reports.
+- **Licenses**: no Astra decompiler code (no license) and no AGPL code. Tovek is MIT: keep its notice.
+- **Lean**: one short pipeline beats many modules; no over-engineering. Name a variable only with evidence, otherwise keep `v1`/`u1`.
+- **Cheapest worker first**: mechanical work (build, test, count, grep) runs as a script, not a model. Pick effort by difficulty: low for easy, medium for one function or a small test, high for multi-file or unexplained failures; xhigh/ultra only after high failed or when asked. Say the chosen effort in the report.
+- **Quota**: no Persistent or Fast mode unless the owner turns it on for that task; never buy credits. Two tries per task, then stop and report. When a plan limit is reached, stop and wait for the reset; do not hand unfinished work to another tool or session.
+- **Report** in Vietnamese, two parts only: `Cần merge` (each PR: merge now, or what to run on the PC first) and `Đã xong` (only work actually finished).
+
 ## Repository & Workspace Hygiene
 
 - Keep all user-facing `.luau` scripts inside `Roblox scripts/` (never leave loose `.luau` files at repository root).
@@ -23,7 +34,7 @@
 
 ## Build, CLI & Release Pipeline
 
-- Run `Release.ps1` with `-SourceRoot "D:\Roblox Site\Scripting\Alternative Decompile\dev"` (run from the main checkout on master, not from a worktree) and **never edit source or test files while `Release.ps1` is running** (it verifies input hash stability).
+- Run `Release.ps1` with `-SourceRoot "D:\Roblox Site\Scripting\ApexAlter Decompile\dev"` (run from the main checkout on master, not from a worktree) and **never edit source or test files while `Release.ps1` is running** (it verifies input hash stability).
 - CLI `--convert` takes **positional** arguments: `potassium-rojo-tui.exe --convert <input> <empty-output-dir> [--polish] [--annotate-types]` (do not pass `--output`).
 - After a passing `Release.ps1`, sync `potassium-rojo-tui.exe`, `SHA256SUMS.txt`, and `current-release.json` to the repo root and delete `dev/.build/` and `dev/target/`.
 

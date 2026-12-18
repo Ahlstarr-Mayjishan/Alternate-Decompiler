@@ -15,6 +15,9 @@ or an XXH32-scrambled ``RSB1`` container. Zstd needs Python 3.14+
 
 The bytecode layout follows ``VM/src/lvmload.cpp`` in luau-lang/luau.
 
+It also counts type information (parameter and local types), which the
+compiler keeps only for scripts compiled with types, such as ``--!native``.
+
 By default only counts are printed. ``--samples N`` prints up to N names, which
 may be someone else's code identifiers, so it is opt-in.
 
@@ -45,6 +48,9 @@ K_VECTOR, K_TABLE_WITH_CONSTANTS, K_INTEGER_DEPRECATED = 7, 8, 9
 K_CLASS_SHAPE, K_VECTORD = 10, 11
 LPF_INLINABLE = 1 << 3
 LFT_CALLTARGET, LFT_CONSTRUCT = 0, 1
+# Type tags (LuauBytecodeType). Bit 7 marks an optional type.
+LBC_TYPE_FUNCTION, LBC_TYPE_ANY = 5, 15
+LBC_TYPE_OPTIONAL_BIT = 0x80
 
 
 class ZstdUnavailable(Exception):
@@ -248,6 +254,45 @@ class Reader:
 
 
 @dataclass
+class TypeInfo:
+    """Type tags from a function's typeinfo block (compiled with -t1 or --!native)."""
+
+    params: list[int] = field(default_factory=list)
+    upvalues: list[int] = field(default_factory=list)
+    locals: list[int] = field(default_factory=list)
+
+    @property
+    def typed_params(self) -> int:
+        return sum((t & ~LBC_TYPE_OPTIONAL_BIT) != LBC_TYPE_ANY for t in self.params)
+
+    @property
+    def typed_locals(self) -> int:
+        return sum((t & ~LBC_TYPE_OPTIONAL_BIT) != LBC_TYPE_ANY for t in self.locals)
+
+
+def parse_typeinfo(blob: bytes, types_version: int) -> TypeInfo | None:
+    """Decode one typeinfo block (Compiler/src/BytecodeBuilder.cpp, writeTypeInfo)."""
+    if not blob:
+        return None
+    info = TypeInfo()
+    if types_version == 1:
+        sig = blob
+    else:
+        r = Reader(blob)
+        size_func, size_ups, size_locals = r.varint(), r.varint(), r.varint()
+        sig = r.take(size_func)
+        info.upvalues = list(r.take(size_ups))
+        for _ in range(size_locals):  # type, register, startpc, length
+            info.locals.append(r.u8())
+            r.u8()
+            r.varint()
+            r.varint()
+    if len(sig) >= 2 and sig[0] == LBC_TYPE_FUNCTION:
+        info.params = list(sig[2 : 2 + sig[1]])
+    return info
+
+
+@dataclass
 class ProtoInfo:
     index: int
     num_params: int
@@ -257,6 +302,7 @@ class ProtoInfo:
     has_debuginfo: bool
     local_names: list[str]
     upvalue_names: list[str]
+    types: TypeInfo | None = None
 
     @property
     def nameable(self) -> bool:
@@ -327,10 +373,11 @@ def _parse_proto(r: Reader, index: int, version: int, types_version: int, string
     nups = r.u8()
     r.u8()  # is_vararg
     flags = 0
+    types = None
     if version >= 4:
         flags = r.u8()
         if types_version:
-            r.skip(r.varint())
+            types = parse_typeinfo(r.take(r.varint()), types_version)
     size_code = r.varint()
     r.skip(size_code * 4)
     _skip_constants(r, r.varint())
@@ -376,6 +423,7 @@ def _parse_proto(r: Reader, index: int, version: int, types_version: int, string
         has_debuginfo=has_debuginfo,
         local_names=local_names,
         upvalue_names=upvalue_names,
+        types=types,
     )
 
 
@@ -454,6 +502,12 @@ def audit(files: list[Path], samples: int = 0) -> dict:
         t["functionsWithDebugInfo"] += f_debug
         t["functionsWithLineInfo"] += sum(p.has_lineinfo for p in chunk.protos)
         t["functionsWithDebugName"] += sum(p.has_debugname for p in chunk.protos)
+        typed = [p.types for p in chunk.protos if p.types]
+        t["functionsWithTypeInfo"] += len(typed)
+        t["functionsWithTypedParams"] += sum(ti.typed_params > 0 for ti in typed)
+        t["typedLocals"] += sum(ti.typed_locals for ti in typed)
+        if any(ti.typed_params or ti.typed_locals for ti in typed):
+            t["scriptsWithTypes"] += 1
         t["localNames"] += f_locals
         t["upvalueNames"] += f_upvals
         if f_locals or f_upvals:
@@ -488,6 +542,10 @@ def audit(files: list[Path], samples: int = 0) -> dict:
             "localNames",
             "upvalueNames",
             "scriptsWithNames",
+            "functionsWithTypeInfo",
+            "functionsWithTypedParams",
+            "typedLocals",
+            "scriptsWithTypes",
             "protoErrors",
         )
     }
@@ -538,6 +596,10 @@ def print_report(report: dict, per_file: bool) -> None:
         print(f"Local variable names:       {t['localNames']}")
         print(f"Upvalue names:              {t['upvalueNames']}")
         print(f"Scripts with any names:     {t['scriptsWithNames']} of {t['scripts']}")
+        print(f"Functions with type info:   {t['functionsWithTypeInfo']}  (compiled with types, e.g. --!native)")
+        print(f"  with typed parameters:    {t['functionsWithTypedParams']}")
+        print(f"Typed locals:               {t['typedLocals']}")
+        print(f"Scripts with any types:     {t['scriptsWithTypes']} of {t['scripts']}")
     if per_file:
         print("\nPer file:")
         for row in report["perFile"]:

@@ -1,0 +1,46 @@
+name: Live agent Lune tests
+
+# Runs the pure-logic tests of `Potassium Live.luau` (masking, JSON hardening, type evidence, hook pass-through)
+# under Lune. No Roblox, no Potassium, no secrets.
+on:
+  push:
+    branches: [master]
+    paths:
+      - "dev/scripts/Potassium Live.luau"
+      - "Roblox scripts/Potassium Live.luau"
+      - "dev/tests/live_lune.luau"
+      - ".github/workflows/live-lune.yml"
+  pull_request:
+    paths:
+      - "dev/scripts/Potassium Live.luau"
+      - "Roblox scripts/Potassium Live.luau"
+      - "dev/tests/live_lune.luau"
+      - ".github/workflows/live-lune.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lune:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      LUNE_VERSION: "0.10.4"
+      LUNE_SHA256: "ffba0bd404ae078c9543ef5ac12479938a741aab255768a11a08517ae963b288"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Lune (pinned version and checksum)
+        run: |
+          curl -fsSL -o lune.zip "https://github.com/lune-org/lune/releases/download/v${LUNE_VERSION}/lune-${LUNE_VERSION}-linux-x86_64.zip"
+          echo "${LUNE_SHA256}  lune.zip" | sha256sum -c -
+          unzip -q lune.zip -d "$RUNNER_TEMP/lune"
+          chmod +x "$RUNNER_TEMP/lune/lune"
+          echo "$RUNNER_TEMP/lune" >> "$GITHUB_PATH"
+
+      - name: Both copies of the agent are identical
+        run: cmp "dev/scripts/Potassium Live.luau" "Roblox scripts/Potassium Live.luau"
+
+      - name: Lune tests
+        run: lune run dev/tests/live_lune.luau "dev/scripts/Potassium Live.luau"

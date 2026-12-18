@@ -211,6 +211,49 @@ class ExportFolder(unittest.TestCase):
         self.assertTrue((self.export / "roundtrip.json").is_file())
 
 
+def with_userdata_type(data, type_name, param_tag_from, param_tag_to):
+    """Register one tagged userdata type in the header and retag one parameter."""
+    r = rt.Reader(data)
+    assert r.u8() == 14 and r.u8() == 3
+    strings = [r.take(r.varint()) for _ in range(r.varint())]
+    ref = strings.index(type_name.encode()) + 1
+    assert data[r.pos] == 0  # empty userdata remap list
+    head, tail = data[: r.pos], data[r.pos :]
+    sig = bytes([5, 2, param_tag_from, 3])  # function(userdata?, string)
+    assert tail.count(sig) == 1
+    tail = tail.replace(sig, bytes([5, 2, param_tag_to, 3]))
+    return head + bytes([1, ref]) + tail  # index 0 + 1, name ref; then the old terminator
+
+
+class Types(unittest.TestCase):
+    def test_parameter_and_local_types(self):
+        c = load("typed.bin")
+        add = next(p for p in c.protos if p.name == "add")
+        greet = next(p for p in c.protos if p.name == "greet")
+        self.assertEqual(add.types.params, ["number", "number"])
+        self.assertEqual(add.types.locals, ["number"])
+        self.assertEqual(greet.types.params, ["userdata?", "string"])
+        self.assertIsNone(load("sample.bin").protos[0].types)
+
+    def test_tagged_userdata_gets_its_name(self):
+        data = with_userdata_type((FIX / "typed.bin").read_bytes(), "Vector3", 0x87, 0xC0)
+        greet = next(p for p in rt.parse(data).protos if p.name == "greet")
+        self.assertEqual(greet.types.params, ["Vector3?", "string"])
+
+    def test_types_command(self):
+        buf = io.StringIO()
+        out = Path(tempfile.mkdtemp(prefix="roundtrip-types-")) / "types.json"
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(rt.main(["types", str(FIX / "typed.bin"), str(FIX / "sample.bin"), "--json", str(out)]), 0)
+        report = json.loads(out.read_text("utf-8"))
+        self.assertEqual(report["totals"]["scriptsWithTypes"], 1)
+        self.assertEqual(report["totals"]["functionsWithTypes"], 2)
+        self.assertEqual(report["types"]["number"], 3)
+        self.assertIn("functionsWithTypes: 2", buf.getvalue())
+        self.assertNotIn("greet", buf.getvalue())
+        shutil.rmtree(out.parent, ignore_errors=True)
+
+
 class Ensemble(unittest.TestCase):
     """Per-function table and merge. compile_source is stubbed by the committed fixtures."""
 
@@ -278,6 +321,17 @@ class Ensemble(unittest.TestCase):
         self.assertEqual(totals["fn:tie"], 2)
         self.assertEqual(totals["fn:exact:a"], 3)
         self.assertEqual(totals["fn:total"], 4)
+
+    def test_splice_maps_the_other_decompilers_library_alias(self):
+        def layout(text):
+            start = text.index("(", text.index("function f"))
+            return rt._Layout(text, {1: (start, text.index("end", start) + 3)}, {1: []})
+
+        alt = layout("local __fissionVectorCtor = vector.create\nlocal function f()\n    return __fissionVectorCtor(1, 2, 3)\nend\n")
+        own = layout("local createVector = vector.create\nlocal function f()\n\treturn createVector(0, 0, 0)\nend\n")
+        self.assertIn("return createVector(1, 2, 3)", rt._splice(own, alt, 1))
+        bare = layout("local function f()\n\treturn vector.create(0, 0, 0)\nend\n")
+        self.assertIn("return vector.create(1, 2, 3)", rt._splice(bare, alt, 1))
 
     def test_merge_takes_each_function_from_the_decompiler_that_got_it_right(self):
         res = rt.pick(load("sample.bin"), Path("stub"), [("a", self.inverted), ("b", self.swapped)], merge=True)

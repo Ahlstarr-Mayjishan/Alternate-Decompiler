@@ -21,6 +21,7 @@ Commands (stdout prints counts only, never source text or names):
     check  BYTECODE SOURCE                score one decompiled file
     pick   BYTECODE SOURCE [SOURCE...]    score several candidates, name the best
     export EXPORT_DIR [--alt NAME=DIR]... score a Native Exporter folder
+    types  BYTECODE_OR_DIR...             list parameter and local types kept in bytecode
     folder BYTECODE_DIR --alt NAME=DIR... score a folder of .bin files (bench)
 
 Per-function ensemble: every result has a ``functions`` table with, for each
@@ -56,9 +57,15 @@ Usage:
     python -I dev/scripts/luau_roundtrip.py pick   dump.bin a.luau b.luau --merge merged.luau
     python -I dev/scripts/luau_roundtrip.py folder BC_DIR --alt tovek=DIR --alt fission=DIR
         [--write-merged OUT_DIR] [--no-merge]
+    python -I dev/scripts/luau_roundtrip.py types BYTECODE_DIR [--json types.json]
 
 ``dev/scripts/roundtrip_bench.py`` runs ``folder`` on a ground-truth corpus and
 checks behaviour too; ``.github/workflows/roundtrip-ensemble.yml`` runs it in CI.
+
+Types: the compiler keeps a typeinfo block only for scripts compiled with types
+(``--!native`` in Roblox, ``-t1`` in luau-compile). ``types`` reports what is
+there: parameter, upvalue and local types such as ``number`` or ``Vector3``.
+These are facts from the bytecode, usable as type hints in decompiled code.
 """
 
 from __future__ import annotations
@@ -68,6 +75,7 @@ import bisect
 import difflib
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -86,6 +94,7 @@ from bytecode_names_audit import (  # noqa: E402  (same folder, standalone scrip
     Reader,
     _valid_version,
     normalize,
+    parse_typeinfo,
 )
 
 SCHEMA = "luau-roundtrip/1"
@@ -166,15 +175,14 @@ TYPE_NAMES = {
     0: "nil", 1: "boolean", 2: "number", 3: "string", 4: "table", 5: "function", 6: "thread",
     7: "userdata", 8: "vector", 9: "buffer", 10: "integer", 11: "class", 12: "object", 15: "any",
 }  # fmt: skip
-LBC_TYPE_FUNCTION = 5
 LBC_TYPE_OPTIONAL_BIT = 0x80
 LBC_TYPE_TAGGED_USERDATA_BASE = 64
 
 
-def type_name(tag: int) -> str:
+def type_name(tag: int, userdata: dict[int, str] | None = None) -> str:
     base = tag & ~LBC_TYPE_OPTIONAL_BIT
     if LBC_TYPE_TAGGED_USERDATA_BASE <= base < LBC_TYPE_TAGGED_USERDATA_BASE + 32:
-        name = "userdata"
+        name = (userdata or {}).get(base - LBC_TYPE_TAGGED_USERDATA_BASE, "userdata")
     else:
         name = TYPE_NAMES.get(base, f"t{base}")
     return name + ("?" if tag & LBC_TYPE_OPTIONAL_BIT else "")
@@ -189,11 +197,11 @@ class TypeInfo:
 
     params: list[str] = field(default_factory=list)
     upvalues: list[str] = field(default_factory=list)
-    locals: int = 0
+    locals: list[str] = field(default_factory=list)
 
     @property
     def informative(self) -> bool:
-        return any(t != "any" for t in self.params + self.upvalues) or self.locals > 0
+        return any(t != "any" for t in self.params + self.upvalues + self.locals)
 
 
 @dataclass
@@ -221,32 +229,15 @@ class Chunk:
     decode_key: int = 1
 
 
-def _parse_typeinfo(blob: bytes, types_version: int, nups_hint: int) -> TypeInfo | None:
-    if not blob:
-        return None
-    r = Reader(blob)
-    info = TypeInfo()
+def _parse_typeinfo(blob: bytes, types_version: int, userdata: dict[int, str]) -> TypeInfo | None:
     try:
-        if types_version == 1:
-            sig = blob  # [FUNCTION, numparams, types...]
-        else:
-            size_func = r.varint()
-            size_ups = r.varint()
-            size_locals = r.varint()
-            sig = r.take(size_func)
-            ups = r.take(size_ups)
-            info.upvalues = [type_name(b) for b in ups[: nups_hint or len(ups)]]
-            for _ in range(size_locals):  # type, register, startpc, length
-                r.u8()
-                r.u8()
-                r.varint()
-                r.varint()
-            info.locals = size_locals
-        if len(sig) >= 2 and sig[0] == LBC_TYPE_FUNCTION:
-            info.params = [type_name(b) for b in sig[2 : 2 + sig[1]]]
+        raw = parse_typeinfo(blob, types_version)
     except DecodeError:
         return None
-    return info
+    if raw is None:
+        return None
+    names = [[type_name(t, userdata) for t in tags] for tags in (raw.params, raw.upvalues, raw.locals)]
+    return TypeInfo(*names)
 
 
 def _read_constants(r: Reader, count: int, strings: list[bytes]) -> list[object]:
@@ -313,7 +304,9 @@ def _read_constants(r: Reader, count: int, strings: list[bytes]) -> list[object]
     return out
 
 
-def _parse_proto(r: Reader, index: int, version: int, types_version: int, strings: list[bytes]) -> Proto:
+def _parse_proto(
+    r: Reader, index: int, version: int, types_version: int, strings: list[bytes], userdata: dict[int, str]
+) -> Proto:
     r.u8()  # maxstacksize
     num_params = r.u8()
     nups = r.u8()
@@ -323,7 +316,7 @@ def _parse_proto(r: Reader, index: int, version: int, types_version: int, string
     if version >= 4:
         flags = r.u8()
         if types_version:
-            types = _parse_typeinfo(r.take(r.varint()), types_version, nups)
+            types = _parse_typeinfo(r.take(r.varint()), types_version, userdata)
     size_code = r.varint()
     code = list(struct.unpack(f"<{size_code}I", r.take(size_code * 4)))
     consts = _read_constants(r, r.varint(), strings)
@@ -362,18 +355,21 @@ def parse(data: bytes, roblox_encoded: bool | None = None) -> Chunk:
         raise DecodeError(f"unsupported bytecode version {version}")
     types_version = r.u8() if version >= 4 else 0
     strings = [r.take(r.varint()) for _ in range(r.varint())]
+    userdata: dict[int, str] = {}  # tagged userdata types, e.g. a host's Vector3 or Instance
     if types_version == 3:
-        while r.u8() != 0:
-            r.varint()
+        while (tag := r.u8()) != 0:
+            ref = r.varint()
+            if 0 < ref <= len(strings):
+                userdata[tag - 1] = strings[ref - 1].decode("utf-8", "replace")
     protos: list[Proto] = []
     for idx in range(r.varint()):
         if version >= 12:
             size = r.varint()
             start = r.pos
             r.skip(size)
-            protos.append(_parse_proto(Reader(data, start, start + size), idx, version, types_version, strings))
+            protos.append(_parse_proto(Reader(data, start, start + size), idx, version, types_version, strings, userdata))
         else:
-            protos.append(_parse_proto(r, idx, version, types_version, strings))
+            protos.append(_parse_proto(r, idx, version, types_version, strings, userdata))
     main = r.varint()
     if not 0 <= main < len(protos):
         raise DecodeError("main function index out of range")
@@ -1021,9 +1017,52 @@ def _splice(base: _Layout, alt: _Layout, index: int) -> str | None:
     a0, a1 = alt.span[index]
     body = alt.text[a0:a1]
     old, new = alt.upvalues.get(index, []), base.upvalues.get(index, [])
+    mapping = _alias_mapping(base.text, alt.text)
     if len(old) == len(new):
-        body = _rename(body, {o: n for o, n in zip(old, new) if o and n and o != n})
-    return base.text[:b0] + body + base.text[b1:]
+        mapping.update({o: n for o, n in zip(old, new) if o and n and o != n})
+    return base.text[:b0] + _rename(body, mapping) + base.text[b1:]
+
+
+_ALIAS = re.compile(r"^local\s+([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+)\s*;?\s*$", re.M)
+
+
+def _alias_mapping(base_text: str, alt_text: str) -> dict[str, str]:
+    """Names ``alt`` binds at the top to a library function (``local __fissionVectorCtor = vector.create``),
+    mapped to the base text's own name for it, or to the library path when the base has none."""
+    base = {}
+    for name, path in _ALIAS.findall(base_text):
+        base.setdefault(path, name)
+    mapping = {}
+    for name, path in _ALIAS.findall(alt_text):
+        target = base.get(path, path)
+        if target != name:
+            mapping[name] = target
+    return mapping
+
+
+def _strip_block_comments(text: str) -> str:
+    return re.sub(r"--\[(=*)\[.*?\]\1\]\s*", "", text, flags=re.S)
+
+
+def _no_gain_note(index: int, alt: dict, before: dict, after: dict, base: _Layout, alt_layout: _Layout) -> dict:
+    """Why splicing ``index`` from ``alt`` did not raise the script score (for --diagnose)."""
+    def scores(res: dict) -> dict[int, float]:
+        return {f["index"]: f["score"] for f in res["functions"]}
+
+    b, a = scores(before), scores(after)
+    dropped = [(i, b[i], a.get(i, 0.0)) for i in b if a.get(i, 0.0) < b[i] - 1e-6]
+    b0, b1 = base.span[index]
+    a0, a1 = alt_layout.span[index]
+    return {
+        "index": index,
+        "candidate": alt["candidate"],
+        "levels": [before.get("optLevel"), alt.get("optLevel"), after.get("optLevel")],
+        "fnBefore": b.get(index), "fnAlt": scores(alt).get(index), "fnAfter": a.get(index),
+        "scriptBefore": before["score"], "scriptAfter": after["score"],
+        "dropped": dropped[:6],
+        "upvalues": [base.upvalues.get(index, []), alt_layout.upvalues.get(index, [])],
+        "baseText": base.text[b0:b1][:1500], "altText": _strip_block_comments(alt_layout.text[a0:a1])[:1500],
+    }
 
 
 def merge_functions(
@@ -1040,6 +1079,7 @@ def merge_functions(
     alts: dict[int, _Layout | None] = {}
     swapped: Counter = Counter()
     skipped: Counter = Counter()  # why a better function was not swapped in
+    no_gain: list[dict] = []  # what happened when a better function did not raise the score
     tried = 0
     if base is None:
         skipped["baseLayout"] += 1
@@ -1077,6 +1117,8 @@ def merge_functions(
                 continue
             if res["score"] <= current["score"] + 1e-6:
                 skipped["noGain"] += 1
+                if len(no_gain) < 20:
+                    no_gain.append(_no_gain_note(index, results[ci], current, res, base, alts[ci]))
                 continue
             new_base = _layout(orig, compiler, text.encode("utf-8"))
             if new_base is None:
@@ -1092,6 +1134,7 @@ def merge_functions(
         "swapped": dict(swapped),
         "tried": tried,
         "skipped": dict(skipped),
+        **({"noGain": no_gain} if no_gain else {}),
         "counts": current["counts"],
         "functions": current["functions"] if swapped else None,
         "source": merged_source,
@@ -1216,7 +1259,7 @@ def _tally(totals: Counter, result: dict) -> None:
     totals["final:" + bucket(final)] += 1
 
 
-def _script_entry(result: dict) -> tuple[dict, bytes | None]:
+def _script_entry(result: dict, texts: bool = False) -> tuple[dict, bytes | None]:
     entry = {
         "best": result["best"],
         "bestScore": result["bestScore"],
@@ -1240,6 +1283,9 @@ def _script_entry(result: dict) -> tuple[dict, bytes | None]:
     if merged:
         source = merged.get("source")
         entry["merged"] = {k: merged.get(k) for k in ("score", "base", "swapped", "tried", "skipped", "counts", "functions")}
+        if merged.get("noGain"):  # source text only when asked (bench diagnosis on public test code)
+            entry["merged"]["noGain"] = [n if texts else {k: v for k, v in n.items() if not k.endswith("Text")}
+                                         for n in merged["noGain"]]  # fmt: skip
     return entry, source
 
 
@@ -1298,11 +1344,13 @@ BYTECODE_SUFFIXES = (".bin", ".luauc", ".bytecode")
 
 
 def score_folder(
-    folder: Path, compiler: Path, alts: list[tuple[str, Path]], merge: bool = True, out: Path | None = None
+    folder: Path, compiler: Path, alts: list[tuple[str, Path]], merge: bool = True, out: Path | None = None,
+    texts: bool = False,
 ) -> dict:
     """Bench mode: every bytecode file in ``folder`` against same-stem sources from each ``--alt`` folder.
 
-    No source names or text are printed or stored, only scores. With ``out``,
+    No source names or text are printed or stored, only scores (``texts`` keeps the
+    function text of failed swaps, for bench diagnosis only). With ``out``,
     the merged sources are written there as ``<stem>.luau``.
     """
     totals = Counter()
@@ -1321,7 +1369,7 @@ def score_folder(
             totals["noCandidate"] += 1
             continue
         result = pick(orig, compiler, candidates, merge=merge)
-        entry, merged_source = _script_entry(result)
+        entry, merged_source = _script_entry(result, texts)
         scripts.append({"bytecode": bc_path.name, **entry})
         _tally(totals, result)
         totals["scriptWin:" + (result["best"] or "none")] += 1
@@ -1390,6 +1438,58 @@ def write_best(
     return changed
 
 
+# --------------------------------------------------------------------------- types
+
+
+def type_report(files: list[Path]) -> dict:
+    """Function types kept in bytecode: hints for decompiled code (parameter and local types)."""
+    totals: Counter = Counter()
+    type_counts: Counter = Counter()
+    scripts = []
+    for f in files:
+        totals["files"] += 1
+        try:
+            chunk = parse(f.read_bytes())
+        except (DecodeError, OSError):
+            totals["unreadable"] += 1
+            continue
+        totals["scripts"] += 1
+        functions = []
+        for p in chunk.protos:
+            totals["functions"] += 1
+            if not p.types:
+                continue
+            totals["functionsWithTypeInfo"] += 1
+            if not p.types.informative:
+                continue
+            totals["functionsWithTypes"] += 1
+            type_counts.update(t for t in p.types.params + p.types.upvalues + p.types.locals if t != "any")
+            functions.append(
+                {
+                    "index": p.index,
+                    "name": p.name,
+                    "line": p.line,
+                    "params": p.types.params,
+                    "upvalues": p.types.upvalues,
+                    "locals": [t for t in p.types.locals if t != "any"],
+                }
+            )
+        if functions:
+            totals["scriptsWithTypes"] += 1
+            scripts.append({"file": str(f), "functions": functions})
+    return {"schema": SCHEMA, "totals": dict(sorted(totals.items())), "types": dict(type_counts.most_common()), "scripts": scripts}
+
+
+def _bytecode_files(paths: list[Path]) -> list[Path]:
+    out: list[Path] = []
+    for p in paths:
+        if p.is_dir():
+            out.extend(f for f in sorted(p.rglob("*")) if f.is_file() and f.suffix.lower() in (".bin", ".luac", ".bytecode"))
+        else:
+            out.append(p)
+    return out
+
+
 # --------------------------------------------------------------------------- CLI
 
 
@@ -1416,6 +1516,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--names", help="comma-separated candidate names")
     p.add_argument("--json", type=Path)
     p.add_argument("--merge", type=Path, metavar="OUT.luau", help="write the best script patched with better functions")
+    t = sub.add_parser("types", help="list the types kept in bytecode (needs no compiler)")
+    t.add_argument("paths", type=Path, nargs="+")
+    t.add_argument("--json", type=Path)
     e = sub.add_parser("export")
     e.add_argument("root", type=Path)
     e.add_argument("--alt", action="append", default=[], metavar="NAME=DIR", help="repeat; tried after Potassium's source, in this order")
@@ -1429,6 +1532,16 @@ def main(argv: list[str] | None = None) -> int:
     f.add_argument("--write-merged", type=Path, metavar="OUT_DIR", help="write the chosen source per file")
     f.add_argument("--no-merge", action="store_true")
     args = ap.parse_args(argv)
+
+    if args.cmd == "types":
+        report = type_report(_bytecode_files(args.paths))
+        for key, value in report["totals"].items():
+            print(f"{key}: {value}")
+        if report["types"]:
+            print("types: " + ", ".join(f"{k} {v}" for k, v in list(report["types"].items())[:12]))
+        if args.json:
+            args.json.write_text(json.dumps(report, indent=1, ensure_ascii=False), "utf-8")
+        return 0
 
     try:
         compiler = find_compiler(args.luau_compile)
