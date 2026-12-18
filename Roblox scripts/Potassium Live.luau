@@ -2083,7 +2083,8 @@ function OUTGOING.ensureHook()
 	local shared = OUTGOING.shared()
 	if shared then
 		if shared.version ~= OUTGOING.hookVersion then
-			return nil, "outgoing unavailable: a namecall hook from another agent version is installed (rejoin to reset)"
+			return nil,
+				"outgoing unavailable: a namecall hook from another agent version is installed (rejoin to reset)"
 		end
 		return shared, "reused"
 	end
@@ -2962,7 +2963,8 @@ PROBES.watch = function(args, b)
 		if out then
 			local arities = table.clone(out.ev.arities)
 			table.sort(arities)
-			record.outgoing = { count = out.count, arities = arities, types = EVIDENCE.types(out.ev), values = out.values }
+			record.outgoing =
+				{ count = out.count, arities = arities, types = EVIDENCE.types(out.ev), values = out.values }
 		end
 	end
 	local valuesDropped = sampleIds ~= nil and SAMPLES.trim(records, 10, 400 * 1024) or nil
