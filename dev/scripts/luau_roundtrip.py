@@ -378,9 +378,41 @@ def parse(data: bytes, roblox_encoded: bool | None = None) -> Chunk:
         raise DecodeError("main function index out of range")
     chunk = Chunk(version, types_version, protos, main)
     chunk.decode_key = _detect_key(chunk, roblox_encoded)
+    captures: dict[int, tuple[int, list[str]]] = {}
     for p in protos:
-        p.tokens, p.flow = _tokens(p, chunk.decode_key, protos)
+        p.tokens, p.flow = _tokens(p, chunk.decode_key, protos, captures)
+    _resolve_upvalues(protos, captures)
     return chunk
+
+
+_UPVALUE_SLOT = re.compile(r"(?<=[@.])u(\d+)(?=\.|$)")
+
+
+def _resolve_upvalues(protos: list[Proto], captures: dict[int, tuple[int, list[str]]]) -> None:
+    """Replace upvalue slot numbers in ``flow`` with what the parent captured into that slot.
+
+    A slot number alone says nothing: slots are numbered by first use inside the
+    function, so "return x" and "return y" both read slot 0 when each is the only
+    capture. What tells them apart is the parent's CAPTURE: which register (by
+    value or by reference) or which of the parent's own upvalues went into the slot.
+    """
+    memo: dict[tuple[int, int], str] = {}
+
+    def describe(index: int, slot: int, depth: int = 0) -> str:
+        if (index, slot) in memo:
+            return memo[(index, slot)]
+        parent, slots = captures.get(index, (None, []))
+        text = slots[slot] if slot < len(slots) else "?"
+        if text.startswith("up:u") and parent is not None and depth < 50:
+            text = "up:" + describe(parent, int(text[4:]), depth + 1)
+        memo[(index, slot)] = text
+        return text
+
+    for p in protos:
+        if any("@" in t and "u" in t for t in p.flow):
+            p.flow = [t if "@" not in t else t[: t.index("@")]
+                      + _UPVALUE_SLOT.sub(lambda m, i=p.index: "{" + describe(i, int(m.group(1))) + "}", t[t.index("@"):])
+                      for t in p.flow]  # fmt: skip
 
 
 def _ends_with_return(code: list[int], key: int) -> bool:
@@ -445,6 +477,8 @@ def _reads(name: str, a: int, b: int, c: int, aux: int) -> range | tuple:
         return (a, b)
     if name == "SETTABLE":
         return (a, b, c)
+    if name == "SETLIST":
+        return (a, *range(b, b + c - 1)) if c else (a, b)
     return ()
 
 
@@ -458,9 +492,14 @@ def _writes(name: str, a: int, b: int, c: int, aux: int) -> range | tuple:
     return (a,)
 
 
-def _tokens(p: Proto, key: int, protos: list[Proto]) -> tuple[list[str], list[str]]:
+def _tokens(
+    p: Proto, key: int, protos: list[Proto], captures: dict[int, tuple[int, list[str]]] | None = None
+) -> tuple[list[str], list[str]]:
+    """Tokens and flow for ``p``. What each closure it creates captures goes into ``captures``
+    (child proto -> (this proto, one entry per upvalue slot)); see _resolve_upvalues."""
     out: list[str] = []
     flow: list[str] = []
+    closure_child: int | None = None  # the closure the following CAPTURE instructions belong to
     values: dict[int, tuple[str, int]] = {r: ("p", r) for r in range(p.num_params)}
     produced = 0
 
@@ -508,13 +547,33 @@ def _tokens(p: Proto, key: int, protos: list[Proto]) -> tuple[list[str], list[st
                     values[a] = values[b]
                 else:
                     values.pop(a, None)
+            elif op == OP["CAPTURE"] and closure_child is not None and captures is not None:
+                # LuauCaptureType: 0 value of register B, 1 reference to register B, 2 this function's upvalue B
+                kind = {0: "val", 1: "ref"}.get(a)
+                captures[closure_child][1].append(f"{kind}:{origin(b)}" if kind else f"up:u{b}" if a == 2 else "?")
             continue
         name = OPS[op]
         d = struct.unpack("<h", struct.pack("<H", (w >> 16) & 0xFFFF))[0]
         if (name == "JUMP" and d == 0) or (name == "JUMPX" and (w >> 8) == 0):
             continue  # jump to the next instruction: a `continue` at the end of a loop body does nothing
         start = len(out)
-        source = "@" + ".".join(origin(r) for r in _reads(name, a, b, c, aux))
+        parts = [origin(r) for r in _reads(name, a, b, c, aux)]
+        if name in ("GETUPVAL", "SETUPVAL"):
+            parts.append(f"u{b}")  # replaced by what the parent captured into slot B (_resolve_upvalues)
+        elif name == "SETLIST":
+            parts.append(f"i{aux}")  # first array index written
+        if (name == "SETLIST" and c == 0) or (name in ("RETURN", "CALL", "CALLFB") and b == 0):
+            parts.append("*")  # values up to the stack top: the count comes from the call before
+        source = "@" + ".".join(parts)
+        if name in ("NEWCLOSURE", "DUPCLOSURE"):
+            child = None
+            if name == "NEWCLOSURE" and 0 <= d < len(p.children):
+                child = p.children[d]
+            elif name == "DUPCLOSURE" and 0 <= d < len(consts) and isinstance(consts[d], tuple) and consts[d][0] == "closure":
+                child = consts[d][1]
+            closure_child = child if isinstance(child, int) and 0 <= child < len(protos) else None
+            if closure_child is not None and captures is not None:
+                captures[closure_child] = (p.index, [])
         if name == "LOADB":
             out.append(f"b:{'true' if b else 'false'}")
         elif name == "LOADN":

@@ -45,6 +45,24 @@ MUTATIONS = [
     ("and -> or", "local function f(a, b) return a and b end\nreturn f\n", "local function f(a, b) return a or b end\nreturn f\n", False),
     ("t.Value = a -> b", "local function f(t, a, b) t.Value = a end\nreturn f\n", "local function f(t, a, b) t.Value = b end\nreturn f\n", False),
     ("g(a, b) -> g(b, a)", "local function f(a, b) return g(a, b) end\nreturn f\n", "local function f(a, b) return g(b, a) end\nreturn f\n", False),
+    ("{a} -> {b}", "local function f(a, b) return {a} end\nreturn f\n", "local function f(a, b) return {b} end\nreturn f\n", False),
+    ("{a, b} -> {b, a}", "local function f(a, b) return {a, b} end\nreturn f\n", "local function f(a, b) return {b, a} end\nreturn f\n", False),
+    ("{a, g()} -> {b, g()}", "local function f(a, b) return {a, g()} end\nreturn f\n",
+     "local function f(a, b) return {b, g()} end\nreturn f\n", False),
+    ("{g()} -> {(g())}", "local function f() return {g()} end\nreturn f\n", "local function f() return {(g())} end\nreturn f\n", False),
+    ("upvalue a -> b", "local function f(a, b) return function() return a end end\nreturn f\n",
+     "local function f(a, b) return function() return b end end\nreturn f\n", False),
+    ("upvalues a, b -> b, a", "local function f(a, b) return function() return a, b end end\nreturn f\n",
+     "local function f(a, b) return function() return b, a end end\nreturn f\n", False),
+    ("set upvalue a -> b", "local function f(a, b) return function(v) a = v end, function() return a, b end end\nreturn f\n",
+     "local function f(a, b) return function(v) b = v end, function() return a, b end end\nreturn f\n", False),
+    ("nested upvalue a -> b", "local function f(a, b) return function() return function() return a end end end\nreturn f\n",
+     "local function f(a, b) return function() return function() return b end end end\nreturn f\n", False),
+    ("rename table values", "local function f(a, b) return {a, b} end\nreturn f\n", "local function f(x, y) return {x, y} end\nreturn f\n", True),
+    ("rename upvalues", "local function f(a, b) return function() return a, b end end\nreturn f\n",
+     "local function f(x, y) return function() return x, y end end\nreturn f\n", True),
+    ("upvalue through an alias", "local function f(a) return function() return a end end\nreturn f\n",
+     "local function f(a) local c = a return function() return c end end\nreturn f\n", True),
     ("rename parameters", "local function f(a, b) return a - b end\nreturn f\n", "local function f(x, y) return x - y end\nreturn f\n", True),
     ("extra local", "local function f(a, b) return a - b end\nreturn f\n", "local function f(a, b) local r = a - b return r end\nreturn f\n", True),
     ("local alias", "local function f(t) return t.Value end\nreturn f\n", "local function f(t) local o = t return o.Value end\nreturn f\n", True),
@@ -94,6 +112,24 @@ def function(result, name):
 
 
 class Parse(unittest.TestCase):
+    def test_upvalue_slots_become_what_the_parent_captured(self):
+        def proto(index, flow, children=()):
+            p = rt.Proto(index, 0, 0, False, [], [], list(children), 1, None)
+            p.flow = list(flow)
+            return p
+
+        def resolve(caps):
+            protos = [proto(0, ["uv@u0", "ret@0"]), proto(1, ["uv@u0", "suv@0.u1"]), proto(2, ["closure"], [1, 0])]
+            rt._resolve_upvalues(protos, caps)
+            return [p.flow for p in protos]
+
+        got = resolve({1: (2, ["val:p0", "ref:3"]), 0: (1, ["up:u1"])})
+        self.assertEqual(got[1], ["uv@{val:p0}", "suv@0.{ref:3}"])
+        self.assertEqual(got[0][0], "uv@{up:ref:3}")  # slot 0 of the inner function is the parent's slot 1
+        other = resolve({1: (2, ["val:p1", "ref:3"]), 0: (1, ["up:u1"])})
+        self.assertNotEqual(got[1], other[1], "same slot, different capture: not the same value")
+        self.assertEqual(resolve({})[1][0], "uv@{?}")
+
     def test_flow_keeps_operand_origins_but_not_registers(self):
         plain, renamed = load("sample.bin"), load("sample-renamed.bin")
         self.assertEqual([p.flow for p in plain.protos], [p.flow for p in renamed.protos])
