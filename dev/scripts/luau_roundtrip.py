@@ -487,6 +487,9 @@ def _reads(name: str, a: int, b: int, c: int, aux: int) -> range | tuple:
         return (b,)
     if name in ("SUBRK", "DIVRK"):
         return (c,)
+    if name == "FORNPREP" or name.startswith("FORGPREP"):
+        # Numeric: limit, step, initial index. Generic: iterator, state, control.
+        return range(a, a + 3)
     if name == "CONCAT":
         return range(b, c + 1)
     if name in ("JUMPIF", "JUMPIFNOT", "SETGLOBAL", "SETUPVAL") or name.startswith("JUMPXEQK"):
@@ -507,6 +510,9 @@ def _writes(name: str, a: int, b: int, c: int, aux: int) -> range | tuple:
         return ()
     if name in ("CALL", "CALLFB"):
         return range(a, a + c - 1) if c else (a,)
+    if name == "FORNPREP":
+        # The induction variable in the body is no longer just its initial value.
+        return (a + 2,)
     if name == "GETVARARGS":
         return range(a, a + b - 1) if b else (a,)
     return (a,)
