@@ -710,6 +710,30 @@ class SweepAndAgentContractTests(probe_tests.Base):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("OUTGOING_OK", r.stdout)
 
+    def test_permanent_namecall_hook_harness(self):
+        luau = shutil.which("luau")
+        if not luau:
+            self.skipTest("luau CLI not installed")
+        text = LUAU.read_text(encoding="utf-8")
+        block = text.split("-- OUTGOING-HOOK-BEGIN")[1].split("-- OUTGOING-HOOK-END")[0]
+        script = HARNESS_HEAD + block + PERMANENT_BODY
+        with tempfile.TemporaryDirectory(prefix="outhook-") as d:
+            path = Path(d) / "t.luau"
+            path.write_text(script, encoding="utf-8")
+            r = subprocess.run([luau, str(path)], capture_output=True, text=True, encoding="utf-8", timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("PERMANENT_OK", r.stdout)
+
+    def test_namecall_hook_is_installed_once_and_never_restored(self):
+        text = LUAU.read_text(encoding="utf-8")
+        # one install site (OUTGOING.ensureHook) and no restore call anywhere
+        self.assertEqual(text.count('"__namecall"'), 1)
+        self.assertIn('pcall(hookmetamethod, game, "__namecall", hook)', text)
+        self.assertNotIn("hookCtx.original)", text)
+        for needle in ('OUTGOING.sharedKey = "__AHL_LIVE_NAMECALL"', "env[OUTGOING.sharedKey] = shared", "if handler == nil then",
+                       "pcall(OUTGOING.deactivate, hookCtx)", "pcall(OUTGOING.deactivate, nil)"):
+            self.assertIn(needle, text)
+
     def run_observer_harness(self):
         luau = shutil.which("luau")
         if not luau:
@@ -831,6 +855,76 @@ assert(pcall(hookmetamethod, nil, "__namecall", orig) and installed == orig, "re
 print("OUTGOING_OK")
 """
 
+
+PERMANENT_BODY = """
+env = {}
+probeCapabilities = { hookmetamethod = true }
+hookBroken = false
+game = {}
+function newcclosure(f) return f end
+local base = function(self, ...) return "base", select("#", ...) end
+installed = base
+installs = 0
+function hookmetamethod(obj, name, fn)
+	installs += 1
+	local prev = installed
+	installed = fn
+	return prev
+end
+local remote = {}
+local shared, how = OUTGOING.ensureHook()
+assert(shared and how == "installed" and installs == 1 and env.__AHL_LIVE_NAMECALL == shared, "install")
+local ours = installed
+
+-- idle: pure pass-through, nothing recorded, nil holes kept
+local r, n = ours(remote, 1, nil, 3)
+assert(r == "base" and n == 3, "idle pass-through")
+
+-- a second watch or a re-run of the agent (same getgenv) reuses the hook: no second install
+local again, how2 = OUTGOING.ensureHook()
+assert(again == shared and how2 == "reused" and installs == 1, "reuse")
+
+-- another script (a hub) hooks after us: hub -> ours -> base
+local hubSeen = 0
+local hubOld
+hubOld = hookmetamethod(game, "__namecall", function(self, ...)
+	hubSeen += 1
+	return hubOld(self, ...)
+end)
+local hub = installed
+
+-- a watch records through the hub's chain
+local rec = OUTGOING.newRecord()
+local ctx = { byRemote = { [remote] = rec } }
+OUTGOING.activate(shared, ctx)
+local a, cnt = hub(remote, "x", 2)
+assert(a == "base" and cnt == 2 and rec.count == 1 and hubSeen == 1, "active record through hub")
+
+-- end of the watch: only the flag changes, the hub stays on top of the chain
+OUTGOING.deactivate(ctx)
+assert(installed == hub and installs == 2, "hub hook must stay installed after the watch")
+hub(remote, "y")
+assert(rec.count == 1 and hubSeen == 2, "idle after deactivate")
+
+-- a stale ctx never switches off a newer watch
+local ctx2 = { byRemote = { [remote] = rec } }
+OUTGOING.activate(shared, ctx2)
+OUTGOING.deactivate(ctx)
+hub(remote, "z")
+assert(rec.count == 2, "stale deactivate turned off a newer watch")
+
+-- agent Stop(): everything idle, hook still installed
+OUTGOING.deactivate(nil)
+hub(remote, "w")
+assert(rec.count == 2 and installed == hub and installs == 2, "stop")
+
+-- unsupported executor: no install, clear reason
+env = {}
+probeCapabilities = { hookmetamethod = false }
+local none, why = OUTGOING.ensureHook()
+assert(none == nil and string.find(why, "unsupported", 1, true) and installs == 2, "unsupported")
+print("PERMANENT_OK")
+"""
 
 OBSERVE_HEAD = """
 local root = "AHL Live/test"

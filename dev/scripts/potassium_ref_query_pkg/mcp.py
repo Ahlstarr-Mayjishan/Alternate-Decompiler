@@ -454,15 +454,27 @@ _BRAIN_TOOLS = [
 _LIVE_TOOLS = [
     {
         "name": "live_inspect",
-        "description": "Live probe (needs Live Mode agent): inspect an Instance in the running game by path (class, attributes, tags, key props, children); module=true also snapshots a loaded ModuleScript. Adds a `static` cross-reference (script role, remote senders/listeners, hash unchanged/changed since export).",
+        "description": "Live probe: inspect an Instance in the running game by path (class, attributes, tags, key props, children, `static` cross-reference); module=true snapshots a loaded ModuleScript. `find` searches under path (default whole game) by name, class, attribute or tag, e.g. Models with ProtectFromPlayers=true.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "e.g. ReplicatedStorage/Remotes/Action or game.Players.<LocalPlayer>.PlayerGui."},
                 "depth": {"type": "integer", "description": "Child levels 0..3 (default 1).", "default": 1, "minimum": 0, "maximum": 3},
                 "module": {"type": "boolean", "description": "Also snapshot the ModuleScript's return value (loaded modules only).", "default": False},
+                "find": {
+                    "type": "object",
+                    "description": "Search mode (read-only). All given filters must match; at least one of name, className, attribute, tag.",
+                    "properties": {
+                        "name": {"type": "string", "description": "Case-insensitive substring of Instance.Name."},
+                        "className": {"type": "string", "description": "Class or base class (IsA), e.g. Model, BasePart."},
+                        "attribute": {"type": "string", "description": "Attribute that must be set."},
+                        "attributeValue": {"type": ["string", "number", "boolean"], "description": "Exact attribute value (optional)."},
+                        "tag": {"type": "string", "description": "CollectionService tag."},
+                        "max": {"type": "integer", "description": "Max results 1..200 (default 50).", "default": 50, "minimum": 1, "maximum": 200},
+                        "maxScan": {"type": "integer", "description": "Max instances scanned 1..50000 (default 20000).", "default": 20000, "minimum": 1, "maximum": 50000},
+                    },
+                },
             },
-            "required": ["path"],
         },
     },
     {
@@ -475,6 +487,7 @@ _LIVE_TOOLS = [
                 "targets": {"type": "array", "maxItems": 10, "items": {"type": "object", "properties": {"path": {"type": "string"}, "kind": {"type": "string", "enum": ["event", "attribute", "value"]}, "name": {"type": "string"}}, "required": ["path", "kind"]}},
                 "seconds": {"type": "integer", "description": "Window 1..15 (default 5); sweep (remote \"*\") 1..30 (default 10).", "default": 5, "minimum": 1, "maximum": 30},
                 "outgoing": {"type": "boolean", "default": False, "description": "Opt-in. Hooks __namecall (hookmetamethod) to record client->server FireServer/InvokeServer argument types (never values); persisted as C->S evidence. Anti-cheat risk on games that detect metamethod hooks. Reports outgoingSupported/outgoingHook."},
+                "sampleValues": {"type": "boolean", "default": False, "description": "Opt-in. Adds up to 5 masked value samples per remote and direction where the default reply has none: client->server (with outgoing=true) and the \"*\" sweep. Numbers, booleans, short strings, Enum names, Instance class+path, shallow tables; player names and UserIds masked. Reply only, never persisted."},
             },
         },
     },
