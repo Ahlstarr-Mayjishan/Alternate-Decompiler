@@ -57,6 +57,38 @@ def function(result, name):
     return next(f for f in result["functions"] if f["name"] == name)
 
 
+class BenchmarkCoverage(unittest.TestCase):
+    def test_dropped_cases_are_visible(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        import roundtrip_bench as bench
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("a", "b", "c"):
+                (root / (name + ".luau")).touch()
+            args = ["--bench-dir", tmp, "--bin", tmp, "--corpus", tmp, "--luau", "fake", "--luau-compile",
+                    "fake", "--json", str(root / "report.json"), "--md", str(root / "report.md")]
+            with patch.object(bench, "_load_bench") as loader, patch.object(bench.subprocess, "run") as compile_case:
+                harness = loader.return_value
+                harness.load_tools.return_value = ([SimpleNamespace(name="mock")], [])
+                harness.run_script.side_effect = [None, (1, b""), (0, b"")]
+                harness.run_tool.return_value = SimpleNamespace(produced=False, timed_out=True)
+                compile_case.side_effect = [SimpleNamespace(returncode=0, stdout=data) for data in (b"", b"ok")]
+                with patch.object(bench.rt, "score_folder", return_value={"scripts": [], "totals": {}}):
+                    self.assertEqual(bench.main(args), 0)
+                report = json.loads((root / "report.json").read_text())
+                self.assertEqual(report["coverage"], {"planned": 6, "included": 1, "referenceFailed": 4,
+                                                      "compileFailed": 1, "duplicate": 0})
+                self.assertIn("1/6", (root / "report.md").read_text())
+                harness.run_script.side_effect = [None] * 3
+                self.assertEqual(bench.main(args), 2)
+                empty = json.loads((root / "report.json").read_text())
+                self.assertEqual(empty["coverage"]["included"], 0)
+                self.assertEqual(empty["rows"], {})
+
+
 class Parse(unittest.TestCase):
     def test_tokens_keep_names_and_constants_not_registers(self):
         c = load("sample.bin")
