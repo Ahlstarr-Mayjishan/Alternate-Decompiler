@@ -598,6 +598,11 @@ def _tokens(
                     values[a] = values[b]
                 else:
                     values.pop(a, None)
+                # A parent assignment is observable through a live reference
+                # even if the parent never reads the destination again.
+                if a in ref_cells and a != b:
+                    out.append("cellwrite")
+                    flow.append(f"cellwrite@cell{ref_cells[a]}:{origin(b)}")
             elif op == OP["CLOSEUPVALS"]:
                 # A later local may reuse a register after its cell closes.
                 ref_cells = {r: cell for r, cell in ref_cells.items() if r < a}
@@ -735,6 +740,11 @@ def _tokens(
             loop = pc + 1 + d
             count = code[loop + 1] & 0xFF if 0 <= loop + 1 < n and ((code[loop] & 0xFF) * key) & 0xFF == OP["FORGLOOP"] else 0
             targets = range(a + 3, a + 3 + count)
+        if ref_cells:
+            for slot, r in enumerate(targets):
+                if r in ref_cells:
+                    out.append("cellwrite")
+                    flow.append(f"cellwrite@cell{ref_cells[r]}:result{slot + 1}")
         # A single producer can return several values. Track the selected slot
         # without changing earlier origins when unused trailing results exist.
         if name in ("CALL", "CALLFB", "GETVARARGS") and targets:
