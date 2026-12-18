@@ -695,7 +695,8 @@ def _seq_ratio(a: list[str], b: list[str]) -> float:
         return 0.0
     sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
     if len(a) + len(b) > BIG_SEQUENCE:
-        return sm.quick_ratio()
+        # quick_ratio ignores order. Equality was already ruled out above.
+        return min(sm.quick_ratio(), 0.9999)
     return sm.ratio()
 
 
@@ -804,6 +805,11 @@ def undeclared_locals(orig_tokens: list[str], cand_tokens: list[str]) -> list[st
     return sorted(n for n in _global_names(cand_tokens) - _global_names(orig_tokens) if _GENERATED.match(n))
 
 
+def _reported_score(score: float) -> float:
+    """Four decimal places, reserving EXACT for a genuinely exact input."""
+    return EXACT if score == EXACT else min(round(score, 4), 0.9999)
+
+
 def compare(orig: Chunk, cand: Chunk) -> dict:
     """Score every original function against its match in the recompiled candidate."""
     functions: list[dict] = []
@@ -828,7 +834,7 @@ def compare(orig: Chunk, cand: Chunk) -> dict:
             return
         cp = cand.protos[ci]
         total, detail = score_pair(op, cp)
-        record.update(score=round(total, 4), candidateLine=cp.line, candidateIndex=ci, **detail)
+        record.update(score=_reported_score(total), candidateLine=cp.line, candidateIndex=ci, **detail)
         if detail.get("evidence") == "insufficient":
             record["reason"] = "insufficient-evidence"
         leaked = undeclared_locals(op.tokens, cp.tokens)
@@ -844,7 +850,7 @@ def compare(orig: Chunk, cand: Chunk) -> dict:
             walk(i, None, 0)
     weight = sum(f["weight"] for f in functions) or 1
     script = sum(f["score"] * f["weight"] for f in functions) / weight
-    return {"score": round(script, 4), "functions": functions, "counts": bucket_counts(functions)}
+    return {"score": _reported_score(script), "functions": functions, "counts": bucket_counts(functions)}
 
 
 def bucket(score: float) -> str:
