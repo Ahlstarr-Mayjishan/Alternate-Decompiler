@@ -405,7 +405,8 @@ def _const_token(c: object) -> str:
         if kind == "imp":
             return f"imp:{value}"
         if kind == "vector":
-            return "vec:" + ",".join(f"{v:g}" for v in value)
+            # Six significant digits can collapse distinct float32 and float64 components.
+            return "vec:" + ",".join(map(repr, value))
         return kind
     return "k?"
 

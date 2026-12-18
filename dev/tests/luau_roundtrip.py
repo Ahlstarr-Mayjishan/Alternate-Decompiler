@@ -71,6 +71,19 @@ class Parse(unittest.TestCase):
         self.assertIn("sk:Health", damage.tokens)
         self.assertFalse(any(t.startswith("move") for p in c.protos for t in p.tokens))
 
+    def test_adjacent_vector_components_do_not_score_exact(self):
+        def proto(tag, fmt, value):
+            raw = bytes([tag]) + struct.pack(fmt, 0, value, 0, 0)
+            consts = rt._read_constants(rt.Reader(raw), 1, [])
+            token = rt._const_token(consts[0])
+            return rt.Proto(0, 0, 0, False, [], consts, [], 1, None, tokens=[token, "ret"])
+
+        for tag, fmt, step in ((rt.K_VECTOR, "<4f", 2**-23), (rt.K_VECTORD, "<4d", 2**-52)):
+            with self.subTest(fmt=fmt):
+                orig = proto(tag, fmt, 1.0)
+                self.assertEqual(rt.score_pair(orig, proto(tag, fmt, 1.0))[0], rt.EXACT)
+                self.assertLess(rt.score_pair(orig, proto(tag, fmt, 1.0 + step))[0], rt.EXACT)
+
     def test_roblox_encoded_opcodes_are_detected(self):
         raw = (FIX / "sample.bin").read_bytes()
         enc = roblox_encode(raw)
