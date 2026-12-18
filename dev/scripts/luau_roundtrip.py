@@ -539,9 +539,14 @@ def _tokens(
     def order(x: int, y: int) -> str:
         return ":ab" if written.get(x, -1) <= written.get(y, -1) else ":ba"
 
+    # Use normalized token positions, not raw word offsets: aliases and
+    # feedback words can change the bytecode size without moving a call.
+    forward: dict[int, list[int]] = {}
     i = 0
     n = len(code)
     while i < n:
+        for branch in forward.pop(i, ()):
+            flow[branch] += f".skip{len(flow) - branch - 1}"
         w = code[i]
         op = ((w & 0xFF) * key) & 0xFF
         pc = i
@@ -662,6 +667,8 @@ def _tokens(
             out.append(SIMPLE[name])
         else:
             out.append(name.lower())
+        if (name in BRANCH or name.startswith("JUMPXEQK")) and d >= 0:
+            forward.setdefault(pc + 1 + d, []).append(start)
         if name not in NO_WRITE:
             written[a] = pc
         closure_flow = len(flow) if name in ("NEWCLOSURE", "DUPCLOSURE") and len(out) > start else None
@@ -682,6 +689,8 @@ def _tokens(
             top = a
         if self_value is not None:
             values[a + 1] = self_value  # NAMECALL also copies the object into A+1 as self
+    if forward:
+        p.unproven.append("conditional branch target is not an instruction")
     return out, flow
 
 
