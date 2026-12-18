@@ -21,7 +21,12 @@ end
 local HttpService = game:GetService("HttpService")
 local options = env.__AHL_LIVE_OPTIONS or {}
 local CONFIG = {
-	Root = options.Root or ("AHL Live/" .. tostring(game.PlaceId) .. "-" .. tostring(os.time())),
+	-- One folder per place: a rerun continues in it (Resume) instead of starting a new timestamped folder.
+	Root = options.Root or ("AHL Live/" .. tostring(game.PlaceId)),
+	Resume = options.Resume ~= false,
+	-- Sources already decompiled by the Native Exporter for this place are reused by hash (no decompile).
+	ReuseSourcesFrom = type(options.ReuseSourcesFrom) == "string" and options.ReuseSourcesFrom
+		or ("potassium_native_decompile_" .. tostring(game.PlaceId)),
 	WebSocketUrl = options.WebSocketUrl,
 	PollSeconds = type(options.PollSeconds) == "number" and options.PollSeconds or 2,
 	BudgetSeconds = type(options.BudgetSeconds) == "number" and options.BudgetSeconds or 1.5,
@@ -85,6 +90,8 @@ local state = {
 	decompiled = 0,
 	remotes = 0,
 	changed = 0,
+	reused = 0,
+	carried = 0,
 }
 local connections = {}
 local known = {} -- [Instance] = { id, rev, hash }
@@ -129,8 +136,176 @@ writefile(
 		session = session,
 	})
 )
-writefile(root .. "/manifest.partial.jsonl", "")
-writefile(root .. "/remotes.partial.jsonl", "")
+-- RESUME-BEGIN
+-- Earlier runs in this folder: the manifest keeps the latest rev per liveId and the remotes, so a rerun only
+-- decompiles scripts that are new or whose hash changed. A script seen again takes over its old liveId
+-- (claimCarried), so the receiver's latest-rev-per-liveId compaction never shows it twice.
+local carriedByPath = {} -- [robloxPath] = { {id, rev, hash, className, status, sourceFile, claimed}, ... }
+local knownRemoteKeys = {} -- [className .. "|" .. robloxPath] = true
+
+local function readJsonLines(path, decode)
+	local out = {}
+	local okFile, exists = pcall(isfile, path)
+	if not okFile or not exists then
+		return out
+	end
+	local okRead, text = pcall(readfile, path)
+	if not okRead or type(text) ~= "string" then
+		return out
+	end
+	local count = 0
+	for line in string.gmatch(text, "[^\r\n]+") do
+		local ok, value = pcall(decode, line)
+		if ok and type(value) == "table" and type(value.robloxPath) == "string" then
+			out[#out + 1] = value
+		end
+		count = count + 1
+		if count % 500 == 0 then
+			task.wait()
+		end
+	end
+	return out
+end
+
+local function encodeLines(records, encode)
+	local lines = {}
+	for i, record in ipairs(records) do
+		local ok, line = pcall(encode, record)
+		if ok then
+			lines[#lines + 1] = line
+		end
+		if i % 500 == 0 then
+			task.wait()
+		end
+	end
+	if #lines == 0 then
+		return ""
+	end
+	return table.concat(lines, "\n") .. "\n"
+end
+
+-- Latest rev per liveId (records without one get a new id). Returns (records in liveId order, highest id).
+local function compactCarry(records)
+	local maxId = 0
+	for _, record in ipairs(records) do
+		local id = tonumber(record.liveId)
+		if id and id > maxId then
+			maxId = id
+		end
+	end
+	local latest, ids = {}, {}
+	for _, record in ipairs(records) do
+		local id = tonumber(record.liveId)
+		if not id then
+			maxId = maxId + 1
+			id = maxId
+			record.liveId = id
+		end
+		local old = latest[id]
+		if old == nil then
+			ids[#ids + 1] = id
+		end
+		if old == nil or (tonumber(record.rev) or 0) >= (tonumber(old.rev) or 0) then
+			latest[id] = record
+		end
+	end
+	table.sort(ids)
+	local out = {}
+	for i, id in ipairs(ids) do
+		local record = latest[id]
+		record.index = i
+		out[i] = record
+	end
+	return out, maxId
+end
+
+local function remoteKeyOf(record)
+	return tostring(record.className) .. "|" .. tostring(record.robloxPath)
+end
+
+-- Rewrites the manifest and remotes as the compacted carry. Returns (scripts, remotes, highest liveId).
+local function loadCarry(dir, decode, encode)
+	local scripts, maxId = compactCarry(readJsonLines(dir .. "/manifest.partial.jsonl", decode))
+	for _, record in ipairs(scripts) do
+		local list = carriedByPath[record.robloxPath]
+		if not list then
+			list = {}
+			carriedByPath[record.robloxPath] = list
+		end
+		list[#list + 1] = {
+			id = record.liveId,
+			rev = tonumber(record.rev) or 1,
+			hash = record.bytecodeHash,
+			className = record.className,
+			status = record.status,
+			sourceFile = record.sourceFile,
+		}
+	end
+	local remotes = {}
+	for _, record in ipairs(readJsonLines(dir .. "/remotes.partial.jsonl", decode)) do
+		local key = remoteKeyOf(record)
+		if not knownRemoteKeys[key] then
+			knownRemoteKeys[key] = true
+			remotes[#remotes + 1] = record
+			record.index = #remotes
+		end
+	end
+	writefile(dir .. "/manifest.partial.jsonl", encodeLines(scripts, encode))
+	writefile(dir .. "/remotes.partial.jsonl", encodeLines(remotes, encode))
+	return scripts, remotes, maxId
+end
+
+-- The earlier run's entry for this path and class, once per instance (duplicate siblings each get their own).
+local function claimCarried(path, className)
+	local list = carriedByPath[path]
+	if not list then
+		return nil
+	end
+	for _, prior in ipairs(list) do
+		if not prior.claimed and prior.className == className then
+			prior.claimed = true
+			return prior
+		end
+	end
+	return nil
+end
+
+-- A source written earlier for this exact bytecode hash, here or in the Native Exporter folder of this place.
+local function cachedSource(hash, dirs, maxBytes)
+	if type(hash) ~= "string" or not string.match(hash, "^[%w_%-]+$") then
+		return nil
+	end
+	for _, dir in ipairs(dirs) do
+		local path = dir .. "/sources/" .. hash .. ".luau"
+		local okFile, exists = pcall(isfile, path)
+		if okFile and exists then
+			local okRead, text = pcall(readfile, path)
+			if okRead and type(text) == "string" and text ~= "" and #text <= maxBytes then
+				return text
+			end
+		end
+	end
+	return nil
+end
+-- RESUME-END
+
+if CONFIG.Resume then
+	local scripts, remotes, maxId = loadCarry(root, function(line)
+		return HttpService:JSONDecode(line)
+	end, function(value)
+		return HttpService:JSONEncode(value)
+	end)
+	nextIndex, nextLiveId, nextRemoteIndex = #scripts, maxId, #remotes
+	state.carried = #scripts
+	if #scripts > 0 or #remotes > 0 then
+		print(
+			("[AHL Live] continuing in %s: %d scripts, %d remotes from earlier runs"):format(root, #scripts, #remotes)
+		)
+	end
+else
+	writefile(root .. "/manifest.partial.jsonl", "")
+	writefile(root .. "/remotes.partial.jsonl", "")
+end
 if not try(isfile, root .. "/evidence.partial.jsonl") then
 	pcall(writefile, root .. "/evidence.partial.jsonl", "")
 end
@@ -199,6 +374,8 @@ local function writeStatus()
 		changed = state.changed,
 		remotes = state.remotes,
 		queue = #queue,
+		reused = state.reused,
+		carried = state.carried,
 	}
 	if observeStatusFn then
 		local okObserve, observe = pcall(observeStatusFn)
@@ -255,6 +432,8 @@ local function scriptHash(instance, source)
 		))
 end
 
+local SOURCE_DIRS = { root, CONFIG.ReuseSourcesFrom }
+
 local function decompileFailureText(value: any): string?
 	if type(value) ~= "string" then
 		return nil
@@ -293,19 +472,45 @@ local function processScript(instance)
 	if entry and hash ~= nil and entry.hash == hash then
 		return
 	end
+	local robloxPath = safeJsonString(try(instance.GetFullName, instance) or instance.Name, 1000)
 	if not entry then
-		nextLiveId += 1
-		entry = { id = nextLiveId, rev = 0 }
-		known[instance] = entry
+		local prior = claimCarried(robloxPath, instance.ClassName)
+		if prior then
+			entry = { id = prior.id, rev = prior.rev, hash = prior.hash }
+			known[instance] = entry
+			if
+				hash ~= nil
+				and prior.hash == hash
+				and prior.status == "decompiled"
+				and type(prior.sourceFile) == "string"
+				and try(isfile, root .. "/" .. prior.sourceFile)
+			then
+				state.reused += 1
+				return -- unchanged since an earlier run: its record is already in the manifest
+			end
+			state.changed += 1
+		else
+			nextLiveId += 1
+			entry = { id = nextLiveId, rev = 0 }
+			known[instance] = entry
+		end
 	else
 		state.changed += 1
 	end
 	entry.rev += 1
-	local source
-	local ok, result = pcall(decompile, instance)
-	local failedBanner = if ok and type(result) == "string" then decompileFailureText(result) else nil
-	if ok and type(result) == "string" and result ~= "" and not failedBanner then
-		source = result
+	local source = cachedSource(hash, SOURCE_DIRS, CONFIG.MaxSourceBytes)
+	if source and decompileFailureText(source) then
+		source = nil -- an earlier run saved a failure banner as the source: decompile again
+	end
+	local reusedSource = source ~= nil
+	local ok, result = true, nil
+	local failedBanner = nil
+	if not source then
+		ok, result = pcall(decompile, instance)
+		failedBanner = if ok and type(result) == "string" then decompileFailureText(result) else nil
+		if ok and type(result) == "string" and result ~= "" and not failedBanner then
+			source = result
+		end
 	end
 	hash = scriptHash(instance, source)
 	entry.hash = hash
@@ -316,7 +521,7 @@ local function processScript(instance)
 		rev = entry.rev,
 		name = safeJsonString(instance.Name, 200),
 		className = instance.ClassName,
-		robloxPath = safeJsonString(try(instance.GetFullName, instance) or instance.Name, 1000),
+		robloxPath = robloxPath,
 		pathSegments = pathSegments(instance),
 		bytecodeHash = hash,
 		decompiler = "potassium-live",
@@ -330,7 +535,12 @@ local function processScript(instance)
 			writefile(root .. "/" .. record.sourceFile, source)
 		end
 		big = #source > CONFIG.BigScriptBytes
-		state.decompiled += 1
+		if reusedSource then
+			record.cached = true
+			state.reused += 1
+		else
+			state.decompiled += 1
+		end
 	else
 		record.status = "failed"
 		record.decompiler = "none"
@@ -378,6 +588,12 @@ local function noteRemote(instance)
 		return
 	end
 	knownRemotes[instance] = true
+	local robloxPath = safeJsonString(try(instance.GetFullName, instance) or instance.Name, 1000)
+	local key = remoteKeyOf({ className = instance.ClassName, robloxPath = robloxPath })
+	if knownRemoteKeys[key] then
+		return -- already in remotes.partial.jsonl (earlier run or a same-named sibling)
+	end
+	knownRemoteKeys[key] = true
 	nextRemoteIndex += 1
 	state.remotes += 1
 	table.insert(
@@ -386,7 +602,7 @@ local function noteRemote(instance)
 			index = nextRemoteIndex,
 			name = safeJsonString(instance.Name, 200),
 			className = instance.ClassName,
-			robloxPath = safeJsonString(try(instance.GetFullName, instance) or instance.Name, 1000),
+			robloxPath = robloxPath,
 			pathSegments = pathSegments(instance),
 		})
 	)
