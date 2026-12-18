@@ -403,6 +403,21 @@ def with_userdata_type(data, type_name, param_tag_from, param_tag_to):
 
 
 class Types(unittest.TestCase):
+    def test_parameter_type_mismatch_cannot_score_exact(self):
+        def proto(param):
+            types = rt.TypeInfo(params=[param]) if param else None
+            return rt.Proto(0, 1, 0, False, [], [], [], 1, None, types=types, tokens=["ret"])
+
+        orig = proto("number")
+        score, detail = rt.score_pair(orig, proto("string"))
+        self.assertEqual(detail["types"], 0.0)
+        self.assertLess(score, rt.EXACT)
+        self.assertEqual(rt.score_pair(orig, proto("number"))[0], rt.EXACT)
+        for param in (None, "any"):
+            score, detail = rt.score_pair(orig, proto(param))
+            self.assertNotIn("types", detail)
+            self.assertEqual(score, rt.EXACT)
+
     def test_parameter_and_local_types(self):
         c = load("typed.bin")
         add = next(p for p in c.protos if p.name == "add")
