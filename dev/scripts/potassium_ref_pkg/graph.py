@@ -8,6 +8,7 @@ from .analyzer import _clean_inline, build_shared_global_map, _extract_module_di
 from .packets import extract_packets
 from .pacing import summarize_remote as summarize_pacing
 from .anticheat import build_anti_cheat_map
+from .animhooks import build_animation_hooks
 from .argtypes import (PROVENANCE as ARG_TYPE_PROVENANCE, USAGE_PROVENANCE, FORWARD_VIA, WRAPPER_VIA, PARAM_USAGE_VIA,
                        merge_payload_keys, merge_slot_types)
 from .arch_detect import build_unique_remote_name_map, detect_network_architecture, extract_module_oop_remote_wrappers, extract_service_rpc_map
@@ -1093,6 +1094,7 @@ def build_graph(export, watch, previous, spy_events=None):
     net_arch = detect_network_architecture(export, edges, unresolved, stats)
     packet_table = extract_packets(export)
     anti_cheat = build_anti_cheat_map(export)
+    animation_hooks = build_animation_hooks(export)
     domain_counts = {}
     for _item in scripts.values():
         _ctx = _item.get("executionContext") or "unknown"
@@ -1107,7 +1109,7 @@ def build_graph(export, watch, previous, spy_events=None):
              "networkArchitecture": net_arch,
              "packets": packet_table["packets"], "packetEdges": packet_table["packetEdges"],
              "packetNote": packet_table["note"],
-             "antiCheat": anti_cheat, "executionDomains": dict(sorted(domain_counts.items())),
+             "antiCheat": anti_cheat, "animationHooks": animation_hooks, "executionDomains": dict(sorted(domain_counts.items())),
              "uiMap": ui_map, "actionMap": action_map, "dataSchemas": data_schemas, "pitfalls": pitfalls_list[:80],
              "moduleCalls": all_module_calls, "flows": flows,
              "verifiedLiveFlows": verified_live_flows_summary,
