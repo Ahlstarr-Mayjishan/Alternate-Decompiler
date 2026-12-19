@@ -13,6 +13,7 @@ import shutil
 import struct
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -727,6 +728,63 @@ class UndeclaredLocals(unittest.TestCase):
         self.assertEqual(rt.undeclared_locals(orig, orig), [])
 
 
+class BranchAndAlignEdges(unittest.TestCase):
+    """Hand-built bytecode for _tokens edge cases, and the _align / merge_functions bounds."""
+
+    @staticmethod
+    def word(name, a=0, b=0, c=0):
+        return rt.OP[name] | a << 8 | b << 16 | c << 24
+
+    @classmethod
+    def flow_of(cls, code, params=0):
+        p = rt.Proto(0, params, 0, False, code, [], [], 1, None)
+        p.tokens, p.flow = rt._tokens(p, 1, [p])
+        return p
+
+    def test_jumpx_negative_e(self):
+        # JUMPX E is 24 bits signed (bit 31 of the word); -2 from pc 1 lands on pc 0.
+        # Patched by hand: luau-compile only emits JUMPX for jumps beyond D's range.
+        jumpx = rt.OP["JUMPX"] | (0xFFFFFE << 8)
+        p = self.flow_of([self.word("LOADNIL"), jumpx, self.word("RETURN", 0, 1)])
+        self.assertTrue(any(t.endswith(".back1") for t in p.flow), p.flow)
+        self.assertNotIn("invalid backward branch target", p.unproven)
+
+    def test_forgprep_loop_minus_one(self):
+        # FORGPREP jumping to itself: no FORGLOOP to read the variable count from.
+        # Register 3 would be the first loop variable; it must stay unknown.
+        code = [self.word("FORGPREP", 0, 0xFF, 0xFF), self.word("RETURN", 3, 2)]
+        p = self.flow_of(code)  # must not raise
+        self.assertEqual(p.flow[-1], "ret@?")
+
+    def test_namecall_self_unknown(self):
+        # NAMECALL A, B: B has no known origin, so A+1 (self) must not keep the older LOADNIL value.
+        code = [self.word("LOADNIL", 1), self.word("NAMECALL", 0, 5), 0, self.word("RETURN", 1, 2)]
+        p = self.flow_of(code)
+        self.assertEqual(p.flow[-1], "ret@?")
+
+    def test_align_budget(self):
+        def chunk(n, name):
+            protos = [rt.Proto(i, 0, 0, False, [], [], [], 1, "dup") for i in range(n - 1)]
+            protos.append(rt.Proto(n - 1, 1, 0, False, [], [], [], 1, name))
+            return rt.Chunk(0, 0, protos, 0)
+
+        orig, cand = chunk(600, "only"), chunk(601, "only")  # repeated key + one unique key
+        start = time.perf_counter()
+        pairs = rt._align(list(range(600)), list(range(601)), orig, cand)
+        self.assertLess(time.perf_counter() - start, 5)
+        self.assertIn((599, 600), pairs)
+
+    def test_merge_early_return(self):
+        orig = load("sample.bin")
+        fns = [{"index": i, "score": 0.9} for i in rt._preorder(orig)]
+        results = [{"candidate": "a", "score": 0.9, "functions": fns, "counts": {"exact": 0}},
+                   {"candidate": "b", "score": 0.9, "functions": fns, "counts": {"exact": 0}}]  # fmt: skip
+        merged = rt.merge_functions(orig, Path("stub"), [("a", b""), ("b", b"")], results, 0, [])
+        self.assertEqual(merged["tried"], 0)
+        self.assertIsNone(merged["functions"])
+        self.assertIn("counts", merged)
+
+
 @unittest.skipUnless(COMPILER, "luau-compile not found")
 class WithCompiler(unittest.TestCase):
     def test_benchmark_real_scorer_coverage(self):
@@ -766,6 +824,15 @@ class WithCompiler(unittest.TestCase):
         orig = load("sample.bin")
         self.assertEqual(rt.check_source(orig, COMPILER, (FIX / "sample-renamed.luau").read_bytes())["score"], 1.0)
         self.assertLess(rt.check_source(orig, COMPILER, (FIX / "sample-swapped.luau").read_bytes())["score"], 1.0)
+
+    def test_forward_jump_skip_token(self):
+        src = b"local function f(x)\n\tif x then g(1) else g(2) end\n\tg(3)\nend\nreturn f\n"
+        binary, err = rt.compile_source(COMPILER, src, 1)
+        self.assertIsNone(err)
+        orig = rt.parse(binary, roblox_encoded=False)
+        jumps = [t for p in orig.protos for t in p.flow if t.startswith("j.skip")]  # unconditional JUMP over the else arm
+        self.assertTrue(jumps, [p.flow for p in orig.protos])
+        self.assertEqual(rt.check_source(orig, COMPILER, src)["score"], 1.0)
 
     def test_o2_original_matches_its_source(self):
         orig = load("sample-O2.bin")
