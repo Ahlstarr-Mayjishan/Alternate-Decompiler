@@ -785,6 +785,17 @@ class WithCompiler(unittest.TestCase):
         ])  # fmt: skip
         self.assertEqual(res["best"], "b")
 
+    def test_splice_keeps_record_key_matching_donor_upvalue(self):
+        src = b"local v1 = 0\nlocal function bump(n)\n v1 += n\n return {u1 = v1}\nend\nreturn bump\n"
+        binary, err = rt.compile_source(COMPILER, src, 1)
+        self.assertIsNone(err)
+        orig = rt.parse(binary, roblox_encoded=False)
+        base = rt._layout(orig, COMPILER, src.replace(b"+=", b"-="))
+        donor = rt._layout(orig, COMPILER, src.replace(b"v1", b"u1").replace(b"= 0", b"= 1"))
+        patched = rt._splice(base, donor, next(iter(base.span)))
+        self.assertEqual(patched.encode(), src)
+        self.assertEqual(rt.check_source(orig, COMPILER, patched.encode())["score"], 1.0)
+
     def test_merge_renames_captured_locals_to_the_base_names(self):
         orig_src = b"local count = 0\nlocal step = 2\nlocal function bump(n)\n\tcount = count + n * step\n\treturn count\nend\nreturn bump, step\n"
         base = b"local v1 = 0\nlocal v2 = 2\nlocal function v3(p1)\n    v1 = v1 - p1 * v2\n    return v1\nend\nreturn v3, v2\n"
