@@ -603,6 +603,11 @@ class Ensemble(unittest.TestCase):
         self.assertTrue(all(text[a:b].endswith("end") for a, b in spans))
         self.assertEqual(rt._keyword_spans(text), spans)  # the fallback agrees on this text
 
+    def test_rename_preserves_record_keys_and_updates_computed_keys(self):
+        body = "(p) p, u1 = 1, 2 return {u1 = u1, [u1] = u1, nested = {u1 = u1}} end"
+        expected = "(p) p, v1 = 1, 2 return {u1 = v1, [v1] = v1, nested = {u1 = v1}} end"
+        self.assertEqual(rt._rename(body, {"u1": "v1"}), expected)
+
     def test_rename_keeps_fields_and_methods(self):
         body = "(p) u1 = u1 + p.u1 + t:u1(u1) return u1 end"
         self.assertEqual(rt._rename(body, {"u1": "v1"}), "(p) v1 = v1 + p.u1 + t:u1(v1) return v1 end")

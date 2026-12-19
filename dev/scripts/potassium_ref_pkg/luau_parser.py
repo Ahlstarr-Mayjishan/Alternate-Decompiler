@@ -312,6 +312,7 @@ class Parser:
         self.global_writes = set()
         self.top_globals = {}
         self.uses_setfenv = False
+        self.named_field_offsets = None  # optional set for source rewriting
         self.calls = []
         self.literal_arg = False  # next expression() is a `f "x"` / `f {...}` argument: no call/index suffixes
         self.computed_keys = {}  # table field value -> its `[key]` expression when the key is not a string
@@ -805,6 +806,8 @@ class Parser:
                     self.expect("]")
                     self.expect("=")
                 elif self.current.kind == "name" and self.tokens[self.pos + 1].syntax == "=":
+                    if self.named_field_offsets is not None:
+                        self.named_field_offsets.add(field_token.start)
                     name = self.take().value
                     self.take()
                 field = self.expression()
