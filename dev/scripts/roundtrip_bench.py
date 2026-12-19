@@ -26,6 +26,7 @@ import argparse
 import difflib
 import importlib.util
 import json
+import math
 import shutil
 import subprocess
 import sys
@@ -64,6 +65,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--diagnose", action="store_true",
                     help="also print why merges fail, which picks misbehave and why unmatched functions differ")
     args = ap.parse_args(argv)
+    if args.jobs < 1:
+        ap.error("--jobs must be positive")
+    for flag, seconds in (("--timeout", args.timeout), ("--run-timeout", args.run_timeout)):
+        if not math.isfinite(seconds) or seconds <= 0:
+            ap.error(f"{flag} must be finite and positive")
+    levels = [level.strip() for level in args.opt.split(",")]
+    if any(level not in ("0", "1", "2") for level in levels):
+        ap.error("--opt expects comma-separated optimization levels 0, 1 or 2")
+    opts = [int(level) for level in levels]
     # luau runs with cwd set to each case folder, so relative paths would break
     args.luau = str(Path(args.luau).resolve()) if Path(args.luau).exists() else args.luau
     args.luau_compile = str(Path(args.luau_compile).resolve()) if Path(args.luau_compile).exists() else args.luau_compile
@@ -82,7 +92,6 @@ def main(argv: list[str] | None = None) -> int:
         print("no decompiler binaries found", file=sys.stderr)
         return 2
     compiler = Path(args.luau_compile)
-    opts = [int(x) for x in args.opt.split(",")]
     coverage = dict(planned=0, included=0, referenceFailed=0, compileFailed=0, duplicate=0)
     work = Path(tempfile.mkdtemp(prefix="rtbench_"))
     bc_dir = work / "bc"
