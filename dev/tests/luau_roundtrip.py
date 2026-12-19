@@ -784,6 +784,53 @@ class BranchAndAlignEdges(unittest.TestCase):
         self.assertIsNone(merged["functions"])
         self.assertIn("counts", merged)
 
+    def test_diagnose_failure_still_writes_reports_and_exits_1(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        import roundtrip_bench as bench
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a.luau").touch()
+            args = ["--bench-dir", tmp, "--bin", tmp, "--corpus", tmp, "--luau", "fake", "--luau-compile", "fake",
+                    "--diagnose", "--json", str(root / "report.json"), "--md", str(root / "report.md")]
+            with patch.object(bench, "_load_bench") as loader, patch.object(bench.subprocess, "run") as compile_case:
+                harness = loader.return_value
+                harness.load_tools.return_value = ([SimpleNamespace(name="mock")], [])
+                harness.run_script.return_value = (0, b"")
+                harness.run_tool.return_value = SimpleNamespace(produced=False, timed_out=True)
+                compile_case.return_value = SimpleNamespace(returncode=0, stdout=b"ok")
+                with patch.object(bench.rt, "score_folder", return_value={"scripts": [], "totals": {}}), \
+                        patch.object(bench, "diagnose", side_effect=RuntimeError("boom")):
+                    with contextlib.redirect_stderr(io.StringIO()) as err:
+                        self.assertEqual(bench.main(args), 1)
+                self.assertIn("diagnose failed", err.getvalue())
+                self.assertIn("diagnose failed (RuntimeError: boom)", (root / "report.md").read_text())
+                self.assertTrue((root / "report.json").exists())
+
+
+class CompileLaunchErrors(unittest.TestCase):
+    def run_with(self, effects):
+        from unittest.mock import patch
+        ok = type("P", (), {"returncode": 0, "stdout": b"\x06ok", "stderr": b""})()
+        side = [ok if e is None else e for e in effects]
+        with patch.object(rt.subprocess, "run", side_effect=side) as run, patch.object(rt.time, "sleep"):
+            try:
+                return rt.compile_source(Path("fake"), b"return 1", 1), run.call_count
+            except rt.CompilerMissing:
+                return "missing", run.call_count
+
+    def test_environment_errors_are_compiler_missing(self):
+        for exc in (FileNotFoundError(), NotADirectoryError(), PermissionError()):
+            with self.subTest(exc=type(exc).__name__):
+                self.assertEqual(self.run_with([exc]), ("missing", 1))
+
+    def test_transient_error_is_retried_once(self):
+        self.assertEqual(self.run_with([OSError("locked"), None]), ((b"\x06ok", None), 2))
+        self.assertEqual(self.run_with([OSError("locked"), OSError("locked")]), ((None, "compile-launch-error"), 2))
+        self.assertEqual(self.run_with([OSError("locked"), FileNotFoundError()]), ("missing", 2))
+
 
 @unittest.skipUnless(COMPILER, "luau-compile not found")
 class WithCompiler(unittest.TestCase):

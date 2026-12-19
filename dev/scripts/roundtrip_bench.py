@@ -214,7 +214,7 @@ def _run_benchmark(args, bench, tools, missing, opts: list[int], work: Path) -> 
                 continue
             for o in opts:
                 try:
-                    proc = subprocess.run(
+                    proc = rt.run_compiler(
                         [args.luau_compile, "--binary", f"-O{o}", "-g1", str(src)],
                         capture_output=True, check=False, timeout=rt.COMPILE_TIMEOUT_S,
                     )
@@ -222,9 +222,10 @@ def _run_benchmark(args, bench, tools, missing, opts: list[int], work: Path) -> 
                     coverage["compileFailed"] += 1
                     print(f"compile timeout: {label}/{src.name} -O{o}", file=sys.stderr)
                     continue
-                except OSError as exc:
-                    print(f"cannot run --luau-compile ({type(exc).__name__})", file=sys.stderr)
-                    return 2
+                if proc is None:
+                    coverage["compileFailed"] += 1
+                    print(f"compile launch error: {label}/{src.name} -O{o}", file=sys.stderr)
+                    continue
                 if proc.returncode != 0 or not proc.stdout or proc.stdout[0] == 0:
                     coverage["compileFailed"] += 1
                     continue
@@ -354,8 +355,14 @@ def _run_benchmark(args, bench, tools, missing, opts: list[int], work: Path) -> 
     runs = "; ".join(f"{name}: " + ", ".join(f"{k} {v}" for k, v in sorted(c.items())) for name, c in status.items())
     md = "\n".join(lines) + "\n\n" + fn + "\n\ndecompiler runs: " + runs + "\n"
     md += "\n" + summary + "\n"
+    code = 0
     if args.diagnose:
-        diag = diagnose(report, bc_dir, compiler, alts, chosen, behaved, originals)
+        try:
+            diag = diagnose(report, bc_dir, compiler, alts, chosen, behaved, originals)
+        except Exception as exc:  # the reports below must still be written
+            diag = f"diagnose failed ({type(exc).__name__}: {exc})"
+            print(f"warning: {diag}", file=sys.stderr)
+            code = 1
         md += "\n" + diag
     if args.md:
         rt.write_output(args.md, md)
@@ -368,7 +375,7 @@ def _run_benchmark(args, bench, tools, missing, opts: list[int], work: Path) -> 
     except UnicodeEncodeError:
         encoding = sys.stdout.encoding or "utf-8"
         print(md.encode(encoding, "backslashreplace").decode(encoding))
-    return 0
+    return code
 
 
 def diagnose(report: dict, bc_dir: Path, compiler: Path, alts: list[tuple[str, Path]], chosen: Path,

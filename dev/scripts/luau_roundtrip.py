@@ -82,6 +82,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 from array import array
 from collections import Counter
 from dataclasses import dataclass, field
@@ -104,7 +105,7 @@ OPT_LEVELS = (1, 2)
 COMPILE_TIMEOUT_S = 60
 EXACT, CLOSE, DIFFERS = 1.0, 0.9, 0.6
 BIG_SEQUENCE = 20000  # tokens; above this the sequence ratio uses the cheap upper bound
-ALIGN_PAIR_BUDGET = 20_000  # similarity comparisons per sibling group
+ALIGN_PAIR_BUDGET = 20_000  # similarity comparisons per group; worst case (all keys differ) 1.9 s, largest real group 116 (Dec 2026)
 
 # --------------------------------------------------------------------------- opcodes
 # Order of LuauOpcode in Common/include/Luau/Bytecode.h (luau-lang/luau, Dec 2026).
@@ -1025,13 +1026,28 @@ def find_compiler(explicit: str | None = None) -> Path:
     raise CompilerMissing("luau-compile not found (use --luau-compile or LUAU_COMPILE)")
 
 
+def run_compiler(cmd: list[str], **kwargs) -> subprocess.CompletedProcess | None:
+    """subprocess.run for luau-compile. A missing or unusable binary raises CompilerMissing; any other
+    launch error (sharing violation, antivirus lock) is retried once, then returns None for this case only."""
+    for attempt in (0, 1):
+        try:
+            return subprocess.run(cmd, **kwargs)
+        except (FileNotFoundError, NotADirectoryError, PermissionError) as exc:
+            raise CompilerMissing(f"cannot launch luau-compile ({type(exc).__name__})") from exc
+        except OSError:
+            if attempt:
+                return None
+            time.sleep(0.2)
+    return None
+
+
 def compile_source(compiler: Path, source: bytes, level: int, debug: int = 1) -> tuple[bytes | None, str | None]:
     """Return (bytecode, error). Compile errors come back as bytecode version 0 plus a message."""
     with tempfile.TemporaryDirectory(prefix="roundtrip-") as tmp:
         path = Path(tmp) / "candidate.luau"
         path.write_bytes(source)
         try:
-            run = subprocess.run(
+            run = run_compiler(
                 [str(compiler), "--binary", f"-O{level}", f"-g{debug}", str(path)],
                 capture_output=True,
                 timeout=COMPILE_TIMEOUT_S,
@@ -1039,8 +1055,8 @@ def compile_source(compiler: Path, source: bytes, level: int, debug: int = 1) ->
             )
         except subprocess.TimeoutExpired:
             return None, "compile-timeout"
-        except OSError as exc:
-            raise CompilerMissing(f"cannot launch luau-compile ({type(exc).__name__})") from exc
+    if run is None:
+        return None, "compile-launch-error"
     out = run.stdout
     if run.returncode != 0 or not out or out[0] == 0:
         message = (out[1:] if out[:1] == b"\0" else run.stderr or out).decode("utf-8", "replace")
