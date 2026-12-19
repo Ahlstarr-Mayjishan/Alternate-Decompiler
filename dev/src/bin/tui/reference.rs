@@ -53,6 +53,10 @@ const ANALYZER_PKG_FILES: &[(&str, &[u8])] = &[
         include_bytes!("../../../scripts/potassium_ref_pkg/packets.py"),
     ),
     (
+        "potassium_ref_pkg/animhooks.py",
+        include_bytes!("../../../scripts/potassium_ref_pkg/animhooks.py"),
+    ),
+    (
         "potassium_ref_pkg/anticheat.py",
         include_bytes!("../../../scripts/potassium_ref_pkg/anticheat.py"),
     ),
