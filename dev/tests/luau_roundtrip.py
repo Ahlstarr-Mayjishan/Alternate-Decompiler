@@ -796,6 +796,18 @@ class WithCompiler(unittest.TestCase):
         self.assertEqual(patched.encode(), src)
         self.assertEqual(rt.check_source(orig, COMPILER, patched.encode())["score"], 1.0)
 
+    def test_splice_rejects_destination_name_in_donor(self):
+        base = rt._Layout("(v1) return v1 end", {1: (0, 18)}, {1: ["v1"]})
+        donor_text = "(v1) return u1 + v1 end"
+        donor = rt._Layout(donor_text, {1: (0, len(donor_text))}, {1: ["u1"]})
+        self.assertIsNone(rt._splice(base, donor, 1))
+
+    def test_splice_allows_unoccupied_destination(self):
+        base = rt._Layout("(v1) return v1 end", {1: (0, 18)}, {1: ["v1"]})
+        donor_text = "(p) return u1 + p end"
+        donor = rt._Layout(donor_text, {1: (0, len(donor_text))}, {1: ["u1"]})
+        self.assertEqual(rt._splice(base, donor, 1), "(p) return v1 + p end")
+
     def test_merge_renames_captured_locals_to_the_base_names(self):
         orig_src = b"local count = 0\nlocal step = 2\nlocal function bump(n)\n\tcount = count + n * step\n\treturn count\nend\nreturn bump, step\n"
         base = b"local v1 = 0\nlocal v2 = 2\nlocal function v3(p1)\n    v1 = v1 - p1 * v2\n    return v1\nend\nreturn v3, v2\n"

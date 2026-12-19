@@ -1338,6 +1338,16 @@ def _splice(base: _Layout, alt: _Layout, index: int) -> str | None:
     mapping = _alias_mapping(base.text, alt.text)
     if len(old) == len(new):
         mapping.update({o: n for o, n in zip(old, new) if o and n and o != n})
+    if mapping:
+        # A destination already present in the donor may be a parameter,
+        # local or free variable. Without scope resolution a textual rename
+        # could capture it. Skip this splice conservatively.
+        try:
+            names = {t.value for t in _lex(body) if t.kind == "name"}
+        except Exception:
+            return None
+        if any(src in names and dst.split(".", 1)[0] in names for src, dst in mapping.items()):
+            return None
     return base.text[:b0] + _rename(body, mapping) + base.text[b1:]
 
 
