@@ -615,8 +615,17 @@ class Ensemble(unittest.TestCase):
         self.assertEqual(rows["loop"]["winner"], "b")
         self.assertEqual(rows["loop"]["confidence"], "high")
         self.assertGreater(rows["loop"]["margin"], 0)
-        self.assertEqual(res["functionWinners"], {"a": 3, "b": 1})
+        self.assertEqual(res["functionWinners"], {"a": 1, "b": 1})
         self.assertNotIn("merged", res)
+
+    def test_identical_candidates_keep_trust_order_without_wins(self):
+        for first, second in (("a", "b"), ("b", "a")):
+            res = rt.pick(load("sample.bin"), Path("stub"), [(first, self.inverted), (second, self.inverted)])
+            self.assertEqual(res["best"], first)
+            self.assertEqual(res["functionWinners"], {})
+            self.assertTrue(any(row["winner"] == first for row in res["functions"]))
+        single = rt.pick(load("sample.bin"), Path("stub"), [("a", self.inverted)])
+        self.assertEqual(single["functionWinners"], {"a": 4})
 
     def test_tally_counts_ties_apart_from_wins(self):
         from collections import Counter

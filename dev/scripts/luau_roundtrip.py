@@ -1057,7 +1057,8 @@ def pick(orig: Chunk, compiler: Path, candidates: list[tuple[str, bytes]], merge
         "best": results[best]["candidate"] if best is not None else None,
         "bestScore": results[best]["score"] if best is not None else None,
         "pickedBy": picked_by,
-        "functionWinners": dict(Counter(f["winner"] for f in table if f["winner"])),
+        # Ties retain a preferred source for merging but earn no win, as in _tally.
+        "functionWinners": dict(Counter(f["winner"] for f in table if f["winner"] and f["margin"] != 0)),
         "functions": table,
         "candidates": results,
     }
