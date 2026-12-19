@@ -2113,6 +2113,16 @@ class GameRefIndex:
             })
         return {"total": len(packets), "returned": len(rows), "note": self._meta("packetNote", ""), "packets": rows}
 
+    def get_animation_hooks(self, query: str = "", limit: int = 40) -> dict:
+        """Animation marker/keyframe hooks: script, line, marker name, animation, first remote or call in the handler."""
+        hooks = self._meta("animationHooks", []) or []
+        q = query.strip().lower()
+        if q:
+            hooks = [h for h in hooks if q in " ".join(str(h.get(k, "")) for k in ("path", "marker", "animation", "calls")).lower()]
+        lim = max(1, min(int(limit), 100))
+        rows = [{k: h.get(k) for k in ("path", "line", "marker", "animation", "calls")} for h in hooks[:lim]]
+        return {"query": query, "total": len(hooks), "returned": len(rows), "hooks": rows}
+
     def get_anti_cheat_map(self, category: str = "", side: str = "", query: str = "", limit: int = 40) -> dict:
         """Client/server integrity checks (Kick, property watchers, Heartbeat watchdogs, hook traps, nonces)."""
         table = self._meta("antiCheat", {}) or {}

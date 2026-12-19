@@ -2249,6 +2249,36 @@ return Sched
         self.assertIn("No binary packet codec evidence", md)
 
 
+    def test_animation_hooks_page_rows_clones_and_mcp(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from potassium_ref_query_pkg.index import GameRefIndex
+        from potassium_ref_query_pkg import mcp as mcp_mod
+        src = (
+            'local anim = Instance.new("Animation")\n'
+            'anim.AnimationId = "rbxassetid://123"\n'
+            'local track = animator:LoadAnimation(anim)\n'
+            'track:GetMarkerReachedSignal("Hit"):Connect(function() Remote:FireServer() end)\n'
+            'track.KeyframeReached:Connect(function(name) playSound(name) end)\n'
+            '-- track:GetMarkerReachedSignal("Dead"):Connect(function() end)\n')
+        self.fixture.add("anim_a", "Combat", "specials", src, "LocalScript")
+        self.fixture.add("anim_b", "Clone", "specials", 'loose:GetMarkerReachedSignal("Z"):Connect(onZ)\n', "LocalScript")
+        self.fixture.write()
+        graph = self.fixture.graph()
+        rows = [(h["marker"], h["animation"], h["calls"]) for h in graph["animationHooks"] if h["path"].endswith("Combat")]
+        self.assertEqual(sorted(rows), [("Hit", "rbxassetid://123", "Remote:FireServer"), ("KeyframeReached", "rbxassetid://123", "playSound")])
+        self.assertIn(("Z", "?", "onZ"), [(h["marker"], h["animation"], h["calls"]) for h in graph["animationHooks"]])
+        page = (self.fixture.root / "_ref/ANIMATION-HOOKS.md").read_text(encoding="utf-8")
+        self.assertIn("| Script | Line | Marker | Animation | Calls |", page)
+        self.assertNotIn("Dead", page)
+        self.assertLessEqual(len(page.encode("utf-8")), ref.PAGE_BYTES)
+        idx = GameRefIndex(self.fixture.root, fast=True)
+        out = mcp_mod._dispatch_tool(idx, "lookup", {"section": "animation", "query": "hit"})
+        try:
+            self.assertEqual(out["returned"], 1)
+            self.assertFalse(idx._full_loaded)
+        finally:
+            idx._db.close()
+
     def test_domain_classification_and_anti_cheat_map(self):
         self.fixture.add("ac_client", "Guard", "specials",
             'local Players = game:GetService("Players")\n'
@@ -3402,6 +3432,40 @@ class RenderFixTests(unittest.TestCase):
                                           lambda i: "Players/Moonfox/PlayerGui/Guard")
         self.assertNotIn("Moonfox", text)
         self.assertIn("Players/&lt;LocalPlayer&gt;/PlayerGui/Guard", text)
+
+    def test_animation_hooks_clone_normalization_and_budget(self):
+        from types import SimpleNamespace as NS
+        from potassium_ref_pkg.animhooks import build_animation_hooks, render_animation_hooks_markdown
+        src = 'local t = a:LoadAnimation(x)\nt:GetMarkerReachedSignal("Hit"):Connect(function() R:FireServer() end)\n'
+
+        def node(i, logical, text=src):
+            return NS(id=i, logical=logical, missing=False, text=text)
+
+        hooks = build_animation_hooks(NS(scripts=[node("a", "Players/Moonfox/PlayerGui/Hud/Combat"), node("b", "StarterGui/Hud/Combat")]))
+        self.assertEqual([h["path"] for h in hooks], ["StarterGui/Hud/Combat"])
+        self.assertNotIn("Moonfox", render_animation_hooks_markdown(hooks))
+        self.assertIn("No animation event hooks found", render_animation_hooks_markdown([]))
+        many = build_animation_hooks(NS(scripts=[node(f"s{i}", f"StarterGui/Big/S{i:04d}", src.replace("Hit", f"M{i}")) for i in range(600)]))
+        self.assertEqual(len(many), 600)
+        page = render_animation_hooks_markdown(many)
+        self.assertLessEqual(len(page.encode("utf-8")), ref.PAGE_BYTES)
+        self.assertIn("more hook(s) in graph.json", page)
+
+    def test_animation_hooks_skip_comments_and_find_handler_remote(self):
+        from types import SimpleNamespace as NS
+        from potassium_ref_pkg.animhooks import build_animation_hooks
+
+        def hooks_for(src):
+            return build_animation_hooks(NS(scripts=[NS(id="s", logical="StarterGui/Hud/Anim", missing=False, text=src)]))
+
+        self.assertEqual(hooks_for('--[[\nt:GetMarkerReachedSignal("Dead"):Connect(function() end)\n]]'), [])
+        self.assertEqual(hooks_for('x=1 -- t:GetMarkerReachedSignal("Dead"):Connect(f)'), [])
+        string_comment = hooks_for('local s="--" t:GetMarkerReachedSignal("A"):Connect(f)')
+        self.assertEqual([(h["marker"], h["calls"]) for h in string_comment], [("A", "f")])
+        nested = hooks_for('t:GetMarkerReachedSignal("H"):Connect(function() pcall(function() x() end) Remote:FireServer() end)')
+        self.assertEqual([(h["marker"], h["calls"]) for h in nested], [("H", "Remote:FireServer")])
+        legend = hooks_for('t:GetMarkerReachedSignal("H"):Connect(function() send(legend) Remote:FireServer() end)')
+        self.assertEqual([(h["marker"], h["calls"]) for h in legend], [("H", "Remote:FireServer")])
 
     def test_state_bus_rows_dedupe_cloned_sites(self):
         from potassium_ref_pkg.render import _dedupe_bus
