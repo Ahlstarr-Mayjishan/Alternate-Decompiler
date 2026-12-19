@@ -2345,6 +2345,110 @@ return Sched
         finally:
             idx._db.close()
 
+    def _prompt_export(self, live=(), sources=()):
+        from types import SimpleNamespace as NS
+        scripts = [NS(id=f's{i}', logical=path, missing=False, text=text, cls=cls) for i, (path, text, cls) in enumerate(sources)]
+        return NS(scripts=scripts, manifest={'gameContext': {'proximityPrompts': list(live)}}, nodes={})
+
+    def test_prompts_kinds_clones_scrub_pages_and_determinism(self):
+        from potassium_ref_pkg import privacy
+        from potassium_ref_pkg.prompts import build_prompts, render_prompts_markdown
+        from potassium_ref_pkg.render import bounded_preview
+        def live(path, hold, action='', obj=''):
+            return {'path': path, 'actionText': action, 'objectText': obj, 'holdDuration': hold, 'maxDistance': 8}
+        client = '\n'.join([
+            'local PPS = game:GetService("ProximityPromptService")',
+            'PPS.PromptButtonHoldBegan:Connect(function(prompt)',
+            '  TweenService:Create(bar, info, {Size = UDim2.new(1, 0, 1, 0)}):Play()',
+            'end)',
+            'local p = Instance.new("ProximityPrompt")',
+            'p.HoldDuration = 0',
+            'p.ActionText = "Open"',
+            'p.KeyboardKeyCode = Enum.KeyCode.F',
+            'p.Triggered:Connect(function() Door:FireServer() end)',
+            '-- p.Triggered:Connect(function() Ghost:FireServer() end)',
+        ])
+        lookup = '\n'.join([
+            'local pr = workspace:FindFirstChild("Mine")',
+            'pr = pr:FindFirstChildOfClass("ProximityPrompt")',
+            'pr.Triggered:Connect(function() MineRemote:FireServer() end)',
+        ])
+        server = '\n'.join([
+            'local pr = workspace.Forge:FindFirstChild("Forge")',
+            'local x = pr.ProximityPrompt',
+            'x.Triggered:Connect(function(plr) giveItem(plr) end)',
+        ])
+        names = privacy.PlayerNames()
+        names.add('TestUserA', local=True)
+        privacy.set_active(names)
+        try:
+            export = self._prompt_export(
+                live=[live('Workspace.Doors.Door1.Open', 0, 'Open', 'Door'),
+                      live('Workspace.Doors.Door2.Open', 0, 'Open', 'Door'),
+                      live('Players.TestUserA.Backpack.Tool.Use', 0, 'Use', 'Owned by TestUserA ' + 'x' * 80),
+                      live('Workspace.Mine', 3, 'Mine', 'Ore'), live('Workspace.Forge', 2, 'Forge'), live('Workspace.Lone', 4)],
+                sources=[('StarterGui/Hud/Prompts', client, 'LocalScript'),
+                         ('StarterPlayer/StarterPlayerScripts/Mine', lookup, 'LocalScript'),
+                         ('ServerScriptService/Forge', server, 'Script')])
+            table = build_prompts(export)
+            rev = export.__class__(scripts=list(reversed(export.scripts)), manifest={'gameContext': {
+                'proximityPrompts': list(reversed(export.manifest['gameContext']['proximityPrompts']))}}, nodes={})
+            self.assertEqual(table, build_prompts(rev))
+            rows = {r['prompt']: r for r in table['rows']}
+            door = rows['Workspace/Doors/Door1/Open']
+            self.assertEqual((door['count'], door['kind']), (2, 'Instant'))  # clones collapsed
+            self.assertEqual(rows['Workspace/Mine']['kind'], 'ServerChannelled')
+            self.assertIn('MineRemote:FireServer', rows['Workspace/Mine']['effects'])
+            self.assertEqual(rows['Workspace/Forge']['kind'], 'ServerChannelled')
+            self.assertEqual(rows['Workspace/Lone']['kind'], '?')
+            tween = [r for r in table['rows'] if r['kind'] == 'ClientHoldTween']
+            self.assertEqual(len(tween), 1)
+            self.assertTrue(tween[0]['prompt'].startswith('PPS @ StarterGui/Hud/Prompts'))
+            own = [r for r in table['rows'] if r['prompt'].startswith('p @')][0]
+            self.assertEqual((own['kind'], own['keys'], own['hold']), ('Instant', ['F'], 0.0))
+            self.assertIn('Door:FireServer', own['effects'])
+            self.assertFalse(any('Ghost' in e for r in table['rows'] for e in r['effects']))
+            main, pages = render_prompts_markdown(table, bounded_preview)
+            text = main + ''.join(pages.values())
+            self.assertNotIn('TestUserA', text)
+            self.assertNotIn('Players/TestUserA', text)
+            used = [r for r in table['rows'] if r['prompt'].startswith('StarterPack')][0]
+            self.assertIn('<LocalPlayer>', used['object'])
+            self.assertLessEqual(len(used['object']), 40)
+            self.assertIn('| Prompt | Action/Object text | Key | Hold s | Handler file:line | Effect (remote/attr) | Kind |', main)
+            self.assertIn('ClientHoldTween = ', main)
+            self.assertEqual(table, build_prompts(export))
+            self.assertEqual(main, render_prompts_markdown(table, bounded_preview)[0])
+            many = {'rows': [dict(own, prompt=f'Workspace/P{i:04d}') for i in range(500)], 'kindCounts': {'Instant': 500}, 'instanceCount': 500}
+            out = render_prompts_markdown(many, bounded_preview)
+            self.assertTrue(out[1])
+            self.assertIn('prompts/page-1.md', out[0])
+            self.assertEqual(sum(t.count('| Instant |') for t in [out[0], *out[1].values()]), 500)
+            self.assertTrue(all(len(t.encode('utf-8')) <= ref.PAGE_BYTES for t in [out[0], *out[1].values()]))
+            empty = build_prompts(self._prompt_export())
+            self.assertEqual(empty['rows'], [])
+            self.assertIn('No ProximityPrompt evidence', render_prompts_markdown(empty, bounded_preview)[0])
+        finally:
+            privacy.set_active(privacy.PlayerNames())
+
+    def test_prompts_page_and_fast_mcp_lookup(self):
+        from potassium_ref_query_pkg.index import GameRefIndex
+        from potassium_ref_query_pkg import mcp as mcp_mod
+        self.fixture.add('pp', 'Prompts', 'specials',
+            'local p = Instance.new("ProximityPrompt")\np.HoldDuration = 2\np.Triggered:Connect(function() Remote:FireServer() end)\n', 'LocalScript')
+        self.fixture.write()
+        graph = self.fixture.graph()
+        self.assertEqual([r['kind'] for r in graph['prompts']['rows']], ['ServerChannelled'])
+        page = (self.fixture.root / '_ref/PROMPTS.md').read_text(encoding='utf-8')
+        self.assertIn('| Prompt | Action/Object text |', page)
+        idx = GameRefIndex(self.fixture.root, fast=True)
+        try:
+            out = mcp_mod._dispatch_tool(idx, 'lookup', {'section': 'prompts', 'query': 'Remote'})
+            self.assertEqual(out['returned'], 1)
+            self.assertFalse(idx._full_loaded)
+        finally:
+            idx._db.close()
+
     def test_animation_hooks_page_rows_clones_and_mcp(self):
         sys.path.insert(0, str(ROOT / "scripts"))
         from potassium_ref_query_pkg.index import GameRefIndex
