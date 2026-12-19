@@ -587,6 +587,10 @@ local function userIdRunBounded(text, i, j, inSource)
 	if inSource and text:sub(i - 3, i - 1) == "\\u{" and backslashRun(text, i - 3) % 2 == 1 then
 		return false
 	end
+	-- escape \x..
+	if inSource and text:sub(i - 2, i - 1) == "\\x" and backslashRun(text, i - 2) % 2 == 1 then
+		return false
+	end
 	-- hex / binary literal: 0x or 0b followed by hex digits and underscores
 	local h = i - 1
 	local steps = 0
@@ -776,13 +780,42 @@ local function longBracketLevel(text, pos)
 	end
 	return #eq
 end
--- Collects the literal ranges (string contents and comments) of Luau source; code is never in a range.
-local function scanLiterals(text, pos, inInterp, ranges, depth)
-	local braceDepth = 0
+-- Collects the literal ranges (string contents and comments) of Luau source; code is never in a range. One linear pass
+-- with an explicit stack (no recursion, so interpolation depth is unbounded). A range is { first, last, escapes }.
+-- A short string or `--` comment ends at CR or LF; `\z` skips the whitespace after it; unterminated literals run to the end.
+local function scanLiterals(text, ranges)
+	local size = #text
+	local pos, k = 1, 1
+	local stack = {} -- open backtick literals: { segmentStart, braceDepthOfTheCurrent{...} }
+	local inText = false
 	while true do
+		if inText then
+			local e = text:find("[\\`{]", k)
+			if e == nil then
+				local frame = stack[#stack]
+				table.insert(ranges, { frame[1], size, true })
+				return
+			end
+			local ch = text:sub(e, e)
+			if ch == "\\" then
+				k = e + 2
+			elseif ch == "`" then
+				local frame = table.remove(stack)
+				table.insert(ranges, { frame[1], e - 1, true })
+				inText = false
+				pos = e + 1
+			else
+				local frame = stack[#stack]
+				table.insert(ranges, { frame[1], e - 1, true })
+				frame[2] = 0
+				inText = false
+				pos = e + 1
+			end
+			continue
+		end
 		local i = text:find("[%-\"'`%[{}]", pos)
 		if i == nil then
-			return #text + 1
+			return
 		end
 		local c = text:sub(i, i)
 		if c == "-" then
@@ -791,27 +824,32 @@ local function scanLiterals(text, pos, inInterp, ranges, depth)
 				if level ~= nil then
 					local startContent = i + 2 + level + 2
 					local closeStart, closeEnd = text:find("]" .. string.rep("=", level) .. "]", startContent, true)
-					table.insert(ranges, { startContent, if closeStart then closeStart - 1 else #text })
-					pos = if closeEnd then closeEnd + 1 else #text + 1
+					table.insert(ranges, { startContent, if closeStart then closeStart - 1 else size })
+					pos = if closeEnd then closeEnd + 1 else size + 1
 				else
-					local newline = text:find("\n", i + 2, true)
-					table.insert(ranges, { i + 2, if newline then newline - 1 else #text })
-					pos = if newline then newline + 1 else #text + 1
+					local newline = text:find("[\r\n]", i + 2)
+					table.insert(ranges, { i + 2, if newline then newline - 1 else size })
+					pos = if newline then newline + 1 else size + 1
 				end
 			else
 				pos = i + 1
 			end
 		elseif c == '"' or c == "'" then
-			local k, stop = i + 1, nil
+			local j, stop = i + 1, nil
 			while true do
-				local e = text:find("[\\\n" .. c .. "]", k)
+				local e = text:find("[\\\r\n" .. c .. "]", j)
 				if e == nil then
-					stop = #text + 1
+					stop = size + 1
 					break
 				end
 				if text:sub(e, e) == "\\" then
-					-- a backslash plus CR, LF or CRLF is one escaped newline and stays inside the literal
-					k = if text:sub(e + 1, e + 2) == "\r\n" then e + 3 else e + 2
+					if text:sub(e + 1, e + 1) == "z" then
+						-- `\z` skips all following whitespace, newlines included
+						j = text:find("[^ \t\r\n\f\v]", e + 2) or size + 1
+					else
+						-- a backslash plus CR, LF or CRLF is one escaped newline and stays inside the literal
+						j = if text:sub(e + 1, e + 2) == "\r\n" then e + 3 else e + 2
+					end
 				else
 					stop = e
 					break
@@ -824,47 +862,31 @@ local function scanLiterals(text, pos, inInterp, ranges, depth)
 			if level ~= nil then
 				local startContent = i + level + 2
 				local closeStart, closeEnd = text:find("]" .. string.rep("=", level) .. "]", startContent, true)
-				table.insert(ranges, { startContent, if closeStart then closeStart - 1 else #text })
-				pos = if closeEnd then closeEnd + 1 else #text + 1
+				table.insert(ranges, { startContent, if closeStart then closeStart - 1 else size })
+				pos = if closeEnd then closeEnd + 1 else size + 1
 			else
 				pos = i + 1
 			end
 		elseif c == "`" then
-			local k, segStart = i + 1, i + 1
-			pos = #text + 1
-			while true do
-				local e = text:find("[\\`{]", k)
-				if e == nil then
-					table.insert(ranges, { segStart, #text, true })
-					break
-				end
-				local ch = text:sub(e, e)
-				if ch == "\\" then
-					k = e + 2
-				elseif ch == "`" then
-					table.insert(ranges, { segStart, e - 1, true })
-					pos = e + 1
-					break
-				elseif depth >= 12 then
-					table.insert(ranges, { segStart, #text, true })
-					break
-				else
-					table.insert(ranges, { segStart, e - 1, true })
-					k = scanLiterals(text, e + 1, true, ranges, depth + 1)
-					segStart = k
-				end
-			end
+			table.insert(stack, { i + 1, 0 })
+			inText = true
+			k = i + 1
 		elseif c == "{" then
-			if inInterp then
-				braceDepth += 1
+			if #stack > 0 then
+				stack[#stack][2] += 1
 			end
 			pos = i + 1
 		else
-			if inInterp then
-				if braceDepth == 0 then
-					return i + 1
+			if #stack > 0 then
+				local frame = stack[#stack]
+				if frame[2] == 0 then
+					-- the interpolation ends: backtick text resumes
+					frame[1] = i + 1
+					k = i + 1
+					inText = true
+				else
+					frame[2] -= 1
 				end
-				braceDepth -= 1
 			end
 			pos = i + 1
 		end
@@ -895,7 +917,8 @@ local function privacySource(text)
 		return text
 	end
 	local ranges = {}
-	scanLiterals(text, 1, false, ranges, 0)
+	scanLiterals(text, ranges)
+	-- O(R log R) in the number of literals R, within the O(N log N) budget of AGENTS.md; do not replace.
 	table.sort(ranges, function(a, b)
 		return a[1] < b[1]
 	end)

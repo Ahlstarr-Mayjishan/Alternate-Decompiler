@@ -34,6 +34,13 @@ SOURCE_CASES = [
     "x = 123456789 y = 'a 123456789 b' z = 0x123456789\n", "local t = {[1] = 'TestUserA', [2] = [[321]]}\n",
     # (5) 15-digit ids are masked, 16 are not
     "local s = '123456789012345'\n", "local s = '1234567890123456'\n",
+    # round 2: hex/unicode escapes protect digits, \\z skips whitespace, comments and short strings end at CR or LF,
+    # interpolation depth is unbounded
+    "return `\\x321`", "return '\\x321'", "return `\\u{321}`", "return `\\\\x321`", "return -- \\x321\n",
+    "return 'x\\z\nTestUserA'", "return 'x\\z\r\n  TestUserA'", "return 'x\\z\rTestUserA'",
+    "-- TestUserA\rlocal TestUserA=1", "-- TestUserA\r\nlocal TestUserA=1", "local s = 'TestUserA\rlocal TestUserA=1",
+    "return " + "`{" * 13 + "TestUserA" + "}`" * 13, "return " + "`{" * 50 + "TestUserA" + "}`" * 50,
+    "return " + "`TestUserA{" * 300 + "TestUserA" + "}`" * 300,
     # (4) pathological nesting
     "[[" * 200 + "TestUserA", "`{" * 20 + "'TestUserA'", "[" * 50 + "TestUserA",
 ]
