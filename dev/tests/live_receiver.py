@@ -355,7 +355,7 @@ class ReceiverStateTests(unittest.TestCase):
         rx = self.debounced_receiver()
         agent.stream(1)
         self.assertEqual(self.tick(rx)["generation"], 1)
-        for _ in range(10):  # 10 arrivals, 0.5 s apart: every gap is inside the 2 s quiet window
+        for _ in range(10):  # 10 arrivals, 0.5 s apart: every gap is inside the 1 s quiet window
             agent.stream(1)
             self.assertIsNone(self.tick(rx))
         self.assertEqual(len(self.builds), 1)
@@ -370,7 +370,7 @@ class ReceiverStateTests(unittest.TestCase):
         agent.stream(1)
         self.tick(rx)  # generation 1
         start, build_times = self.now, []
-        for _ in range(int(40 / 0.5)):  # 40 s of arrivals every 0.5 s: never quiet for 2 s
+        for _ in range(int(40 / 0.5)):  # 40 s of arrivals every 0.5 s: never quiet for 1 s
             agent.stream(1)
             if self.tick(rx):
                 build_times.append(self.now)

@@ -301,7 +301,7 @@ ABORTED = "aborted"
 OVERLAY_INTERVAL = 5.0  # seconds between evidence-overlay writes (evidence-only changes never rebuild)
 # Rebuild debounce: a burst of new scripts builds one gen-N once no new data has arrived for REBUILD_QUIET_S.
 # Continuous traffic still builds every REBUILD_MAX_WAIT_S (LiveReceiver.step, dirty_since check).
-REBUILD_QUIET_S = 2.0
+REBUILD_QUIET_S = 1.0
 REBUILD_MAX_WAIT_S = 15.0
 
 
