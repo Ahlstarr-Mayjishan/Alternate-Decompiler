@@ -41,9 +41,18 @@ _EXP_BEFORE = re.compile(r"\d[eE][+-]?$")
 _EXP_AFTER = re.compile(r"^[eE][+-]?\d")
 
 
-def mask_ids(text, ids, token):
+def _escape_before(before):
+    """True when digits after `before` are a Luau escape: an odd backslash run, or `\\u{` whose backslash is itself unescaped."""
+    if before.endswith("\\u{"):
+        before = before[:-3] + "\\"
+    return (len(before) - len(before.rstrip("\\"))) % 2 == 1
+
+
+def mask_ids(text, ids, token, ident=False):
     """Replace known UserId digit runs; a letter or dot may touch the run (`Plot123`, `Plots.123.X`), but hex/binary
-    literals, fractions, exponents and backslash escapes (`\\123`, `\\u{123}`) are left alone."""
+    literals, fractions and exponents are left alone. Backslash boundary rule: only in script source (`ident=True`) does an
+    unescaped backslash start an escape (`\\123`, `\\u{123}`) and protect the digits; in plain text, or after an escaped
+    backslash (`\\\\123`), the backslash is punctuation and the id is masked."""
     if not ids or not text:
         return text
 
@@ -53,7 +62,7 @@ def mask_ids(text, ids, token):
         s, e = m.span()
         before = text[max(0, s - 48):s]
         after = text[e:e + 3]
-        if (before.endswith("\\") or before.endswith("\\u{") or _HEX_BEFORE.search(before) or _FRAC_BEFORE.search(before)
+        if ((ident and _escape_before(before)) or _HEX_BEFORE.search(before) or _FRAC_BEFORE.search(before)
                 or _EXP_BEFORE.search(before) or (after[:1] == "." and after[1:2].isdigit() and before[-1:] not in (".", "_") and not before[-1:].isalpha())
                 or (_EXP_AFTER.match(after) and not before[-1:].isalpha() and before[-1:] != "_")):
             return m.group(0)
@@ -235,7 +244,7 @@ class PlayerNames:
             text = self._replace_names(text, rx, ident)
         if ids and self.user_ids:
             token = _tok(USERID_TOKEN, ident)
-            text = mask_ids(text, self.user_ids, token)
+            text = mask_ids(text, self.user_ids, token, ident)
         return text
 
     def scrub_source_text(self, text: str) -> str:

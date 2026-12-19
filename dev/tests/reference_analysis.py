@@ -3994,7 +3994,7 @@ class Wave20PrivacyTests(unittest.TestCase):
         self.assertEqual(names.scrub("Plot123456789"), "Plot<UserId>")
         self.assertEqual(names.scrub("Workspace.Plots.123456789.Prompt"), "Workspace.Plots.<UserId>.Prompt")
         self.assertEqual(names.scrub("see 123456789."), "see <UserId>.")
-        for kept in ("0x123456789", "0b123456789", "1.123456789", "123456789.5", "1e123456789", "x = 1234567890", "\\123456789", "\\u{123456789}"):
+        for kept in ("0x123456789", "0b123456789", "1.123456789", "123456789.5", "1e123456789", "x = 1234567890"):
             self.assertEqual(names.scrub(kept), kept, kept)
         self.assertEqual(pv.redact_attr_value("Vector3(123456789, 1, 2)", names), "Vector3(<UserId>, 1, 2)")
         self.assertEqual(pv.redact_attr_value("Plot123456789", names), "<string>")
@@ -4011,6 +4011,25 @@ class Wave20PrivacyTests(unittest.TestCase):
         self.assertIn('"\\123456789"', out)
         self.assertNotIn("TestUserA", out)
         lex(out)
+
+    def test_scrub_backslash_boundary_for_ids_and_names(self):
+        # Boundary rule: a backslash protects digits only in script source (`ident=True`) where it starts an escape;
+        # in text (md/json/attrs) or after an escaped backslash it is punctuation, so the id/name is scrubbed.
+        from potassium_ref_pkg import privacy as pv
+        names = pv.PlayerNames()
+        names.user_ids.add(123456789)
+        names.add("TestUserA", local=True)
+        names.add("Lucky", display=True)
+        self.assertEqual(names.scrub("ID \\123456789"), "ID \\<UserId>")
+        self.assertEqual(names.scrub("\\u{123456789}"), "\\u{<UserId>}")
+        self.assertEqual(names.scrub("\\\\123456789", ident=True), "\\\\UserId")
+        self.assertEqual(names.scrub("\\123456789", ident=True), "\\123456789")  # real escape in source
+        self.assertEqual(names.scrub("\\u{123456789}", ident=True), "\\u{123456789}")
+        self.assertEqual(names.scrub_source_text('local s = "ID \\\\123456789"\n'), 'local s = "ID \\\\UserId"\n')
+        self.assertEqual(names.scrub_source_text('local s = "\\123456789"\n'), 'local s = "\\123456789"\n')
+        for text, want in (("\\TestUserA", "\\<LocalPlayer>"), ("/TestUserA", "/<LocalPlayer>"), ("_TestUserA", "_<LocalPlayer>"),
+                           ("TestUserA_2", "<LocalPlayer>_2"), ("\\Lucky", "\\<OtherPlayer>"), ("Luckyx", "Luckyx"), ("xlucky", "xlucky")):
+            self.assertEqual(names.scrub(text), want, text)
 
     def test_wave20_review4_escape_cluster_fold_and_fraction_guards(self):
         from potassium_ref_pkg import privacy as pv
