@@ -11,6 +11,7 @@ numbers and Roblox structs and drop everything that could be personal data.
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
 import unicodedata
 
 LOCAL_TOKEN = "<LocalPlayer>"
@@ -34,7 +35,7 @@ _STRAY = re.compile(r"(?<![\w])Players(?P<sep>[./])(?P<name>(?!<)[A-Za-z0-9_]{3,
 _LOCAL_ONLY_CHILDREN = frozenset({"PlayerGui", "PlayerScripts"})  # replicated to the owning client only
 
 _SCHEMA_KEY = re.compile(r"^[a-z][A-Za-z0-9]*$")
-_NUMBER_RUN = re.compile(r"(?<!\d)\d{3,12}(?!\d)")
+_NUMBER_RUN = re.compile(r"(?<!\d)\d{3,15}(?!\d)")  # known-id runs: same 3..15 digit window as the exporter
 _HEX_BEFORE = re.compile(r"0[xXbB][0-9A-Fa-f_]*$")
 _FRAC_BEFORE = re.compile(r"(?:^|[^A-Za-z0-9_.])\d+\.$")
 _EXP_BEFORE = re.compile(r"\d[eE][+-]?$")
@@ -50,10 +51,12 @@ def _backslash_run(text, end):
 
 
 def _escape_before(text, s):
-    """True when the digits at `s` are a Luau escape: an odd backslash run right before them, or `\\u{` whose backslash
-    is itself unescaped."""
+    """True when the digits at `s` are a Luau escape: an odd backslash run right before them, or `\\x` / `\\u{` whose
+    backslash is itself unescaped."""
     if s >= 3 and text.startswith("\\u{", s - 3):
         return _backslash_run(text, s - 2) % 2 == 1
+    if s >= 2 and text.startswith("\\x", s - 2):
+        return _backslash_run(text, s - 1) % 2 == 1
     return _backslash_run(text, s) % 2 == 1
 
 
@@ -77,9 +80,122 @@ def mask_ids(text, ids, token, escapes=False):
             return m.group(0)
         return token
     return _NUMBER_RUN.sub(repl, text)
-_SOURCE_SEGMENT = re.compile(r"--\[(=*)\[.*?\]\1\]|--[^\n]*|\[(=*)\[.*?\]\2\]|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`", re.S)
+_SPECIAL_CHAR = re.compile(r"[-\"'`\[{}]")
+_LONG_OPEN = re.compile(r"\[(=*)\[")
+_LINE_END = re.compile(r"[\r\n]")
+_QUOTE_STOP = {'"': re.compile(r'[\\\r\n"]'), "'": re.compile(r"[\\\r\n']")}
+_BACKTICK_STOP = re.compile(r"[\\`{]")
+_STRING_WS = re.compile(r"[ \t\r\n\f\v]*")
+_ESCAPE_SPAN = re.compile(r"\\(?:u\{[^}]*\}?|x[0-9A-Fa-f]*|\d+|z\s*|[\s\S])")
+
+
+def _scan_literals(text, out, groups):
+    """ONE linear pass over Luau source (mirror of `scanLiterals` in the exporter). Appends one tuple per literal piece:
+    `(lit_start, lit_end, content_start, content_end, kind)` with kind `c` comment, `q` short-quoted, `l` long bracket,
+    `b` backtick text; `groups` gets the span of each outermost, terminated backtick literal. Code (and the code inside a
+    backtick `{...}`) is never in a piece; literals nested in `{...}` are scanned like any other, at any depth (explicit
+    stack, no recursion). Unterminated pieces run to end of input; a short string or `--` comment ends at CR or LF; `\\z`
+    skips the whitespace after it."""
+    n = len(text)
+    pos = k = 0
+    stack = []  # open backtick literals: [lit_start, segment_start, brace_depth_of_the_current_{...}]
+    in_text = False
+    while True:
+        if in_text:
+            e = _BACKTICK_STOP.search(text, k)
+            if e is None:
+                f = stack[-1]
+                out.append((f[0], n, f[1], n, "b"))
+                return
+            at = e.start()
+            ch = text[at]
+            if ch == "\\":
+                k = at + 2
+            elif ch == "`":
+                f = stack.pop()
+                out.append((f[0], at + 1, f[1], at, "b"))
+                if not stack:
+                    groups.append((f[0], at + 1))
+                in_text = False
+                pos = at + 1
+            else:  # "{": the code part starts
+                f = stack[-1]
+                out.append((f[0], at, f[1], at, "b"))
+                f[2] = 0
+                in_text = False
+                pos = at + 1
+            continue
+        m = _SPECIAL_CHAR.search(text, pos)
+        if m is None:
+            return
+        i = m.start()
+        c = text[i]
+        if c == "-":
+            if text.startswith("-", i + 1):
+                m2 = _LONG_OPEN.match(text, i + 2)
+                if m2 is not None:
+                    level = len(m2.group(1))
+                    start = m2.end()
+                    close = text.find("]" + "=" * level + "]", start)
+                    end = n if close < 0 else close + level + 2
+                    out.append((i, end, start, n if close < 0 else close, "c"))
+                    pos = end
+                else:
+                    nl = _LINE_END.search(text, i + 2)
+                    end = n if nl is None else nl.start()
+                    out.append((i, end, i + 2, end, "c"))
+                    pos = n if nl is None else end + 1
+            else:
+                pos = i + 1
+        elif c == '"' or c == "'":
+            stop_rx = _QUOTE_STOP[c]
+            k2 = i + 1
+            while True:
+                e = stop_rx.search(text, k2)
+                if e is None:
+                    stop, closed = n, False
+                    break
+                at = e.start()
+                if text[at] == "\\":
+                    if text.startswith("z", at + 1):  # `\z` skips all following whitespace, newlines included
+                        k2 = _STRING_WS.match(text, at + 2).end()
+                    else:
+                        k2 = at + (3 if text.startswith("\r\n", at + 1) else 2)  # `\` + CRLF is one escaped newline
+                else:
+                    stop, closed = at, text[at] == c
+                    break
+            out.append((i, stop + 1 if closed else stop, i + 1, stop, "q"))
+            pos = stop + 1
+        elif c == "[":
+            m2 = _LONG_OPEN.match(text, i)
+            if m2 is None:
+                pos = i + 1
+            else:
+                level = len(m2.group(1))
+                start = m2.end()
+                close = text.find("]" + "=" * level + "]", start)
+                end = n if close < 0 else close + level + 2
+                out.append((i, end, start, n if close < 0 else close, "l"))
+                pos = end
+        elif c == "`":
+            stack.append([i, i + 1, 0])
+            in_text = True
+            k = i + 1
+        elif c == "{":
+            if stack:
+                stack[-1][2] += 1
+            pos = i + 1
+        else:  # "}"
+            if stack:
+                f = stack[-1]
+                if f[2] == 0:  # the interpolation ends: backtick text resumes
+                    f[1] = k = i + 1
+                    in_text = True
+                else:
+                    f[2] -= 1
+            pos = i + 1
 _CODE_TOKEN = re.compile(r"[A-Za-z_]\w*|\d+")
-_KEY_NUMBER = re.compile(r"(?<!\d)\d{3,12}(?!\d)")
+_KEY_NUMBER = re.compile(r"(?<!\d)\d{3,15}(?!\d)")
 _ENUM_OK = re.compile(r"^[A-Za-z0-9_\-.: ]+$")
 _NOT_USER_ID_KEYS = ("placeid", "gameid", "assetid", "productid", "universeid", "groupid", "badgeid")
 _NAME_KEY_FOLD = lambda n: unicodedata.normalize("NFKC", n).casefold()  # noqa: E731
@@ -270,21 +386,78 @@ class PlayerNames:
         except ImportError:
             lex = None
 
-        def seg(m):
-            part = m.group(0)
-            new = self.scrub(part, ident=True, escapes=part[:1] in ('"', "'", "`"))
-            if new == part or part.startswith("--") or lex is None:
-                return new
-            try:
-                lex(part)
-            except Exception:
-                return new
-            try:
-                lex(new)
-            except Exception:
-                return part
-            return new
-        return _SOURCE_SEGMENT.sub(seg, text)
+        pieces, groups = [], []
+        _scan_literals(text, pieces, groups)
+        repl, cursor = [], 0  # [start, end, new, kind]
+        for lit_start, lit_end, start, end, kind in pieces:
+            if start < cursor or end <= start:
+                continue
+            part = text[start:end]
+            new = self.scrub(part, ident=True, escapes=kind in ("q", "b"))
+            if new != part and kind in ("q", "l") and lex is not None:
+                whole = text[lit_start:lit_end]
+                try:
+                    lex(whole)
+                except Exception:
+                    pass
+                else:
+                    try:
+                        lex(text[lit_start:start] + new + text[end:lit_end])
+                    except Exception:
+                        new = part
+            repl.append([start, end, new, kind])
+            cursor = end
+        if lex is not None and groups:
+            starts = [r[0] for r in repl]
+            for gs, ge in groups:  # a backtick literal is re-lexed whole, `{...}` parts included
+                lo, hi = bisect_left(starts, gs), bisect_left(starts, ge)
+                items = [r for r in repl[lo:hi] if r[2] != text[r[0]:r[1]]]
+                if not items:
+                    continue
+
+                def rebuilt(rows):
+                    parts, at = [], gs
+                    for r in rows:
+                        parts.append(text[at:r[0]])
+                        parts.append(r[2])
+                        at = r[1]
+                    parts.append(text[at:ge])
+                    return "".join(parts)
+                try:
+                    lex(text[gs:ge])
+                except Exception:
+                    continue
+                try:
+                    lex(rebuilt(repl[lo:hi]))
+                    continue
+                except Exception:
+                    pass
+                for r in repl[lo:hi]:  # keep the literal; mask only plain text outside escapes
+                    if r[3] == "b":
+                        r[2] = self._scrub_outside_escapes(text[r[0]:r[1]])
+                try:
+                    lex(rebuilt(repl[lo:hi]))
+                except Exception:
+                    for r in repl[lo:hi]:
+                        r[2] = text[r[0]:r[1]]
+        out, cursor = [], 0
+        for start, end, new, _kind in repl:
+            out.append(text[cursor:start])
+            out.append(new)
+            cursor = end
+        out.append(text[cursor:])
+        return "".join(out)
+
+    def _scrub_outside_escapes(self, part):
+        """Fallback for a backtick text piece whose full scrub no longer lexes: escapes (`\\n`, `\\x41`, `\\u{..}`, `\\123`) stay
+        byte-for-byte and only the plain text between them is masked."""
+        out, pos = [], 0
+        for m in _ESCAPE_SPAN.finditer(part):
+            out.append(self.scrub(part[pos:m.start()], ident=True, escapes=False))
+            out.append(m.group(0))
+            pos = m.end()
+        out.append(self.scrub(part[pos:], ident=True, escapes=False))
+        return "".join(out)
 
     def scrub_source(self, raw: bytes) -> bytes:
         if not raw:

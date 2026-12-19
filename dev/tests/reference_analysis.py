@@ -4051,6 +4051,89 @@ class Wave20PrivacyTests(unittest.TestCase):
         self.assertEqual(names.scrub("rbxassetid://321"), "rbxassetid://<UserId>")
         self.assertEqual(names.scrub_obj({"url": "/users/321"}), {"url": "/users/<UserId>"})
 
+    def _lexer_names(self):
+        from potassium_ref_pkg import privacy as pv
+        names = pv.PlayerNames()
+        names.user_ids.update((123456789, 321, 123456789012345))
+        names.add("TestUserA", local=True)
+        return names
+
+    def test_scrub_lexer_backslash_newline_continuation(self):
+        names = self._lexer_names()
+        for nl in ("\r\n", "\n", "\r"):
+            self.assertEqual(names.scrub_source_text("return 'a\\" + nl + "TestUserA'\n"),
+                             "return 'a\\" + nl + "LocalPlayer'\n", repr(nl))
+            self.assertEqual(names.scrub_source_text('return "a\\' + nl + 'TestUserA"\n'),
+                             'return "a\\' + nl + 'LocalPlayer"\n', repr(nl))
+
+    def test_scrub_lexer_backtick_interpolation_is_code(self):
+        names = self._lexer_names()
+        self.assertEqual(names.scrub_source_text("local s = `{TestUserA}`\n"), "local s = `{TestUserA}`\n")
+        self.assertEqual(names.scrub_source_text("local s = `hi TestUserA {TestUserA} TestUserA`\n"),
+                         "local s = `hi LocalPlayer {TestUserA} LocalPlayer`\n")
+        self.assertEqual(names.scrub_source_text("local s = `{[[\\321]]}`\n"), "local s = `{[[\\UserId]]}`\n")
+        self.assertEqual(names.scrub_source_text("local s = `{f({a = 1}, 'TestUserA')} TestUserA`\n"),
+                         "local s = `{f({a = 1}, 'LocalPlayer')} LocalPlayer`\n")
+
+    def test_scrub_lexer_unterminated_literals_are_masked(self):
+        names = self._lexer_names()
+        self.assertEqual(names.scrub_source_text("return 'TestUserA"), "return 'LocalPlayer")
+        self.assertEqual(names.scrub_source_text("return [==[TestUserA"), "return [==[LocalPlayer")
+        self.assertEqual(names.scrub_source_text("return `TestUserA"), "return `LocalPlayer")
+        self.assertEqual(names.scrub_source_text("--[[ TestUserA"), "--[[ LocalPlayer")
+
+    def test_scrub_lexer_scan_is_linear(self):
+        names = self._lexer_names()
+        timings = {}
+        for n in (10000, 20000, 40000):
+            text = "[[" * n + "TestUserA"
+            t0 = time.perf_counter()
+            out = names.scrub_source_text(text)
+            timings[n] = time.perf_counter() - t0
+            self.assertTrue(out.endswith("LocalPlayer"))
+        print("scrub_source_text timings (s):", {k: round(v, 4) for k, v in timings.items()})
+        self.assertLess(timings[40000], 0.5)
+
+    def test_scrub_lexer_hex_and_unicode_escapes_protect_digits(self):
+        names = self._lexer_names()
+        for src in ("return `\\x321`", "return '\\x321'", 'return "\\x321"', "return '\\u{321}'", "return `\\u{321}`",
+                    "return `\\321`", "return `{1}\\x321`"):
+            self.assertEqual(names.scrub_source_text(src), src, src)
+        self.assertEqual(names.scrub_source_text("return `\\\\x321`"), "return `\\\\xUserId`")  # even run: not an escape
+        self.assertEqual(names.scrub_source_text("return -- \\x321\n"), "return -- \\xUserId\n")  # comment: plain text
+
+    def test_scrub_lexer_backtick_lex_check_keeps_literal_valid(self):
+        from potassium_ref_pkg.luau_parser import lex
+        names = self._lexer_names()
+        names.add("AbCd", display=True)
+        out = names.scrub_source_text("return `\\xAbCd {AbCd} AbCd`")
+        lex(out)
+        self.assertEqual(out, "return `\\xAbCd {AbCd} OtherPlayer`")
+
+    def test_scrub_lexer_z_escape_skips_whitespace(self):
+        names = self._lexer_names()
+        for ws in ("\n", "\r\n", "\r", " \n  \t", "\n\n"):
+            self.assertEqual(names.scrub_source_text("return 'x\\z" + ws + "TestUserA'"), "return 'x\\z" + ws + "LocalPlayer'", repr(ws))
+
+    def test_scrub_lexer_comment_and_string_end_at_cr_or_lf(self):
+        names = self._lexer_names()
+        self.assertEqual(names.scrub_source_text("-- TestUserA\rlocal TestUserA=1"), "-- LocalPlayer\rlocal TestUserA=1")
+        self.assertEqual(names.scrub_source_text("-- TestUserA\r\nlocal TestUserA=1"), "-- LocalPlayer\r\nlocal TestUserA=1")
+        self.assertEqual(names.scrub_source_text("local s = 'TestUserA\rlocal TestUserA=1"), "local s = 'LocalPlayer\rlocal TestUserA=1")
+
+    def test_scrub_lexer_interpolation_depth_is_unbounded(self):
+        names = self._lexer_names()
+        for depth in (13, 50, 3000):
+            src = "return " + "`{" * depth + "TestUserA" + "}`" * depth
+            self.assertEqual(names.scrub_source_text(src), src, depth)
+            src = "return " + "`TestUserA{" * depth + "TestUserA" + "}`" * depth
+            self.assertEqual(names.scrub_source_text(src), src.replace("`TestUserA{", "`LocalPlayer{").replace("TestUserA}", "TestUserA}"), depth)
+
+    def test_scrub_lexer_user_id_upper_bound_is_15_digits(self):
+        names = self._lexer_names()
+        self.assertEqual(names.scrub("id 123456789012345 x"), "id <UserId> x")
+        self.assertEqual(names.scrub("id 1234567890123456 x"), "id 1234567890123456 x")
+
     def test_wave20_review4_escape_cluster_fold_and_fraction_guards(self):
         from potassium_ref_pkg import privacy as pv
         from potassium_ref_pkg.luau_parser import lex
