@@ -92,7 +92,7 @@ def main(argv: list[str] | None = None) -> int:
         print("no decompiler binaries found", file=sys.stderr)
         return 2
     compiler = Path(args.luau_compile)
-    coverage = dict(planned=0, included=0, referenceFailed=0, compileFailed=0, duplicate=0)
+    coverage = dict(planned=0, included=0, referenceFailed=0, compileFailed=0, duplicate=0, scored=0, unscored=0)
     work = Path(tempfile.mkdtemp(prefix="rtbench_"))
     bc_dir = work / "bc"
     bc_dir.mkdir()
@@ -179,6 +179,14 @@ def main(argv: list[str] | None = None) -> int:
     rows: dict[str, Counter] = {}
     behaved: dict[tuple[str, str], bool] = {}
     by_stem = {Path(s["bytecode"]).stem: s for s in report["scripts"]}
+    scored = len(cases.keys() & by_stem.keys())
+    coverage["scored"] = scored
+    coverage["unscored"] = len(cases) - scored
+    summary += (
+        f" Scorer results: {scored}/{len(cases)} included cases."
+        f" Unreadable bytecode: {report['totals'].get('unreadableBytecode', 0)},"
+        f" no candidate: {report['totals'].get('noCandidate', 0)}."
+    )
     for name, folder in [*alts, ("ensemble", chosen)]:
         c = rows.setdefault(name, Counter())
         for stem in cases:
