@@ -1300,8 +1300,23 @@ def _rename(body: str, mapping: dict[str, str]) -> str:
         tokens = _lex(body)
     except Exception:
         return body
+    fields = set()
+    if "{" in body and "=" in body:
+        # Parse the parameter list and body as a function expression. Commas
+        # alone cannot distinguish record keys from multi-assignment targets.
+        prefix = "return function"
+        try:
+            parser = _luau().Parser(prefix + body)
+            parser.named_field_offsets = set()
+            parser.block()
+            fields = {p - len(prefix) for p in parser.named_field_offsets}
+        except Exception:
+            return body
     out, last, prev = [], 0, None
     for tok in tokens:
+        if tok.start in fields:
+            prev = tok
+            continue
         if tok.kind == "name" and tok.value in mapping and (prev is None or prev.syntax not in (".", ":", "::")):
             out.append(body[last : tok.start])
             out.append(mapping[tok.value])

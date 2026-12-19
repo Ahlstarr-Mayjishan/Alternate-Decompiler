@@ -603,6 +603,11 @@ class Ensemble(unittest.TestCase):
         self.assertTrue(all(text[a:b].endswith("end") for a, b in spans))
         self.assertEqual(rt._keyword_spans(text), spans)  # the fallback agrees on this text
 
+    def test_rename_preserves_record_keys_and_updates_computed_keys(self):
+        body = "(p) p, u1 = 1, 2 return {u1 = u1, [u1] = u1, nested = {u1 = u1}} end"
+        expected = "(p) p, v1 = 1, 2 return {u1 = v1, [v1] = v1, nested = {u1 = v1}} end"
+        self.assertEqual(rt._rename(body, {"u1": "v1"}), expected)
+
     def test_rename_keeps_fields_and_methods(self):
         body = "(p) u1 = u1 + p.u1 + t:u1(u1) return u1 end"
         self.assertEqual(rt._rename(body, {"u1": "v1"}), "(p) v1 = v1 + p.u1 + t:u1(v1) return v1 end")
@@ -779,6 +784,17 @@ class WithCompiler(unittest.TestCase):
             ("b", (FIX / "sample-renamed.luau").read_bytes()),
         ])  # fmt: skip
         self.assertEqual(res["best"], "b")
+
+    def test_splice_keeps_record_key_matching_donor_upvalue(self):
+        src = b"local v1 = 0\nlocal function bump(n)\n v1 += n\n return {u1 = v1}\nend\nreturn bump\n"
+        binary, err = rt.compile_source(COMPILER, src, 1)
+        self.assertIsNone(err)
+        orig = rt.parse(binary, roblox_encoded=False)
+        base = rt._layout(orig, COMPILER, src.replace(b"+=", b"-="))
+        donor = rt._layout(orig, COMPILER, src.replace(b"v1", b"u1").replace(b"= 0", b"= 1"))
+        patched = rt._splice(base, donor, next(iter(base.span)))
+        self.assertEqual(patched.encode(), src)
+        self.assertEqual(rt.check_source(orig, COMPILER, patched.encode())["score"], 1.0)
 
     def test_merge_renames_captured_locals_to_the_base_names(self):
         orig_src = b"local count = 0\nlocal step = 2\nlocal function bump(n)\n\tcount = count + n * step\n\treturn count\nend\nreturn bump, step\n"
