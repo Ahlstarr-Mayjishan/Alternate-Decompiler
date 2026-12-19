@@ -31,6 +31,26 @@ assert(src("\\u{123456789}") == "\\u{123456789}")
 assert(src("\\\\123456789") == "\\\\UserId", src("\\\\123456789"))
 assert(src("x = 1234567890") == "x = 1234567890")
 assert(text("0x123456789") == "0x123456789")
+-- names after a backslash: masked in plain text (like Python), still protected as an escape inside source strings
+privacy.nameList = {}
+privacyAddIdentity("TestUserA", "<LocalPlayer>", true)
+privacyAddIdentity("Lucky", "<OtherPlayer>", false)
+assert(text("\\TestUserA") == "\\<LocalPlayer>", text("\\TestUserA"))
+assert(text("\\Lucky") == "\\<OtherPlayer>", text("\\Lucky"))
+-- escape protection only inside short-quoted strings; comments and long brackets treat a backslash as plain text
+assert(privacySource("-- ID \\123456789\n") == "-- ID \\UserId\n", privacySource("-- ID \\123456789\n"))
+assert(privacySource("--[[ ID \\123456789 ]]\n") == "--[[ ID \\UserId ]]\n")
+assert(privacySource("local s = [[ID \\123456789]]\n") == "local s = [[ID \\UserId]]\n")
+assert(privacySource("local s = [==[ID \\123456789]==]\n") == "local s = [==[ID \\UserId]==]\n")
+assert(privacySource('local s = "ID \\123456789"\n') == 'local s = "ID \\123456789"\n')
+assert(privacySource("local s = 'ID \\123456789'\n") == "local s = 'ID \\123456789'\n")
+assert(privacySource("-- see \\TestUserA\n") == "-- see \\LocalPlayer\n", privacySource("-- see \\TestUserA\n"))
+-- long backslash runs: parity decides
+assert(src(string.rep("\\", 47) .. "u{123456789}") == string.rep("\\", 47) .. "u{123456789}")
+assert(src(string.rep("\\", 46) .. "u{123456789}") == string.rep("\\", 46) .. "u{UserId}")
+-- 3-digit ids (>= 100) are masked
+privacy.userIds[321] = true
+assert(text("rbxassetid://321") == "rbxassetid://<UserId>")
 print("EXPORTER_BOUNDARY_OK")
 '''
 

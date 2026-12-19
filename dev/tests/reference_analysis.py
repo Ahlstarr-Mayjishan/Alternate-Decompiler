@@ -4031,6 +4031,26 @@ class Wave20PrivacyTests(unittest.TestCase):
                            ("TestUserA_2", "<LocalPlayer>_2"), ("\\Lucky", "\\<OtherPlayer>"), ("Luckyx", "Luckyx"), ("xlucky", "xlucky")):
             self.assertEqual(names.scrub(text), want, text)
 
+    def test_scrub_review2_escape_context_lookback_and_short_ids(self):
+        from potassium_ref_pkg import privacy as pv
+        names = pv.PlayerNames()
+        names.user_ids.update((123456789, 1234, 321))
+        names.add("TestUserA", local=True)
+        # (#2) a backslash protects digits only inside short-quoted strings; comments and long brackets treat it as plain text
+        self.assertEqual(names.scrub_source_text("-- ID \\123456789\n"), "-- ID \\UserId\n")
+        self.assertEqual(names.scrub_source_text("--[[ ID \\123456789 ]]\n"), "--[[ ID \\UserId ]]\n")
+        self.assertEqual(names.scrub_source_text("local s = [[ID \\123456789]]\n"), "local s = [[ID \\UserId]]\n")
+        self.assertEqual(names.scrub_source_text("local s = [==[ID \\123456789]==]\n"), "local s = [==[ID \\UserId]==]\n")
+        self.assertEqual(names.scrub_source_text('local s = "ID \\123456789"\n'), 'local s = "ID \\123456789"\n')
+        self.assertEqual(names.scrub_source_text("local s = 'ID \\123456789'\n"), "local s = 'ID \\123456789'\n")
+        self.assertEqual(names.scrub_source_text("-- see \\TestUserA\n"), "-- see \\LocalPlayer\n")
+        # (#3) the whole backslash run counts, not a 48-character window
+        self.assertEqual(names.scrub("\\" * 47 + "u{1234}", ident=True), "\\" * 47 + "u{1234}")
+        self.assertEqual(names.scrub("\\" * 46 + "u{1234}", ident=True), "\\" * 46 + "u{UserId}")
+        # (#4) learned ids of 3 digits are masked like the exporter does (>= 100)
+        self.assertEqual(names.scrub("rbxassetid://321"), "rbxassetid://<UserId>")
+        self.assertEqual(names.scrub_obj({"url": "/users/321"}), {"url": "/users/<UserId>"})
+
     def test_wave20_review4_escape_cluster_fold_and_fraction_guards(self):
         from potassium_ref_pkg import privacy as pv
         from potassium_ref_pkg.luau_parser import lex
