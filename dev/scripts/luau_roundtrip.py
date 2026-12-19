@@ -1681,7 +1681,12 @@ def score_folder(
         entry, merged_source = _script_entry(result, texts)
         scripts.append({"bytecode": bc_path.name, **entry})
         _tally(totals, result)
-        totals["scriptWin:" + (result["best"] or "none")] += 1
+        # The fallback source is still available for inspection when every
+        # candidate failed, but its position in the input list earns no win.
+        if any(c["candidate"] == result["best"] and not c.get("error") for c in result["candidates"]):
+            totals["scriptWin:" + result["best"]] += 1
+        else:
+            totals["scriptNoWinner"] += 1
         if out is not None:
             out.mkdir(parents=True, exist_ok=True)
             best_source = merged_source or dict(candidates).get(result["best"])

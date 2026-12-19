@@ -194,7 +194,9 @@ class BenchmarkCoverage(unittest.TestCase):
                     self.assertEqual(bench.main(args), 0)
                 report = json.loads((root / "report.json").read_text())
                 self.assertEqual(report["coverage"], {"planned": 6, "included": 1, "referenceFailed": 4,
-                                                      "compileFailed": 1, "duplicate": 0})
+                                                      "compileFailed": 1, "duplicate": 0, "scored": 0, "unscored": 1,
+                                                      "allCandidatesFailed": 0})
+                self.assertIn("Scorer results: 0/1", (root / "report.md").read_text())
                 self.assertIn("1/6", (root / "report.md").read_text())
                 harness.run_script.side_effect = [None, (1, b""), (0, b"")]
                 compile_case.side_effect = [bench.subprocess.TimeoutExpired("fake", 1),
@@ -205,10 +207,20 @@ class BenchmarkCoverage(unittest.TestCase):
                 self.assertIn("compile timeout: ", err.getvalue())
                 self.assertEqual(compile_case.call_args.kwargs["timeout"], bench.rt.COMPILE_TIMEOUT_S)
                 self.assertEqual(json.loads((root / "report.json").read_text())["coverage"], report["coverage"])
+                harness.run_script.side_effect = [(0, b"")] * 3
+                compile_case.side_effect = [SimpleNamespace(returncode=0, stdout=b"ok")] * 6
+                mixed = {"scripts": [{"bytecode": f"{root.name}__O1__a.bin", "candidates": []}],
+                         "totals": {"unreadableBytecode": 2, "noCandidate": 3}}
+                with patch.object(bench.rt, "score_folder", return_value=mixed):
+                    self.assertEqual(bench.main(args), 0)
+                counts = json.loads((root / "report.json").read_text())["coverage"]
+                self.assertEqual((counts["included"], counts["scored"], counts["unscored"]), (6, 1, 5))
+                self.assertIn("Unreadable bytecode: 2, no candidate: 3", (root / "report.md").read_text())
                 harness.run_script.side_effect = [None] * 3
                 self.assertEqual(bench.main(args), 2)
                 empty = json.loads((root / "report.json").read_text())
                 self.assertEqual(empty["coverage"]["included"], 0)
+                self.assertEqual(empty["coverage"]["unscored"], 0)
                 self.assertEqual(empty["rows"], {})
 
 
@@ -696,6 +708,38 @@ class UndeclaredLocals(unittest.TestCase):
 
 @unittest.skipUnless(COMPILER, "luau-compile not found")
 class WithCompiler(unittest.TestCase):
+    def test_benchmark_real_scorer_coverage(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import roundtrip_bench as bench
+
+        def produce(tool, bc, out, timeout):
+            if bc.stem.endswith("__good"):
+                shutil.copy(FIX / "sample-renamed.luau", out)
+            elif bc.stem.endswith("__broken"):
+                out.write_text("local =", encoding="utf-8")
+            return SimpleNamespace(produced=out.exists(), timed_out=False, crashed=False)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(bench, "_load_bench") as loader:
+            root = Path(tmp)
+            for name in ("good", "absent", "broken"):
+                shutil.copy(FIX / "sample.luau", root / (name + ".luau"))
+            harness = loader.return_value
+            harness.load_tools.return_value = ([SimpleNamespace(name="fixture")], [])
+            harness.run_tool.side_effect = produce
+            harness.run_script.return_value = (0, b"")
+            report = root / "report.json"
+            self.assertEqual(bench.main(["--bench-dir", tmp, "--bin", tmp, "--corpus", tmp, "--luau", "fake",
+                                         "--luau-compile", str(COMPILER), "--json", str(report)]), 0)
+            data = json.loads(report.read_text())
+            counts = data["coverage"]
+            self.assertEqual((counts["included"], counts["scored"], counts["unscored"]), (6, 4, 2))
+            self.assertEqual(counts["allCandidatesFailed"], 2)
+            self.assertEqual(data["totals"]["noCandidate"], 2)
+            self.assertEqual(data["totals"]["scriptNoWinner"], 2)
+            self.assertEqual(data["rows"]["fixture"]["scriptWins"], 2)
+            self.assertEqual(data["rows"]["fixture"]["cases"], 6)
+
     def test_check_source_round_trips(self):
         orig = load("sample.bin")
         self.assertEqual(rt.check_source(orig, COMPILER, (FIX / "sample-renamed.luau").read_bytes())["score"], 1.0)
