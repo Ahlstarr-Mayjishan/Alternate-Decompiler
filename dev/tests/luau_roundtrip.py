@@ -193,6 +193,7 @@ class BenchmarkCoverage(unittest.TestCase):
                 with patch.object(bench.rt, "score_folder", return_value={"scripts": [], "totals": {}}):
                     self.assertEqual(bench.main(args), 0)
                 report = json.loads((root / "report.json").read_text())
+                self.assertEqual(report["runs"], {"mock": {"timedOut": 1}})
                 self.assertEqual(report["coverage"], {"planned": 6, "included": 1, "referenceFailed": 4,
                                                       "compileFailed": 1, "duplicate": 0, "scored": 0, "unscored": 1,
                                                       "allCandidatesFailed": 0})
@@ -219,6 +220,7 @@ class BenchmarkCoverage(unittest.TestCase):
                 harness.run_script.side_effect = [None] * 3
                 self.assertEqual(bench.main(args), 2)
                 empty = json.loads((root / "report.json").read_text())
+                self.assertEqual(empty["runs"], {})
                 self.assertEqual(empty["coverage"]["included"], 0)
                 self.assertEqual(empty["coverage"]["unscored"], 0)
                 self.assertEqual(empty["rows"], {})
@@ -732,6 +734,7 @@ class WithCompiler(unittest.TestCase):
             self.assertEqual(bench.main(["--bench-dir", tmp, "--bin", tmp, "--corpus", tmp, "--luau", "fake",
                                          "--luau-compile", str(COMPILER), "--json", str(report)]), 0)
             data = json.loads(report.read_text())
+            self.assertEqual(data["runs"], {"fixture": {"failed": 2, "produced": 4}})
             counts = data["coverage"]
             self.assertEqual((counts["included"], counts["scored"], counts["unscored"]), (6, 4, 2))
             self.assertEqual(counts["allCandidatesFailed"], 2)

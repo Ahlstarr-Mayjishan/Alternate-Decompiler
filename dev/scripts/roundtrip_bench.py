@@ -142,7 +142,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.md:
             args.md.write_text(summary + "\n", "utf-8")
         if args.json:
-            args.json.write_text(json.dumps({"coverage": coverage, "rows": {}, "totals": {}}, indent=1), "utf-8")
+            args.json.write_text(json.dumps({"coverage": coverage, "rows": {}, "totals": {}, "runs": {}}, indent=1), "utf-8")
         return 2
 
     # 2. decompile
@@ -254,7 +254,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.md:
         args.md.write_text(md, "utf-8")
     if args.json:
-        args.json.write_text(json.dumps({"rows": rows, "totals": totals, "coverage": coverage}, indent=1), "utf-8")
+        report = {"rows": rows, "totals": totals, "coverage": coverage,
+                  "runs": {name: dict(sorted(counts.items())) for name, counts in sorted(status.items())}}
+        args.json.write_text(json.dumps(report, indent=1), "utf-8")
     shutil.rmtree(work, ignore_errors=True)
     return 0
 
