@@ -102,7 +102,15 @@ def main(argv: list[str] | None = None) -> int:
                 coverage["referenceFailed"] += len(opts)
                 continue
             for o in opts:
-                proc = subprocess.run([args.luau_compile, "--binary", f"-O{o}", "-g1", str(src)], capture_output=True, check=False)
+                try:
+                    proc = subprocess.run(
+                        [args.luau_compile, "--binary", f"-O{o}", "-g1", str(src)],
+                        capture_output=True, check=False, timeout=rt.COMPILE_TIMEOUT_S,
+                    )
+                except subprocess.TimeoutExpired:
+                    coverage["compileFailed"] += 1
+                    print(f"compile timeout: {d.name}/{src.name} -O{o}", file=sys.stderr)
+                    continue
                 if proc.returncode != 0 or not proc.stdout or proc.stdout[0] == 0:
                     coverage["compileFailed"] += 1
                     continue

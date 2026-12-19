@@ -196,6 +196,15 @@ class BenchmarkCoverage(unittest.TestCase):
                 self.assertEqual(report["coverage"], {"planned": 6, "included": 1, "referenceFailed": 4,
                                                       "compileFailed": 1, "duplicate": 0})
                 self.assertIn("1/6", (root / "report.md").read_text())
+                harness.run_script.side_effect = [None, (1, b""), (0, b"")]
+                compile_case.side_effect = [bench.subprocess.TimeoutExpired("fake", 1),
+                                            SimpleNamespace(returncode=0, stdout=b"ok")]
+                with patch.object(bench.rt, "score_folder", return_value={"scripts": [], "totals": {}}):
+                    with contextlib.redirect_stderr(io.StringIO()) as err:
+                        self.assertEqual(bench.main(args), 0)
+                self.assertIn("compile timeout: ", err.getvalue())
+                self.assertEqual(compile_case.call_args.kwargs["timeout"], bench.rt.COMPILE_TIMEOUT_S)
+                self.assertEqual(json.loads((root / "report.json").read_text())["coverage"], report["coverage"])
                 harness.run_script.side_effect = [None] * 3
                 self.assertEqual(bench.main(args), 2)
                 empty = json.loads((root / "report.json").read_text())
