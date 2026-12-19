@@ -872,6 +872,19 @@ class WithCompiler(unittest.TestCase):
 
 
 class CorpusValidation(unittest.TestCase):
+    def test_invalid_run_settings_fail_before_loading_tools(self):
+        import roundtrip_bench as bench
+        args = ["--bench-dir", str(FIX), "--bin", ".", "--corpus", str(FIX),
+                "--luau", "fake", "--luau-compile", "fake"]
+        for flag, value in (("--jobs", "0"), ("--jobs", "-1"), ("--timeout", "nan"),
+                            ("--run-timeout", "inf"), ("--timeout", "0"), ("--run-timeout", "-1"),
+                            ("--opt", "1,"), ("--opt", "3"), ("--opt", "x")):
+            with self.subTest(flag=flag, value=value), contextlib.redirect_stderr(io.StringIO()) as err:
+                with self.assertRaises(SystemExit) as caught:
+                    bench.main(args + [flag, value])
+                self.assertEqual(caught.exception.code, 2)
+                self.assertIn("error: " + flag, err.getvalue())
+
     def test_invalid_second_corpus_stops_before_loading_tools(self):
         import roundtrip_bench as bench
         with tempfile.TemporaryDirectory() as tmp:
