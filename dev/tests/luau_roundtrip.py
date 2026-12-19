@@ -194,6 +194,11 @@ class BenchmarkCoverage(unittest.TestCase):
                     self.assertEqual(bench.main(args), 0)
                 report = json.loads((root / "report.json").read_text())
                 self.assertEqual(report["runs"], {"mock": {"timedOut": 1}})
+                for name in ("mock", "ensemble"):
+                    row = report["rows"][name]
+                    self.assertEqual(row["cases"], 1)
+                    for field in ("output", "behaves", "roundTripExact", "exactButMisbehaves"):
+                        self.assertEqual(row[field], 0)
                 self.assertEqual(report["coverage"], {"planned": 6, "included": 1, "referenceFailed": 4,
                                                       "compileFailed": 1, "duplicate": 0, "scored": 0, "unscored": 1,
                                                       "allCandidatesFailed": 0})
