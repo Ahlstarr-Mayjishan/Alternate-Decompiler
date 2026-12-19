@@ -518,10 +518,11 @@ end
 local escapeLetters = { n = true, t = true, r = true, a = true, b = true, f = true, v = true, z = true }
 -- Token boundary: anything that is not a letter (digits, underscores, punctuation, symbols), or a
 -- camelCase transition (lower->Upper before, Upper after). Only a letter touching the name keeps it.
--- A name right after an escape letter (`\n<name>`) still matches; a name that starts right after a
--- backslash is left alone so a replacement can never turn a valid escape into an invalid one.
-local function tokenBoundary(text, i, j, short)
-	if i > 1 and text:byte(i - 1) == 92 and backslashesBefore(text, i) % 2 == 1 then
+-- A name right after an escape letter (`\n<name>`) still matches. Inside a short-quoted source string (`inSource`)
+-- a name that starts right after an unescaped backslash is left alone so a replacement can never turn a valid
+-- escape into an invalid one; in plain text, comments and long brackets a backslash is just a character.
+local function tokenBoundary(text, i, j, short, inSource)
+	if inSource and i > 1 and text:byte(i - 1) == 92 and backslashesBefore(text, i) % 2 == 1 then
 		return false
 	end
 	local beforeCp, afterCp = codepointBefore(text, i), codepointAt(text, j + 1)
@@ -543,12 +544,22 @@ local function tokenBoundary(text, i, j, short)
 	local afterOk = not afterLetter or (afterCp >= 65 and afterCp <= 90)
 	return beforeOk and afterOk
 end
+-- Number of consecutive backslashes ending at position `at`.
+local function backslashRun(text, at)
+	local n = 0
+	while at - n >= 1 and text:sub(at - n, at - n) == "\\" do
+		n += 1
+	end
+	return n
+end
 -- A KNOWN UserId run (always a maximal digit run) is replaced unless it is part of a number literal or
--- escape: hex/binary digits, fraction digits, exponent digits, or directly after a backslash.
-local function userIdRunBounded(text, i, j)
+-- escape: hex/binary digits, fraction digits, exponent digits. Backslash rule (keep equal to mask_ids in
+-- privacy.py): only in script source (`inSource`) does an unescaped backslash (odd run) start an escape
+-- (`\123`, `\u{123}`) and protect the digits; in plain text, or after an escaped backslash, the id is replaced.
+local function userIdRunBounded(text, i, j, inSource)
 	local before = if i > 1 then text:sub(i - 1, i - 1) else ""
 	local after = text:sub(j + 1, j + 1)
-	if before == "\\" then
+	if inSource and before == "\\" and backslashRun(text, i - 1) % 2 == 1 then
 		return false
 	end
 	-- Fraction digits only when the neighbouring digits form a whole-number token, not a path segment.
@@ -573,7 +584,7 @@ local function userIdRunBounded(text, i, j)
 		return false
 	end
 	-- escape \u{...}
-	if text:sub(i - 3, i - 1) == "\\u{" then
+	if inSource and text:sub(i - 3, i - 1) == "\\u{" and backslashRun(text, i - 3) % 2 == 1 then
 		return false
 	end
 	-- hex / binary literal: 0x or 0b followed by hex digits and underscores
@@ -591,7 +602,7 @@ local function userIdRunBounded(text, i, j)
 end
 -- Replaces known player names (token rule) first, then known UserIds. Labels differ per caller:
 -- display text uses <LocalPlayer>/<OtherPlayer>/<UserId>; script source uses identifier-safe words.
-local function privacyScrub(text, labelLocal, labelOther, labelId, usersOnly)
+local function privacyScrub(text, labelLocal, labelOther, labelId, usersOnly, inSource)
 	privacyMaybeYield()
 	local changed = false
 	local matcher = privacyMatcher()
@@ -604,7 +615,7 @@ local function privacyScrub(text, labelLocal, labelOther, labelId, usersOnly)
 				if not i then
 					break
 				end
-				if tokenBoundary(text, i, j, m.short) then
+				if tokenBoundary(text, i, j, m.short, inSource) then
 					out = out or {}
 					table.insert(out, text:sub(cursor, i - 1))
 					table.insert(out, if m.isLocal then "\1L\2" else "\1O\2")
@@ -630,7 +641,7 @@ local function privacyScrub(text, labelLocal, labelOther, labelId, usersOnly)
 			if not i then
 				break
 			end
-			if j - i < 15 and knownUserIdDigits(text:sub(i, j)) and userIdRunBounded(text, i, j) then
+			if j - i < 15 and knownUserIdDigits(text:sub(i, j)) and userIdRunBounded(text, i, j, inSource) then
 				out = out or {}
 				table.insert(out, text:sub(cursor, i - 1))
 				table.insert(out, "\1U\2")
@@ -805,7 +816,7 @@ local function scanLiterals(text, pos, inInterp, ranges, depth)
 					break
 				end
 			end
-			table.insert(ranges, { i + 1, stop - 1 })
+			table.insert(ranges, { i + 1, stop - 1, true })
 			pos = stop + 1
 		elseif c == "[" then
 			local level = longBracketLevel(text, i)
@@ -823,21 +834,21 @@ local function scanLiterals(text, pos, inInterp, ranges, depth)
 			while true do
 				local e = text:find("[\\`{]", k)
 				if e == nil then
-					table.insert(ranges, { segStart, #text })
+					table.insert(ranges, { segStart, #text, true })
 					break
 				end
 				local ch = text:sub(e, e)
 				if ch == "\\" then
 					k = e + 2
 				elseif ch == "`" then
-					table.insert(ranges, { segStart, e - 1 })
+					table.insert(ranges, { segStart, e - 1, true })
 					pos = e + 1
 					break
 				elseif depth >= 12 then
-					table.insert(ranges, { segStart, #text })
+					table.insert(ranges, { segStart, #text, true })
 					break
 				else
-					table.insert(ranges, { segStart, e - 1 })
+					table.insert(ranges, { segStart, e - 1, true })
 					k = scanLiterals(text, e + 1, true, ranges, depth + 1)
 					segStart = k
 				end
@@ -892,7 +903,10 @@ local function privacySource(text)
 		local first, last = range[1], range[2]
 		if first >= cursor and last >= first then
 			table.insert(out, text:sub(cursor, first - 1))
-			table.insert(out, privacyScrub(text:sub(first, last), "LocalPlayer", "OtherPlayer", "UserId"))
+			table.insert(
+				out,
+				privacyScrub(text:sub(first, last), "LocalPlayer", "OtherPlayer", "UserId", false, range[3] == true)
+			)
 			cursor = last + 1
 		end
 	end

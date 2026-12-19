@@ -34,16 +34,34 @@ _STRAY = re.compile(r"(?<![\w])Players(?P<sep>[./])(?P<name>(?!<)[A-Za-z0-9_]{3,
 _LOCAL_ONLY_CHILDREN = frozenset({"PlayerGui", "PlayerScripts"})  # replicated to the owning client only
 
 _SCHEMA_KEY = re.compile(r"^[a-z][A-Za-z0-9]*$")
-_NUMBER_RUN = re.compile(r"(?<!\d)\d{4,12}(?!\d)")
+_NUMBER_RUN = re.compile(r"(?<!\d)\d{3,12}(?!\d)")
 _HEX_BEFORE = re.compile(r"0[xXbB][0-9A-Fa-f_]*$")
 _FRAC_BEFORE = re.compile(r"(?:^|[^A-Za-z0-9_.])\d+\.$")
 _EXP_BEFORE = re.compile(r"\d[eE][+-]?$")
 _EXP_AFTER = re.compile(r"^[eE][+-]?\d")
 
 
-def mask_ids(text, ids, token):
-    """Replace known UserId digit runs; a letter or dot may touch the run (`Plot123`, `Plots.123.X`), but hex/binary
-    literals, fractions, exponents and backslash escapes (`\\123`, `\\u{123}`) are left alone."""
+def _backslash_run(text, end):
+    """Length of the backslash run that ends right before index `end` (the whole run, no lookback cap)."""
+    k = end
+    while k > 0 and text[k - 1] == "\\":
+        k -= 1
+    return end - k
+
+
+def _escape_before(text, s):
+    """True when the digits at `s` are a Luau escape: an odd backslash run right before them, or `\\u{` whose backslash
+    is itself unescaped."""
+    if s >= 3 and text.startswith("\\u{", s - 3):
+        return _backslash_run(text, s - 2) % 2 == 1
+    return _backslash_run(text, s) % 2 == 1
+
+
+def mask_ids(text, ids, token, escapes=False):
+    """Replace known UserId digit runs (3+ digits, like the exporter's >= 100); a letter or dot may touch the run
+    (`Plot123`, `Plots.123.X`), but hex/binary literals, fractions and exponents are left alone. Backslash boundary rule:
+    only inside a short-quoted script string (`escapes=True`; never in comments, long brackets or plain text) does an
+    unescaped backslash (odd run, counted in full) start an escape (`\\123`, `\\u{123}`) and protect the digits."""
     if not ids or not text:
         return text
 
@@ -53,7 +71,7 @@ def mask_ids(text, ids, token):
         s, e = m.span()
         before = text[max(0, s - 48):s]
         after = text[e:e + 3]
-        if (before.endswith("\\") or before.endswith("\\u{") or _HEX_BEFORE.search(before) or _FRAC_BEFORE.search(before)
+        if ((escapes and _escape_before(text, s)) or _HEX_BEFORE.search(before) or _FRAC_BEFORE.search(before)
                 or _EXP_BEFORE.search(before) or (after[:1] == "." and after[1:2].isdigit() and before[-1:] not in (".", "_") and not before[-1:].isalpha())
                 or (_EXP_AFTER.match(after) and not before[-1:].isalpha() and before[-1:] != "_")):
             return m.group(0)
@@ -61,7 +79,7 @@ def mask_ids(text, ids, token):
     return _NUMBER_RUN.sub(repl, text)
 _SOURCE_SEGMENT = re.compile(r"--\[(=*)\[.*?\]\1\]|--[^\n]*|\[(=*)\[.*?\]\2\]|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`", re.S)
 _CODE_TOKEN = re.compile(r"[A-Za-z_]\w*|\d+")
-_KEY_NUMBER = re.compile(r"(?<!\d)\d{4,12}(?!\d)")
+_KEY_NUMBER = re.compile(r"(?<!\d)\d{3,12}(?!\d)")
 _ENUM_OK = re.compile(r"^[A-Za-z0-9_\-.: ]+$")
 _NOT_USER_ID_KEYS = ("placeid", "gameid", "assetid", "productid", "universeid", "groupid", "badgeid")
 _NAME_KEY_FOLD = lambda n: unicodedata.normalize("NFKC", n).casefold()  # noqa: E731
@@ -170,7 +188,7 @@ class PlayerNames:
         token = known or (LOCAL_TOKEN if match.group("child") in _LOCAL_ONLY_CHILDREN else OTHER_TOKEN)
         return "Players" + match.group("sep") + _tok(token, ident)
 
-    def _replace_names(self, text, rx, ident=False):
+    def _replace_names(self, text, rx, ident=False, escapes=False):
         """Replace known names bounded by a non-letter or a case transition (`Bobby_kills`, `ScoreBobbyBonus`; not `Bobsled`).
         Matching runs on casefolded text; spans map back to the original string, so the rest of the text is untouched."""
         if text.isascii():
@@ -193,7 +211,7 @@ class PlayerNames:
             ok_before = (not before or not before.isalpha() or (before.islower() and first.isupper())
                          or (before in "abfnrtvz" and start >= 2 and text[start - 2] == "\\"))  # `\n` escape letter, not part of a word
             ok_after = not after or not after.isalpha() or after.isupper()
-            if ident and before == "\\":  # in source, a backslash before the match starts an escape unless itself escaped
+            if escapes and before == "\\":  # in a short-quoted source string, a backslash before the match starts an escape unless itself escaped
                 run = 0
                 while start - 1 - run >= 0 and text[start - 1 - run] == "\\":
                     run += 1
@@ -209,33 +227,36 @@ class PlayerNames:
         out.append(text[last:])
         return "".join(out)
 
-    def scrub(self, text, ids=True, ident=False):
-        """`ident=True` yields identifier-safe placeholders (`LocalPlayer`, `UserId`) for script bodies."""
+    def scrub(self, text, ids=True, ident=False, escapes=None):
+        """`ident=True` yields identifier-safe placeholders (`LocalPlayer`, `UserId`) for script bodies. `escapes` (default:
+        same as `ident`) says a backslash may start a Luau escape: true only inside short-quoted/backtick strings."""
+        if escapes is None:
+            escapes = ident
         if not isinstance(text, str) or len(text) < MIN_NAME_LEN:
             return text
         if len(text) > 160:
-            return self._scrub(text, ids, ident)
+            return self._scrub(text, ids, ident, escapes)
         sig = (len(self.names), len(self.user_ids))
         if sig != self._cache_sig:
             self._cache.clear()
             self._cache_sig = sig
-        key = (text, ids, ident)
+        key = (text, ids, ident, escapes)
         hit = self._cache.get(key)
         if hit is None:
             if len(self._cache) > 200_000:
                 self._cache.clear()
-            hit = self._cache[key] = self._scrub(text, ids, ident)
+            hit = self._cache[key] = self._scrub(text, ids, ident, escapes)
         return hit
 
-    def _scrub(self, text, ids, ident):
+    def _scrub(self, text, ids, ident, escapes=False):
         if "Players" in text:
             text = _STRAY.sub(lambda m: self._stray_repl(m, ident), text)
         rx = self._regex()
         if rx is not None:
-            text = self._replace_names(text, rx, ident)
+            text = self._replace_names(text, rx, ident, escapes)
         if ids and self.user_ids:
             token = _tok(USERID_TOKEN, ident)
-            text = mask_ids(text, self.user_ids, token)
+            text = mask_ids(text, self.user_ids, token, escapes)
         return text
 
     def scrub_source_text(self, text: str) -> str:
@@ -251,7 +272,7 @@ class PlayerNames:
 
         def seg(m):
             part = m.group(0)
-            new = self.scrub(part, ident=True)
+            new = self.scrub(part, ident=True, escapes=part[:1] in ('"', "'", "`"))
             if new == part or part.startswith("--") or lex is None:
                 return new
             try:
@@ -550,7 +571,7 @@ def learn_user_ids(names: PlayerNames, node) -> None:
                     raw = int(raw)
                 if isinstance(raw, float) and raw.is_integer() and abs(raw) < 1e15:
                     raw = int(raw)
-                if isinstance(raw, int) and not isinstance(raw, bool) and 4 <= len(str(abs(raw))) <= 12:
+                if isinstance(raw, int) and not isinstance(raw, bool) and 3 <= len(str(abs(raw))) <= 12:
                     names.user_ids.add(raw)
             if isinstance(value, (list, dict)):
                 learn_user_ids(names, value)
@@ -609,7 +630,7 @@ def sanitize_game_context(game_context, names: PlayerNames):
 
 
 def _scrub_comment_lines(names: PlayerNames, text: str) -> str:
-    return "\n".join(names.scrub(line, ident=True) if line.lstrip().startswith("--") else line for line in text.split("\n"))
+    return "\n".join(names.scrub(line, ident=True, escapes=False) if line.lstrip().startswith("--") else line for line in text.split("\n"))
 
 
 def scrub_leading_comments(raw: bytes) -> bytes:
