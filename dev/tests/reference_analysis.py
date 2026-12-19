@@ -2431,6 +2431,74 @@ return Sched
         finally:
             privacy.set_active(privacy.PlayerNames())
 
+    def test_prompts_join_requires_prompt_use_and_few_scripts(self):
+        from potassium_ref_pkg.prompts import build_prompts
+        def live(path, hold=0):
+            return {'path': path, 'actionText': 'Go', 'objectText': '', 'holdDuration': hold}
+        text = '\n'.join([
+            'local d = folder:FindFirstChild("Door")',
+            'd.Parent = nil',
+            'local d2 = folder:FindFirstChild("Door2")',
+            'd2.Triggered:Connect(function() D2:FireServer() end)',
+            'local p = Instance.new("ProximityPrompt")',
+            'p.Triggered:Connect(function() Other:FireServer() end)',
+        ])
+        table = build_prompts(self._prompt_export(
+            live=[live('Workspace.Door'), live('Workspace.Door2')], sources=[('StarterGui/Hud', text, 'LocalScript')]))
+        rows = {r['prompt']: r for r in table['rows']}
+        self.assertEqual((rows['Workspace/Door']['handler'], rows['Workspace/Door']['effects']), ('', []))
+        self.assertTrue(rows['Workspace/Door2']['handler'])
+        self.assertEqual(rows['Workspace/Door2']['effects'], ['D2:FireServer'])
+        clones = [('StarterGui/Hud', '-- ProximityPrompt\nlocal d = f:FindFirstChild("Gate")\nd.Triggered:Connect(function() G:FireServer() end)', 'LocalScript')] * 4
+        rows = {r['prompt']: r for r in build_prompts(self._prompt_export(live=[live('Workspace.Gate')], sources=clones))['rows']}
+        self.assertEqual((rows['Workspace/Gate']['handler'], rows['Workspace/Gate']['effects']), ('', []))
+        rows = {r['prompt']: r for r in build_prompts(self._prompt_export(live=[live('Workspace.Gate')], sources=clones[:3]))['rows']}
+        self.assertTrue(rows['Workspace/Gate']['handler'])
+
+    def test_prompts_kind_needs_triggered_handler(self):
+        from potassium_ref_pkg.prompts import build_prompts
+        def kind(src, cls='LocalScript'):
+            export = self._prompt_export(live=[{'path': 'Workspace.Gate', 'holdDuration': 2}], sources=[('StarterGui/Hud', src, cls)])
+            return {r['src']: r['kind'] for r in build_prompts(export)['rows']}['instance']
+        ended = 'local PP = "ProximityPrompt"\nlocal g = f:FindFirstChild("Gate")\ng.PromptButtonHoldEnded:Connect(function() g:SetAttribute("X", true) end)'
+        self.assertEqual(kind(ended), '?')
+        self.assertEqual(kind(ended, 'Script'), '?')
+        self.assertEqual(kind(ended.replace('PromptButtonHoldEnded', 'Triggered')), 'ServerChannelled')
+        self.assertEqual(kind(ended.replace('g:SetAttribute("X", true)', 'TweenService:Create(b, i, {}):Play()')), 'ClientHoldTween')
+
+    def test_prompts_sort_total_order_for_missing_hold(self):
+        from potassium_ref_pkg.prompts import build_prompts
+        same = {'path': 'Workspace.Same', 'actionText': 'A', 'objectText': 'B'}
+        table = build_prompts(self._prompt_export(live=[dict(same), dict(same, holdDuration=0)]))
+        self.assertEqual(sorted(r['hold'] for r in table['rows'] if r['hold'] is not None), [0.0])
+        self.assertEqual(len(table['rows']), 2)
+
+    def test_prompts_handler_effects_computed_once_and_shared(self):
+        from potassium_ref_pkg.prompts import build_prompts, _scan_scripts
+        n = 300
+        lines = ['function cb()'] + [f'  o:SetAttribute("a{i}", true)' for i in range(n)] + ['end']
+        for i in range(n):
+            lines += [f'local p{i} = Instance.new("ProximityPrompt")', f'p{i}.Triggered:Connect(cb)']
+        export = self._prompt_export(sources=[('StarterGui/Hud', '\n'.join(lines), 'LocalScript')])
+        rows, _ = _scan_scripts(export, None, {})
+        self.assertEqual(len(rows), n)
+        self.assertEqual(len({id(s) for r in rows for s in r['effects']}), 1)
+        table = build_prompts(export)
+        self.assertEqual(len(table['rows']), n)
+        self.assertTrue(all(0 < len(r['effects']) <= 13 for r in table['rows']))
+
+    def test_prompts_row_cells_are_capped_so_pages_cut_on_row_boundaries(self):
+        from potassium_ref_pkg.prompts import render_prompts_markdown, _cell
+        from potassium_ref_pkg.render import bounded_preview
+        fat = {'prompt': 'P' * 5000, 'count': 3, 'action': 'a' * 5000, 'object': 'o' * 5000, 'keys': ['K' * 500],
+               'hold': 2.0, 'handler': 'h' * 5000, 'effects': ['e' * 900] * 10, 'kind': 'ServerChannelled', 'src': 'script'}
+        self.assertLessEqual(len(_cell(fat).encode('utf-8')), 700)
+        table = {'rows': [dict(fat, prompt=f'{i:04d}' + 'P' * 500) for i in range(60)], 'kindCounts': {'ServerChannelled': 60}, 'instanceCount': 60}
+        main, pages = render_prompts_markdown(table, bounded_preview)
+        texts = [main, *pages.values()]
+        self.assertEqual(sum(t.count('| ServerChannelled |') for t in texts), 60)
+        self.assertTrue(all(len(t.encode('utf-8')) <= ref.PAGE_BYTES for t in texts))
+
     def test_prompts_page_and_fast_mcp_lookup(self):
         from potassium_ref_query_pkg.index import GameRefIndex
         from potassium_ref_query_pkg import mcp as mcp_mod

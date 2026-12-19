@@ -3,7 +3,8 @@
 Instances carry text/hold/distance; scripts carry handlers, keys and effects. One lexer pass per script that mentions
 a prompt (comments are already dropped by the lexer); handler spans use the keybinds block structure and bisect over
 sorted token positions, so there is no per-row source rescan. Instance rows join to scripts only through a string
-literal equal to the prompt's leaf name (at most 3 scripts), otherwise the handler stays `?`.
+literal equal to the prompt's leaf name whose looked-up variable is then used as a prompt (`.Triggered`, `PromptButtonHold*`,
+`.HoldDuration`/`.ActionText`/`.ObjectText`) in the same script, and only when at most 3 raw scripts match; otherwise the handler stays `?`.
 """
 from __future__ import annotations
 
@@ -29,6 +30,11 @@ _LOOKUPS = frozenset(('FindFirstChild', 'WaitForChild', 'FindFirstDescendant', '
 _GENERIC = frozenset(('ProximityPrompt', 'Prompt', 'ProximityPromptService'))
 _DIGITS = re.compile(r'\d+')
 TEXT_CAP = 40
+PATH_CAP = 120
+EFFECT_CAP = 12
+_USES = frozenset(('Triggered', 'PromptTriggered', 'PromptButtonHoldBegan', 'PromptButtonHoldEnded', 'HoldDuration',
+                   'ActionText', 'ObjectText'))
+_WINDOW = 3000
 
 
 def _cap(text, n=TEXT_CAP):
@@ -47,12 +53,49 @@ def _owner(ts, j):
     return '.'.join(reversed(parts))
 
 
-def _kind(hold, tween, effects, server, handled):
+def _kind(hold, tween, channelled, handled):
+    """`channelled` = a Triggered/PromptTriggered handler that fires a remote/attribute or runs server-side."""
     if tween:
         return 'ClientHoldTween'
     if hold is not None and hold > 0:
-        return 'ServerChannelled' if handled and (effects or server) else '?'
+        return 'ServerChannelled' if channelled else '?'
     return 'Instant' if hold == 0 or handled else '?'
+
+
+def _flat(sets, memo):
+    """Sorted, capped union of shared effect sets; memoized by set identity so N rows sharing one handler cost O(1) each."""
+    key = tuple(sorted({id(x) for x in sets}))
+    got = memo.get(key)
+    if got is None:
+        merged = set().union(*sets) if sets else set()
+        got = sorted(merged)
+        if len(got) > EFFECT_CAP:
+            got = got[:EFFECT_CAP] + [f'+{len(merged) - EFFECT_CAP} more']
+        memo[key] = got
+    return list(got)
+
+
+def _prompt_vars(ts, i):
+    """Variables holding the object looked up at token i that are then used as a prompt; '?' for a direct chain."""
+    line = ts[i].line
+    k = i - 1
+    while k >= 0 and ts[k].line == line and ts[k].syntax != '=':
+        k -= 1
+    tainted = {ts[k - 1].value} if k >= 1 and ts[k].syntax == '=' and ts[k - 1].kind == 'name' else set()
+    used = set()
+    for m in range(i + 1, min(len(ts), i + _WINDOW)):
+        t = ts[m]
+        if t.line == line and t.value in _USES and ts[m - 1].syntax == '.':
+            used.add('?')
+        if t.kind == 'name' and t.value in tainted and m + 2 < len(ts) and ts[m + 1].syntax in ('.', ':'):
+            if ts[m + 2].value in _USES:
+                used.add(t.value)
+            b = m - 1
+            while b >= 0 and ts[b].line == t.line and ts[b].syntax != '=':
+                b -= 1
+            if b >= 1 and ts[b].syntax == '=' and ts[b - 1].kind == 'name':
+                tainted.add(ts[b - 1].value)
+    return used
 
 
 def _scan_scripts(export, scripts, leaves):
@@ -71,13 +114,14 @@ def _scan_scripts(export, scripts, leaves):
         ctx = str(info.get('executionContext') or '')
         server = ctx.startswith('server') or ctx == 'workspace-script' or getattr(node, 'cls', '') == 'Script'
         names, signals, anim, effects = {}, [], [], []
-        owners, hits = {}, set()
+        owners, hits, hcache = {}, {}, {}
 
         def row(owner, line):
             r = owners.get(owner)
             if r is None:
                 r = owners[owner] = {'owner': owner, 'line': line, 'hold': None, 'action': '', 'object': '', 'keys': set(),
-                                     'handled': False, 'tween': False, 'effects': set(), 'handlerLine': None}
+                                     'handled': False, 'tween': False, 'effects': [], 'handlerLine': None,
+                                     'trig': False, 'trigEffects': []}
             r['line'] = min(r['line'], line)
             return r
 
@@ -89,7 +133,9 @@ def _scan_scripts(export, scripts, leaves):
                 names.setdefault(ts[i - 1].value, i + 1)
             if t.kind == 'string' and v in leaves and i >= 2 and (ts[i - 1].syntax == '[' or (
                     ts[i - 1].syntax == '(' and ts[i - 2].value in _LOOKUPS)):
-                hits.add(v)
+                used = _prompt_vars(ts, i)
+                if used:
+                    hits.setdefault(v, set()).update(used)
             if v in _SENDS and t.kind == 'name' and i and ts[i - 1].syntax == ':':
                 val = (ts[i - 2].value + ':' + v) if i >= 2 else v
                 if v == 'SetAttribute' and i + 2 < len(ts) and ts[i + 2].kind == 'string':
@@ -142,17 +188,25 @@ def _scan_scripts(export, scripts, leaves):
             lo, hi = (f, pairs.get(f, f)) if f is not None else (a, a)
             r['handlerLine'] = min(r['handlerLine'] or ts[lo].line, ts[lo].line)
             r['handled'] = True
-            for _, val in effects[bisect_left(epos, lo):bisect_right(epos, hi)]:
-                r['effects'].add(val)
+            shared = hcache.get((lo, hi))
+            if shared is None:
+                shared = hcache[(lo, hi)] = frozenset(val for _, val in effects[bisect_left(epos, lo):bisect_right(epos, hi)])
+            if shared and not any(shared is x for x in r['effects']):
+                r['effects'].append(shared)
+            if sig in ('Triggered', 'PromptTriggered'):
+                r['trig'] = True
+                if shared and not any(shared is x for x in r['trigEffects']):
+                    r['trigEffects'].append(shared)
             if sig in _HOLD_SIGNALS and not server and bisect_left(anim, lo) < bisect_right(anim, hi):
                 r['tween'] = True
         mine = []
         for r in owners.values():
-            r.update(path=path, server=server)
+            r.update(path=path, server=server, script=node.id)
             mine.append(r)
             out.append(r)
-        for leaf in hits:
-            by_leaf.setdefault(leaf, []).extend(x for x in mine if x['handled'] or x['tween'])
+        for leaf, used in hits.items():
+            by_leaf.setdefault(leaf, []).extend(x for x in mine if (x['handled'] or x['tween'])
+                                                and (x['owner'].split('.')[0] in used or x['owner'] in used))
     return out, by_leaf
 
 
@@ -178,30 +232,32 @@ def build_prompts(export, scripts=None) -> dict:
         if leaf not in _GENERIC:
             leaves[leaf] = True
     script_rows, by_leaf = _scan_scripts(export, scripts, leaves)
-    consumed, rows = set(), []
-    for key in sorted(inst, key=lambda k: (inst[k]['path'], k)):
+    consumed, rows, memo = set(), [], {}
+    for key in sorted(inst, key=lambda k: (inst[k]['path'], k[0], k[1], k[2], k[3] is None, k[3] or 0)):
         e = inst[key]
         joined = {id(r): r for r in by_leaf.get(e['path'].rsplit('/', 1)[-1], [])}
         matched = sorted(joined.values(), key=lambda r: (r['path'], r['line'], r['owner']))
-        if len({r['path'] for r in matched}) > 3:
+        if len({r['script'] for r in matched}) > 3:
             matched = []
         consumed.update(id(r) for r in matched)
-        effects = sorted({x for r in matched for x in r['effects']})
+        effects = _flat([x for r in matched for x in r['effects']], memo)
+        channelled = any(r['trig'] and (r['trigEffects'] or r['server']) for r in matched)
         handled = any(r['handled'] for r in matched)
         first = next((r for r in matched if r['handlerLine']), None)
         rows.append({'prompt': e['path'], 'count': e['count'], 'action': e['action'], 'object': e['object'],
                      'keys': sorted({k for r in matched for k in r['keys']}), 'hold': e['hold'],
                      'handler': f"{first['path']}:{first['handlerLine']}" if first else '', 'effects': effects,
-                     'kind': _kind(e['hold'], any(r['tween'] for r in matched), effects, any(r['server'] for r in matched), handled),
+                     'kind': _kind(e['hold'], any(r['tween'] for r in matched), channelled, handled),
                      'src': 'instance'})
     for r in script_rows:
         if id(r) in consumed:
             continue
-        effects = sorted(r['effects'])
+        effects = _flat(r['effects'], memo)
         rows.append({'prompt': f"{r['owner']} @ {r['path']}", 'count': 1, 'action': r['action'], 'object': r['object'],
                      'keys': sorted(r['keys']), 'hold': r['hold'],
                      'handler': f"{r['path']}:{r['handlerLine']}" if r['handlerLine'] else f"{r['path']}:{r['line']}",
-                     'effects': effects, 'kind': _kind(r['hold'], r['tween'], effects, r['server'], r['handled']), 'src': 'script'})
+                     'effects': effects, 'kind': _kind(r['hold'], r['tween'], r['trig'] and bool(r['trigEffects'] or r['server']), r['handled']),
+                     'src': 'script'})
     names = privacy.active()
     clean = {}
     for r in rows:
@@ -219,12 +275,19 @@ def json_key(r):
     return (r['prompt'], r['handler'], r['action'], r['object'], str(r['hold']), r['kind'], tuple(r['keys']), tuple(r['effects']))
 
 
+def _c(value, n):
+    out = md(_cap(value, n))
+    return out if len(out) <= 2 * n else md(_cap(value, n // 4))
+
+
 def _cell(r):
-    text = ' / '.join(x for x in (r['action'], r['object']) if x) or '-'
+    """One table row, every cell capped so a row stays near 600 bytes and pages only ever cut between rows."""
+    text = ' / '.join(_cap(x) for x in (r['action'], r['object']) if x) or '-'
     hold = '-' if r['hold'] is None else f"{r['hold']:g}"
-    name = r['prompt'] + (f" (x{r['count']})" if r['count'] > 1 else '')
-    return '| ' + ' | '.join(md(str(v)) for v in (name, text, ', '.join(r['keys']) or '?', hold, r['handler'] or '?',
-                                                  ', '.join(r['effects']) or '-', r['kind'])) + ' |'
+    name = _cap(r['prompt'], PATH_CAP) + (f" (x{r['count']})" if r['count'] > 1 else '')
+    cells = (_c(name, PATH_CAP + 8), _c(text, 2 * TEXT_CAP + 3), _c(', '.join(r['keys']) or '?', 30), md(hold),
+             _c(r['handler'] or '?', PATH_CAP), _c(', '.join(r['effects']) or '-', 160), md(r['kind']))
+    return '| ' + ' | '.join(cells) + ' |'
 
 
 def render_prompts_markdown(table, bounded_preview):
@@ -235,8 +298,7 @@ def render_prompts_markdown(table, bounded_preview):
               f"{KIND_RULE}\n\n{len(rows)} row(s) ({counts}); {table.get('instanceCount', 0)} live instance(s) captured, clones collapsed (xN).\n\n")
     if not rows:
         return bounded_preview(prefix, ['No ProximityPrompt evidence found in available source.']), {}
-    entries = [e if len(e.encode('utf-8')) < 3000 else e.encode('utf-8')[:2800].decode('utf-8', 'ignore') + ' ... |'
-               for e in map(_cell, rows)]
+    entries = list(map(_cell, rows))
     budget = PAGE_BYTES - 1500 - len(KIND_RULE.encode('utf-8'))
     chunks, current, size = [], [], 0
     for entry in entries:
