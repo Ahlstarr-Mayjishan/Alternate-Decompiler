@@ -194,7 +194,7 @@ def main(argv: list[str] | None = None) -> int:
         f" Results with all candidates failing: {coverage['allCandidatesFailed']}."
     )
     for name, folder in [*alts, ("ensemble", chosen)]:
-        c = rows.setdefault(name, Counter())
+        c = rows.setdefault(name, Counter(output=0, behaves=0, roundTripExact=0, exactButMisbehaves=0))
         for stem in cases:
             src = folder / f"{stem}.luau"
             c["cases"] += 1
