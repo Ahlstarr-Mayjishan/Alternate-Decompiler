@@ -736,6 +736,9 @@ class WithCompiler(unittest.TestCase):
             self.assertEqual((counts["included"], counts["scored"], counts["unscored"]), (6, 4, 2))
             self.assertEqual(counts["allCandidatesFailed"], 2)
             self.assertEqual(data["totals"]["noCandidate"], 2)
+            self.assertEqual(data["totals"]["scriptNoWinner"], 2)
+            self.assertEqual(data["rows"]["fixture"]["scriptWins"], 2)
+            self.assertEqual(data["rows"]["fixture"]["cases"], 6)
 
     def test_check_source_round_trips(self):
         orig = load("sample.bin")
