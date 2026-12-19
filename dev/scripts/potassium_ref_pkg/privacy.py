@@ -34,7 +34,7 @@ _STRAY = re.compile(r"(?<![\w])Players(?P<sep>[./])(?P<name>(?!<)[A-Za-z0-9_]{3,
 _LOCAL_ONLY_CHILDREN = frozenset({"PlayerGui", "PlayerScripts"})  # replicated to the owning client only
 
 _SCHEMA_KEY = re.compile(r"^[a-z][A-Za-z0-9]*$")
-_NUMBER_RUN = re.compile(r"(?<!\d)\d{3,12}(?!\d)")
+_NUMBER_RUN = re.compile(r"(?<!\d)\d{3,15}(?!\d)")  # known-id runs: same 3..15 digit window as the exporter
 _HEX_BEFORE = re.compile(r"0[xXbB][0-9A-Fa-f_]*$")
 _FRAC_BEFORE = re.compile(r"(?:^|[^A-Za-z0-9_.])\d+\.$")
 _EXP_BEFORE = re.compile(r"\d[eE][+-]?$")
@@ -77,9 +77,103 @@ def mask_ids(text, ids, token, escapes=False):
             return m.group(0)
         return token
     return _NUMBER_RUN.sub(repl, text)
-_SOURCE_SEGMENT = re.compile(r"--\[(=*)\[.*?\]\1\]|--[^\n]*|\[(=*)\[.*?\]\2\]|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`", re.S)
+_SPECIAL_CHAR = re.compile(r"[-\"'`\[{}]")
+_LONG_OPEN = re.compile(r"\[(=*)\[")
+_QUOTE_STOP = {'"': re.compile(r'[\\\n"]'), "'": re.compile(r"[\\\n']")}
+_BACKTICK_STOP = re.compile(r"[\\`{]")
+_MAX_INTERP_DEPTH = 12
+
+
+def _scan_literals(text, pos, in_interp, out, depth):
+    """ONE linear pass over Luau source (mirror of `scanLiterals` in the exporter). Appends one tuple per literal piece:
+    `(lit_start, lit_end, content_start, content_end, kind)` with kind `c` comment, `q` short-quoted, `l` long bracket,
+    `b` backtick text. Code (and the code inside a backtick `{...}`) is never in a piece; literals nested in `{...}`
+    are scanned like any other. Unterminated pieces run to end of input (a short string stops at its newline).
+    Returns the index after the closing `}` when `in_interp`, else the end of the text."""
+    n = len(text)
+    brace = 0
+    while True:
+        m = _SPECIAL_CHAR.search(text, pos)
+        if m is None:
+            return n
+        i = m.start()
+        c = text[i]
+        if c == "-":
+            if text.startswith("-", i + 1):
+                m2 = _LONG_OPEN.match(text, i + 2)
+                if m2 is not None:
+                    level = len(m2.group(1))
+                    start = m2.end()
+                    close = text.find("]" + "=" * level + "]", start)
+                    end = n if close < 0 else close
+                    out.append((i, n if close < 0 else close + level + 2, start, end, "c"))
+                    pos = n if close < 0 else close + level + 2
+                else:
+                    nl = text.find("\n", i + 2)
+                    end = n if nl < 0 else nl
+                    out.append((i, end, i + 2, end, "c"))
+                    pos = n if nl < 0 else nl + 1
+            else:
+                pos = i + 1
+        elif c == '"' or c == "'":
+            stop_rx = _QUOTE_STOP[c]
+            k = i + 1
+            while True:
+                e = stop_rx.search(text, k)
+                if e is None:
+                    stop, closed = n, False
+                    break
+                if text[e.start()] == "\\":
+                    k = e.start() + (3 if text.startswith("\r\n", e.start() + 1) else 2)  # `\` + CRLF is one escaped newline
+                else:
+                    stop, closed = e.start(), text[e.start()] == c
+                    break
+            out.append((i, stop + 1 if closed else stop, i + 1, stop, "q"))
+            pos = stop + 1
+        elif c == "[":
+            m2 = _LONG_OPEN.match(text, i)
+            if m2 is None:
+                pos = i + 1
+            else:
+                level = len(m2.group(1))
+                start = m2.end()
+                close = text.find("]" + "=" * level + "]", start)
+                out.append((i, n if close < 0 else close + level + 2, start, n if close < 0 else close, "l"))
+                pos = n if close < 0 else close + level + 2
+        elif c == "`":
+            k = seg = i + 1
+            pos = n
+            while True:
+                e = _BACKTICK_STOP.search(text, k)
+                if e is None:
+                    out.append((i, n, seg, n, "b"))
+                    break
+                at = e.start()
+                ch = text[at]
+                if ch == "\\":
+                    k = at + 2
+                elif ch == "`":
+                    out.append((i, at + 1, seg, at, "b"))
+                    pos = at + 1
+                    break
+                elif depth >= _MAX_INTERP_DEPTH:
+                    out.append((i, n, seg, n, "b"))
+                    break
+                else:
+                    out.append((i, at, seg, at, "b"))
+                    k = seg = _scan_literals(text, at + 1, True, out, depth + 1)
+        elif c == "{":
+            if in_interp:
+                brace += 1
+            pos = i + 1
+        else:  # "}"
+            if in_interp:
+                if brace == 0:
+                    return i + 1
+                brace -= 1
+            pos = i + 1
 _CODE_TOKEN = re.compile(r"[A-Za-z_]\w*|\d+")
-_KEY_NUMBER = re.compile(r"(?<!\d)\d{3,12}(?!\d)")
+_KEY_NUMBER = re.compile(r"(?<!\d)\d{3,15}(?!\d)")
 _ENUM_OK = re.compile(r"^[A-Za-z0-9_\-.: ]+$")
 _NOT_USER_ID_KEYS = ("placeid", "gameid", "assetid", "productid", "universeid", "groupid", "badgeid")
 _NAME_KEY_FOLD = lambda n: unicodedata.normalize("NFKC", n).casefold()  # noqa: E731
@@ -270,21 +364,30 @@ class PlayerNames:
         except ImportError:
             lex = None
 
-        def seg(m):
-            part = m.group(0)
-            new = self.scrub(part, ident=True, escapes=part[:1] in ('"', "'", "`"))
-            if new == part or part.startswith("--") or lex is None:
-                return new
-            try:
-                lex(part)
-            except Exception:
-                return new
-            try:
-                lex(new)
-            except Exception:
-                return part
-            return new
-        return _SOURCE_SEGMENT.sub(seg, text)
+        pieces = []
+        _scan_literals(text, 0, False, pieces, 0)
+        out, cursor = [], 0
+        for lit_start, lit_end, start, end, kind in pieces:
+            if start < cursor or end <= start:
+                continue
+            part = text[start:end]
+            new = self.scrub(part, ident=True, escapes=kind in ("q", "b"))
+            if new != part and kind in ("q", "l") and lex is not None:
+                whole = text[lit_start:lit_end]
+                try:
+                    lex(whole)
+                except Exception:
+                    pass
+                else:
+                    try:
+                        lex(text[lit_start:start] + new + text[end:lit_end])
+                    except Exception:
+                        new = part
+            out.append(text[cursor:start])
+            out.append(new)
+            cursor = end
+        out.append(text[cursor:])
+        return "".join(out)
 
     def scrub_source(self, raw: bytes) -> bytes:
         if not raw:

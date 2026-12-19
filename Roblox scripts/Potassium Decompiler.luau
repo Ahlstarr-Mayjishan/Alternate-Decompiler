@@ -810,7 +810,8 @@ local function scanLiterals(text, pos, inInterp, ranges, depth)
 					break
 				end
 				if text:sub(e, e) == "\\" then
-					k = e + 2
+					-- a backslash plus CR, LF or CRLF is one escaped newline and stays inside the literal
+					k = if text:sub(e + 1, e + 2) == "\r\n" then e + 3 else e + 2
 				else
 					stop = e
 					break
