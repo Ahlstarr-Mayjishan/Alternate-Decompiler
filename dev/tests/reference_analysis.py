@@ -3451,6 +3451,22 @@ class RenderFixTests(unittest.TestCase):
         self.assertLessEqual(len(page.encode("utf-8")), ref.PAGE_BYTES)
         self.assertIn("more hook(s) in graph.json", page)
 
+    def test_animation_hooks_skip_comments_and_find_handler_remote(self):
+        from types import SimpleNamespace as NS
+        from potassium_ref_pkg.animhooks import build_animation_hooks
+
+        def hooks_for(src):
+            return build_animation_hooks(NS(scripts=[NS(id="s", logical="StarterGui/Hud/Anim", missing=False, text=src)]))
+
+        self.assertEqual(hooks_for('--[[\nt:GetMarkerReachedSignal("Dead"):Connect(function() end)\n]]'), [])
+        self.assertEqual(hooks_for('x=1 -- t:GetMarkerReachedSignal("Dead"):Connect(f)'), [])
+        string_comment = hooks_for('local s="--" t:GetMarkerReachedSignal("A"):Connect(f)')
+        self.assertEqual([(h["marker"], h["calls"]) for h in string_comment], [("A", "f")])
+        nested = hooks_for('t:GetMarkerReachedSignal("H"):Connect(function() pcall(function() x() end) Remote:FireServer() end)')
+        self.assertEqual([(h["marker"], h["calls"]) for h in nested], [("H", "Remote:FireServer")])
+        legend = hooks_for('t:GetMarkerReachedSignal("H"):Connect(function() send(legend) Remote:FireServer() end)')
+        self.assertEqual([(h["marker"], h["calls"]) for h in legend], [("H", "Remote:FireServer")])
+
     def test_state_bus_rows_dedupe_cloned_sites(self):
         from potassium_ref_pkg.render import _dedupe_bus
         sites = [{"logicalPath": "Players/Moonfox/PlayerGui/Hud/Bash", "line": 3},

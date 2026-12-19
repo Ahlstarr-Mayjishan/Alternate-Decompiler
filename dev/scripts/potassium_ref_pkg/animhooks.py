@@ -7,10 +7,10 @@ scripts with a hit). The animation is resolved from the same script only (`track
 
 from __future__ import annotations
 
-import bisect
 import re
 
 from .model import PAGE_BYTES, canonical_site_key, md
+from .packets import _mask
 
 _NAME = r"[A-Za-z_][\w.]*"
 _HOOK = re.compile(
@@ -21,24 +21,29 @@ _ID = re.compile(rf"({_NAME})\s*\.\s*AnimationId\s*=\s*([\"'])(.{{1,120}}?)\2")
 _CONNECT = re.compile(r"\s*[:.]\s*(?:Connect|Once|Wait)\s*\(\s*")
 _REMOTE = re.compile(rf"({_NAME})\s*:\s*(FireServer|InvokeServer|FireAllClients|FireClient|Fire|Invoke)\s*\(")
 _CALL = re.compile(rf"({_NAME}(?::{_NAME})?)\s*\(")
+_END = re.compile(r"\bend\s*\)")
 _NOT_CALLS = frozenset({"function", "if", "elseif", "while", "return", "and", "or", "not", "until", "for"})
 _WINDOW = 500
 
 
-def _handler_hint(text: str, start: int, stop: int) -> str:
-    m = _CONNECT.match(text, start)
+def _span(text: str, m: re.Match, k: int) -> str | None:
+    return text[m.start(k):m.end(k)] if m.start(k) >= 0 else None
+
+
+def _handler_hint(masked: str, start: int, stop: int) -> str:
+    """`masked` is the comment/string-blanked source, so every match here is real code."""
+    m = _CONNECT.match(masked, start)
     if not m:
         return ""
-    body = text[m.end():min(stop, m.end() + _WINDOW)]
-    if not body.startswith("function"):
-        name = re.match(_NAME, body)
+    window = masked[m.end():min(stop, m.end() + _WINDOW)]
+    if not window.startswith("function"):
+        name = re.match(_NAME, window)
         return name.group(0) if name else ""
-    end = body.find("end)")
-    if end >= 0:
-        body = body[:end]
-    remote = _REMOTE.search(body)
+    remote = _REMOTE.search(window)
     if remote:
         return f"{remote.group(1)}:{remote.group(2)}"
+    end = _END.search(window)
+    body = window[:end.start()] if end else window
     body = body[body.find(")") + 1:]
     for call in _CALL.finditer(body):
         if call.group(1) not in _NOT_CALLS:
@@ -58,20 +63,21 @@ def build_animation_hooks(export) -> list[dict]:
         ids = {}
         for m in _ID.finditer(text):
             ids.setdefault(m.group(1), m.group(3))
-        newlines = [i for i, ch in enumerate(text) if ch == "\n"]
-        hits = list(_HOOK.finditer(text))
+        # Match on the masked copy (comments and string bodies blanked, same offsets); read names from `text`.
+        masked = _mask(text)
+        hits = list(_HOOK.finditer(masked))
         path = canonical_site_key(node.logical)
+        line, pos = 1, 0
         for i, m in enumerate(hits):
-            line_start = text.rfind("\n", 0, m.start()) + 1
-            if text.startswith("--", line_start) or text[line_start:m.start()].lstrip().startswith("--"):
-                continue
-            recv = m.group(1) or m.group(5)
-            arg = m.group(2) or loads.get(recv or "")
+            line += text.count("\n", pos, m.start())
+            pos = m.start()
+            recv = _span(text, m, 1) or _span(text, m, 5)
+            arg = _span(text, m, 2) or loads.get(recv or "")
             anim = ids.get(arg or "") or ids.get(recv or "") or arg or "?"
-            marker = m.group(4) if m.group(4) is not None else "KeyframeReached"
-            row = {"script": node.id, "path": path, "line": bisect.bisect_left(newlines, m.start()) + 1,
+            marker = _span(text, m, 4) if m.start(4) >= 0 else "KeyframeReached"
+            row = {"script": node.id, "path": path, "line": line,
                    "marker": marker, "animation": anim[:80],
-                   "calls": _handler_hint(text, m.end(), hits[i + 1].start() if i + 1 < len(hits) else len(text))}
+                   "calls": _handler_hint(masked, m.end(), hits[i + 1].start() if i + 1 < len(hits) else len(masked))}
             rows.setdefault((path, row["line"], marker, row["animation"], row["calls"]), row)
     return [rows[k] for k in sorted(rows)]
 
